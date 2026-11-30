@@ -66,6 +66,8 @@ pub(crate) const TRIM_LIMIT: f64 = 0.12;
 /// clamp-before-integrate anti-windup: the integral never grows past what
 /// the output could use).
 const EGT_DISPLAY_LAG_S: f64 = 1.5;
+/// Fuel flow transmitter response; the gauge follows the metered flow with this time constant.
+const FF_DISPLAY_LAG_S: f64 = 1.0;
 /// How long after an engines-running spawn a master found off still means "this engine starts cold".
 const HOT_SPAWN_GRACE_S: f64 = 10.;
 
@@ -87,6 +89,14 @@ pub(crate) fn thrust_trim(error_fraction: f64, integral: f64, delta: f64) -> (f6
 /// would -- a partially seized pickup or valve, not a step change at some
 /// threshold. Used for the 77_000/77_004/77_008/77_012 sensor faults, the
 /// 76_000 throttle resolver and the 73_004 fuel metering valve below.
+/// First-order lag of a gauge toward `target`; starts on `target` when there is no previous reading.
+fn lag_toward(prev: Option<f64>, target: f64, dt_s: f64, tau_s: f64) -> f64 {
+    match prev {
+        Some(prev) => target + (prev - target) * (-dt_s.max(0.0) / tau_s).exp(),
+        None => target,
+    }
+}
+
 fn stuck_reading(true_value: f64, stuck_fraction: f64, held: &mut f64) -> f64 {
     let stuck = stuck_fraction.clamp(0.0, 1.0);
     *held = true_value * (1.0 - stuck) + *held * stuck;
@@ -328,6 +338,7 @@ pub struct EngineCommands {
     egt_shown: [Option<f64>; 4],
     oil_press_sensor_held: [f64; 4],
     fuel_flow_sensor_held: [f64; 4],
+    ff_shown: [Option<f64>; 4],
     fuel_metering_held: [f64; 4],
     /// 78_000+i "thrust reverser lock fault": which way (stowed/deployed)
     /// the reverser is mechanically jammed, `None` while free
@@ -547,6 +558,7 @@ impl EngineCommands {
             egt_shown: [None; 4],
             oil_press_sensor_held: [0.; 4],
             fuel_flow_sensor_held: [0.; 4],
+            ff_shown: [None; 4],
             fuel_metering_held: [0.; 4],
             reverser_locked_at: [None; 4],
             hot_spawn_grace_s: 0.,
@@ -766,6 +778,7 @@ impl EngineCommands {
             if in_hot_spawn_grace && !master {
                 self.physics[i] = Engine::new();
                 self.egt_shown[i] = None;
+                self.ff_shown[i] = None;
             }
             let igniter = vars.read(&e.igniter).round() as i32;
             let state = fadec::EngineState::from(vars.read(&e.state));
@@ -920,10 +933,7 @@ impl EngineCommands {
             // anything reading `ENGINE_EGT:n`) sees, never the engine's own
             // measured TGT above, which everything `physics/damage.rs`
             // arms an overtemperature failure from stays real.
-            let lagged = match self.egt_shown[i] {
-                Some(prev) => egt_displayed + (prev - egt_displayed) * (-delta.max(0.0) / EGT_DISPLAY_LAG_S).exp(),
-                None => egt_displayed,
-            };
+            let lagged = lag_toward(self.egt_shown[i], egt_displayed, delta, EGT_DISPLAY_LAG_S);
             self.egt_shown[i] = Some(lagged);
             let egt_indicated = stuck_reading(lagged, crate::failures::magnitude(77_000 + i as u64), &mut self.egt_probe_held[i]);
             vars.write(&e.egt, egt_indicated);
@@ -988,7 +998,9 @@ impl EngineCommands {
             let fuel_metered = stuck_reading(phys.fuel_flow_kg_s, crate::failures::magnitude(73_004 + i as u64), &mut self.fuel_metering_held[i]);
             // 77_012+i "fuel flow sensor fault": the transmitter downstream
             // of the valve only corrupts what the crew's FF gauge reads.
-            let fuel_flow_indicated = stuck_reading(fuel_metered, crate::failures::magnitude(77_012 + i as u64), &mut self.fuel_flow_sensor_held[i]);
+            let ff_lagged = lag_toward(self.ff_shown[i], fuel_metered, delta, FF_DISPLAY_LAG_S);
+            self.ff_shown[i] = Some(ff_lagged);
+            let fuel_flow_indicated = stuck_reading(ff_lagged, crate::failures::magnitude(77_012 + i as u64), &mut self.fuel_flow_sensor_held[i]);
             vars.write(&e.ff, fuel_flow_indicated * 3600.); // ENGINE_FF:n is kg/h
             vars.write(&e.oil_temp, phys.oil_temp_c);
             // 77_008+i "oil pressure sensor fault": the transducer reads a
@@ -1247,6 +1259,23 @@ mod tests {
     // ---- `stuck_reading`: shared by 73_004 (fuel metering valve), 76_000
     // (throttle resolver), 77_000 (EGT probe), 77_004 (N1 tachometer),
     // 77_008 (oil pressure sensor) and 77_012 (fuel flow sensor).
+
+    #[test]
+    fn fuel_flow_gauge_settles_over_the_transmitter_lag_not_in_one_frame() {
+        let (low, high) = (2.0, 2.2);
+        let mut shown = Some(low);
+        let mut readings = Vec::new();
+        for _ in 0..30 {
+            let v = lag_toward(shown, high, 1.0 / 30.0, FF_DISPLAY_LAG_S);
+            readings.push(v);
+            shown = Some(v);
+        }
+        let first = (readings[0] - low) / (high - low);
+        let after_1s = (readings[29] - low) / (high - low);
+        assert!(first < 0.05, "one frame moved the gauge {first:.3} of a step");
+        assert!((after_1s - 0.632).abs() < 0.01, "after one time constant the gauge is at {after_1s:.3} of the step");
+        assert_eq!(lag_toward(None, high, 1.0 / 30.0, FF_DISPLAY_LAG_S), high);
+    }
 
     #[test]
     fn stuck_reading_tracks_truth_when_healthy() {
