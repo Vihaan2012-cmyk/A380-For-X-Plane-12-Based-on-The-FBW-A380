@@ -59,6 +59,13 @@ const TOTAL_CELLS: usize = AZIMUTH_BINS * RANGE_BINS;
 /// This many calls a tick, per active side, spread the full sweep
 /// (`TOTAL_CELLS`) over several seconds instead.
 const SAMPLES_PER_TICK: usize = 6;
+/// A full sweep takes about this long at any frame rate; low frame rates sample more per tick, up to `MAX_SAMPLES_PER_TICK`.
+const SWEEP_S: f64 = 6.;
+const MAX_SAMPLES_PER_TICK: usize = 16;
+
+fn samples_this_tick(dt_s: f64) -> usize {
+    ((TOTAL_CELLS as f64 * dt_s.max(0.) / SWEEP_S).round() as usize).clamp(SAMPLES_PER_TICK, MAX_SAMPLES_PER_TICK)
+}
 
 const TILT_DEG: f64 = 0.;
 
@@ -137,6 +144,7 @@ struct SideState {
 struct State {
     sides: [SideState; 2],
     status: String,
+    last_tick_s: Option<f64>,
 }
 
 fn status_line(vars: &Vars, controls: &Controls, failed: bool, active: [bool; 2]) -> String {
@@ -321,6 +329,8 @@ pub(crate) fn tick_with(vars: &Vars, xplm: &Xplm, time_s: f64, aircraft: Aircraf
     let controls = read_controls(vars, xplm);
     let failed = wxr_failed(vars) || controls.off;
     let mut state = state().lock().unwrap_or_else(|e| e.into_inner());
+    let samples = samples_this_tick(state.last_tick_s.map_or(0., |t| time_s - t));
+    state.last_tick_s = Some(time_s);
     let configs = [side_config(vars, 'L', failed), side_config(vars, 'R', failed)];
     for (i, config) in configs.iter().enumerate() {
         let now_active = config.is_some();
@@ -340,7 +350,7 @@ pub(crate) fn tick_with(vars: &Vars, xplm: &Xplm, time_s: f64, aircraft: Aircraf
             state.sides[i].radials = vec![physics::Radial::default(); AZIMUTH_BINS];
         }
         let bin_nm = config.range_nm / RANGE_BINS as f64;
-        for _ in 0..SAMPLES_PER_TICK {
+        for _ in 0..samples {
             let idx = state.sides[i].cursor;
             state.sides[i].cursor = (idx + 1) % TOTAL_CELLS;
             let (az_i, rg_i) = (idx / RANGE_BINS, idx % RANGE_BINS);
@@ -504,6 +514,15 @@ mod tests {
             let text = std::fs::read_to_string(std::path::Path::new(&root).join(p.path.trim_start_matches('/'))).unwrap();
             assert_eq!(crate::source_patch::count(&text, &p.find), 1, "{}", p.path);
         }
+    }
+
+    #[test]
+    fn a_sweep_takes_about_the_same_time_at_25_and_60_fps() {
+        let sweep_s = |fps: f64| TOTAL_CELLS as f64 / samples_this_tick(1. / fps) as f64 / fps;
+        assert!((sweep_s(25.) - SWEEP_S).abs() < 1.0, "25 fps sweep {:.1} s", sweep_s(25.));
+        assert!(sweep_s(60.) <= SWEEP_S, "60 fps sweep {:.1} s", sweep_s(60.));
+        assert_eq!(samples_this_tick(0.), SAMPLES_PER_TICK);
+        assert_eq!(samples_this_tick(1.), MAX_SAMPLES_PER_TICK);
     }
 
     #[test]
