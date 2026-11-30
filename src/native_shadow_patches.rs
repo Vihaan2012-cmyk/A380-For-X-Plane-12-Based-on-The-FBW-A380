@@ -65,7 +65,9 @@ const TCAS_MODE_REPLACE: &str = "      this.nativeOwned || this.tcasMode.setVar(
 
 const FWS_START_FIND: &str = "      this.fws1Healthy.set(\n        (_b = !this.fws1Failed.get()";
 
-const FWS_START_REPLACE: &str = r#"      Vars.write("L:A380X_FWS_CORE_STARTUP_COMPLETED", "bool", this.fwsCore !== void 0 && this.fwsCore.startupCompleted.get() ? 1 : 0);
+const FWS_START_REPLACE: &str = r#"      if ((Vars.read("L:A380X_NATIVE_SYSHOST_MASK", "number") & 32) === 0) {
+        Vars.write("L:A380X_FWS_CORE_STARTUP_COMPLETED", "bool", this.fwsCore !== void 0 && this.fwsCore.startupCompleted.get() ? 1 : 0);
+      }
       if ((Vars.read("L:A380X_NATIVE_SYSTEMS_MASK", "number") & 4) !== 0) {
         this.fws1Healthy.set(!!Vars.read("L:A32NX_FWS1_IS_HEALTHY", "bool"));
         this.fws2Healthy.set(!!Vars.read("L:A32NX_FWS2_IS_HEALTHY", "bool"));
@@ -107,6 +109,11 @@ mod tests {
         assert!(out.contains("& 1) !== 0 ? void 0 : _b.update(dt)"));
         assert!(out.contains("this.nativeTcasComputer = new LegacyTcasComputer"));
         assert!(out.contains("this.nativeOwned || this.tcasMode.setVar("));
+        assert!(
+            out.contains(&format!("(Vars.read(\"{}\", \"number\") & {}) === 0) {{
+        Vars.write(\"{FWS_STARTUP_VAR}\"", crate::native_systems_host_patches::MASK_VAR, crate::native_systems_host_patches::BIT_FWS)),
+            "the JS core must not overwrite the native FWS's startup flag while native FWS is authoritative"
+        );
         assert_eq!(out.matches('{').count() - excerpt.matches('{').count(), out.matches('}').count() - excerpt.matches('}').count());
     }
 }
