@@ -492,6 +492,16 @@ pub struct Throttles {
 /// Engines 1 and 4 have no reverser.
 pub const HAS_REVERSER: [bool; 4] = [false, true, true, false];
 
+/// Reverse on either inner engine holds the outer ones (no reverser) at idle, as all four levers come back together.
+fn with_outer_engines(reverse: u8) -> u8 {
+    let reverser_bits: u8 = (0..4).filter(|&i| HAS_REVERSER[i]).map(|i| 1 << i).sum();
+    if reverse & reverser_bits != 0 {
+        reverse | !reverser_bits & 0x0f
+    } else {
+        reverse
+    }
+}
+
 impl Throttles {
     pub fn new(xplm: &Xplm) -> Self {
         load_calibration();
@@ -559,7 +569,7 @@ impl Throttles {
             ratio = spread_two_levers(ratio, self.hardware_levers);
         }
         let raw = raw_levers(&raw_axes[AXIS_THROTTLE_1..], self.hardware_levers);
-        let reverse = REVERSE_TOGGLED.load(Ordering::Relaxed) | REVERSE_HELD.load(Ordering::Relaxed);
+        let reverse = with_outer_engines(REVERSE_TOGGLED.load(Ordering::Relaxed) | REVERSE_HELD.load(Ordering::Relaxed));
         let hardware: [f64; 8] = std::array::from_fn(|i| if i < 4 { ratio[i] as f64 } else { raw_axes[AXIS_THROTTLE_1 + i - 4] as f64 });
         if TOGA_REQUESTED.swap(false, Ordering::Relaxed) {
             self.toga_latch = Some(hardware);
@@ -865,6 +875,10 @@ mod tests {
         assert!(close(reverse_angle(TLA_IDLE, true), TLA_REVERSE_IDLE));
         assert!(close(reverse_angle(TLA_TOGA, true), TLA_REVERSE));
         assert!(close(reverse_angle(TLA_TOGA, false), TLA_IDLE), "the outer engines have no reverser and stay at idle");
+        assert_eq!(with_outer_engines(0b0110), 0b1111, "reverse on engines 2 and 3 alone holds 1 and 4 at idle");
+        assert_eq!(with_outer_engines(0b0010), 0b1011);
+        assert_eq!(with_outer_engines(0b1001), 0b1001, "the outer engines alone select no reverse");
+        assert_eq!(with_outer_engines(0), 0);
         assert!(reverse_angle(22.5, true) < TLA_REVERSE_IDLE);
     }
 }
