@@ -1,14 +1,14 @@
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver};
 
-use a380x_xp_engine::install::{self, Answers, Ctx, Msg, Remembered, Sounds};
+use a380x_xp_engine::install::{self, Answers, Build, Ctx, Msg, Remembered, Sounds};
 use a380x_xp_engine::liveries::{self, Livery};
 use a380x_xp_engine::DEFAULT_REPO;
 use eframe::egui;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const TEXTURES: [(u32, &str); 4] = [(1024, "1K"), (2048, "2K"), (4096, "4K"), (8192, "8K")];
-const NORMALS: [(u32, &str); 3] = [(1024, "1K"), (2048, "2K"), (4096, "4K")];
+const NORMALS: [(u32, &str); 2] = [(1024, "1K"), (4096, "4K")];
 
 #[derive(Clone, Copy, PartialEq)]
 enum Sim {
@@ -25,6 +25,7 @@ enum Detail {
 struct Status {
     installed: Option<String>,
     textures: Option<u32>,
+    build: Option<Build>,
     latest: Result<String, String>,
 }
 
@@ -67,7 +68,7 @@ impl App {
             sim: Sim::Xp12,
             xplane: String::new(),
             textures: install::FULL_TEXTURES,
-            normals: 2048,
+            normals: 4096,
             cockpit: Detail::Full,
             cabin: Detail::Full,
             sounds: Sounds::Ftsim,
@@ -107,8 +108,9 @@ impl App {
             install::set_xp11(xp11);
             let installed = xplane.as_deref().and_then(install::installed_version);
             let textures = xplane.as_deref().and_then(install::installed_textures);
+            let build = xplane.as_deref().and_then(install::installed_build);
             let latest = install::latest_release(DEFAULT_REPO).map(|r| r.version);
-            let _ = tx.send(Status { installed, textures, latest });
+            let _ = tx.send(Status { installed, textures, build, latest });
         });
         self.status_rx = Some(rx);
         self.liveries = None;
@@ -142,6 +144,7 @@ impl App {
             xplane12: None,
             sounds: Some(self.sounds),
             sounds_apply: true,
+            build: (self.sim == Sim::Xp12).then(|| Build { normals: self.normals, cockpit_full: self.cockpit == Detail::Full, cabin_full: self.cabin == Detail::Full }),
         };
         self.line = "Starting...".to_owned();
         self.start(Job::Install, move |ctx| {
@@ -182,6 +185,11 @@ impl App {
             if let Ok(s) = rx.try_recv() {
                 if let Some(t) = s.textures {
                     self.textures = t;
+                }
+                if let Some(b) = s.build {
+                    self.normals = if b.normals == 1024 { 1024 } else { 4096 };
+                    self.cockpit = if b.cockpit_full { Detail::Full } else { Detail::Decimated };
+                    self.cabin = if b.cabin_full { Detail::Full } else { Detail::Decimated };
                 }
                 self.status = Some(s);
                 self.status_rx = None;
@@ -396,11 +404,11 @@ impl eframe::App for App {
                 ui.add_space(6.0);
                 ui.label(bold("Aircraft", 16.0));
                 row(ui, "Textures", xp12, |ui| choice(ui, &mut self.textures, &TEXTURES));
-                row(ui, "Normals", false, |ui| choice(ui, &mut self.normals, &NORMALS));
-                row(ui, "Cockpit", false, |ui| choice(ui, &mut self.cockpit, &[(Detail::Full, "Full"), (Detail::Decimated, "Decimated")]));
-                row(ui, "Cabin", false, |ui| choice(ui, &mut self.cabin, &[(Detail::Full, "Full"), (Detail::Decimated, "Decimated")]));
+                row(ui, "Normals", xp12, |ui| choice(ui, &mut self.normals, &NORMALS));
+                row(ui, "Cockpit", xp12, |ui| choice(ui, &mut self.cockpit, &[(Detail::Full, "Full"), (Detail::Decimated, "Decimated")]));
+                row(ui, "Cabin", xp12, |ui| choice(ui, &mut self.cabin, &[(Detail::Full, "Full"), (Detail::Decimated, "Decimated")]));
                 row(ui, "Sounds", true, |ui| choice(ui, &mut self.sounds, &[(Sounds::Ftsim, "FTSiM+"), (Sounds::Fbw, "FlyByWire")]));
-                ui.label("Normals, cockpit and cabin choices arrive with the next release.");
+                ui.label("Full adds FlyByWire's whole cockpit and cabin detail; Decimated is lighter on older computers.");
             });
 
             ui.add_space(8.0);

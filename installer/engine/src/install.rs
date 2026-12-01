@@ -19,6 +19,63 @@ pub struct Answers {
     pub sounds: Option<Sounds>,
     /// Write the pick into the aircraft's settings even when the EFB already holds one.
     pub sounds_apply: bool,
+    /// Normal maps, cockpit and cabin; None keeps what is installed.
+    pub build: Option<Build>,
+}
+
+/// The build-your-aircraft choices beyond the texture size, saved beside the installed version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Build {
+    /// 1024 or 4096; 0 leaves the normal maps as the release ships them.
+    #[serde(default)]
+    pub normals: u32,
+    #[serde(default)]
+    pub cockpit_full: bool,
+    #[serde(default)]
+    pub cabin_full: bool,
+}
+
+pub const PACK_NORMALS_4K: &str = "normals-4k";
+pub const PACK_COCKPIT_FULL: &str = "cockpit-full";
+pub const PACK_CABIN_FULL: &str = "cabin-full";
+const BUILD_FILE: &str = "fbw_xp_build.json";
+
+impl Build {
+    /// The packs this build lays over the aircraft, in order.
+    pub fn packs(self) -> Vec<&'static str> {
+        let mut v = Vec::new();
+        if self.cockpit_full {
+            v.push(PACK_COCKPIT_FULL);
+        }
+        if self.cabin_full {
+            v.push(PACK_CABIN_FULL);
+        }
+        if self.normals >= FULL_TEXTURES {
+            v.push(PACK_NORMALS_4K);
+        }
+        v
+    }
+
+    /// This build without one pack's choice, for a release that does not carry it.
+    pub fn without(mut self, component: &str) -> Build {
+        match component {
+            PACK_COCKPIT_FULL => self.cockpit_full = false,
+            PACK_CABIN_FULL => self.cabin_full = false,
+            PACK_NORMALS_4K => self.normals = 0,
+            _ => {}
+        }
+        self
+    }
+
+    /// Whether going from `self` to `next` takes away files a pack replaced, which only a fresh base gives back.
+    pub fn needs_base_again(self, next: Build) -> bool {
+        (self.cockpit_full && !next.cockpit_full) || (self.cabin_full && !next.cabin_full) || (self.normals >= FULL_TEXTURES && next.normals == 0)
+    }
+}
+
+pub fn installed_build(xplane: &Path) -> Option<Build> {
+    installed_version(xplane)?;
+    Some(std::fs::read_to_string(xplane.join(aircraft_dir()).join(BUILD_FILE)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -447,30 +504,59 @@ pub fn installed_textures(xplane: &Path) -> Option<u32> {
 }
 
 fn wanted(f: &ReleaseFile) -> bool {
-    !matches!(f.component.as_str(), "converter" | PACK_1K | PACK_2K | PACK_4K | PACK_8K)
+    !matches!(f.component.as_str(), "converter" | PACK_1K | PACK_2K | PACK_4K | PACK_8K | PACK_NORMALS_4K | PACK_COCKPIT_FULL | PACK_CABIN_FULL)
 }
 
-fn apply_textures(aircraft: &Path, textures: u32, pack: &[ReleaseFile], dir: &Path, ctx: &Ctx) -> Result<(), String> {
-    if !pack.is_empty() {
-        let total = pack.iter().map(|f| f.size).sum::<u64>().max(1);
+fn describe(build: Build) -> String {
+    let mut s = String::new();
+    if build.normals > 0 {
+        s.push_str(&format!(", {}K normal maps", build.normals / 1024));
+    }
+    s.push_str(if build.cockpit_full { ", full cockpit" } else { ", decimated cockpit" });
+    s.push_str(if build.cabin_full { ", full cabin" } else { ", decimated cabin" });
+    s
+}
+
+/// The normal maps' own cap: the texture size when no choice was made, nothing for 4K, else the choice.
+fn normal_cap(textures: u32, build: Build) -> Option<u32> {
+    match build.normals {
+        0 => (textures <= FULL_TEXTURES).then_some(textures),
+        n if n >= FULL_TEXTURES => None,
+        n => Some(n),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_textures(aircraft: &Path, textures: u32, pack: &[ReleaseFile], build: Build, extra: &[ReleaseFile], dir: &Path, ctx: &Ctx) -> Result<(), String> {
+    let all: Vec<&ReleaseFile> = pack.iter().chain(extra).collect();
+    if !all.is_empty() {
+        let total = all.iter().map(|f| f.size).sum::<u64>().max(1);
         let mut done = 0;
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        for f in pack {
-            ctx.status(format!("Downloading the {textures} px textures ({})...", f.name));
+        for f in &all {
+            ctx.status(format!("Downloading {} ({})...", f.component, f.name));
             download(&f.url, &dir.join(&f.name), f, ctx, &mut done, total)?;
         }
-        for f in pack {
-            ctx.status(format!("Installing the {textures} px textures..."));
+        for f in &all {
+            ctx.status(format!("Installing {}...", f.component));
             unzip(&dir.join(&f.name), aircraft)?;
         }
     }
     if textures <= FULL_TEXTURES {
         ctx.status(format!("Fitting the aircraft's textures to {textures} px..."));
-        let s = crate::textures::cap_all(aircraft, textures, |i, n| ctx.send(Msg::Progress(i as f64 / n.max(1) as f64)))?;
+        let s = crate::textures::cap_colour(aircraft, textures, |i, n| ctx.send(Msg::Progress(i as f64 / n.max(1) as f64)))?;
         if s.resized > 0 {
             ctx.log(format!("Textures: {} resized to {textures} px", s.resized));
         }
     }
+    if let Some(cap) = normal_cap(textures, build) {
+        ctx.status(format!("Fitting the normal maps to {cap} px..."));
+        let s = crate::textures::cap_normals(aircraft, cap, |i, n| ctx.send(Msg::Progress(i as f64 / n.max(1) as f64)))?;
+        if s.resized > 0 {
+            ctx.log(format!("Normal maps: {} resized to {cap} px", s.resized));
+        }
+    }
+    std::fs::write(aircraft.join(BUILD_FILE), serde_json::to_string(&build).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     std::fs::write(aircraft.join(TEXTURES_FILE), textures.to_string()).map_err(|e| e.to_string())
 }
 
@@ -556,6 +642,7 @@ pub fn takeover(xplane: PathBuf) -> Result<String, String> {
         xplane12: None,
         sounds: None,
         sounds_apply: false,
+        build: None,
     };
     work(&a, &Ctx { json: false, sink: None })
 }
@@ -574,6 +661,8 @@ fn work(a: &Answers, ctx: &Ctx) -> Result<String, String> {
     if xp11() {
         textures = textures.min(FULL_TEXTURES);
     }
+    let have_build = installed_build(&a.xplane);
+    let mut build = if xp11() { Build::default() } else { a.build.or(have_build).unwrap_or_default() };
     let (mut wipe, mut first) = plan(&latest.chain, before.as_deref(), a.clean);
     let aircraft = a.xplane.join(aircraft_dir());
     let work_root = std::env::temp_dir().join(format!("fbw-a380x-xp-{}{}", if xp11() { "11-" } else { "" }, latest.version));
@@ -584,6 +673,21 @@ fn work(a: &Answers, ctx: &Ctx) -> Result<String, String> {
     if textures > FULL_TEXTURES && !pack.iter().any(|f| f.component == PACK_8K) {
         return Err("This release has no 8K texture pack yet. Choose the 4K or 2K version.".into());
     }
+    let mut extra: Vec<ReleaseFile> = Vec::new();
+    for component in build.packs() {
+        let files = pack_files(&a.repo, &latest, component, |url| github_get(url)?.into_string().map_err(|e| e.to_string()))?;
+        if files.is_empty() {
+            ctx.log(format!("This release has no {component} pack yet; the aircraft keeps its own files for it"));
+            build = build.without(component);
+            continue;
+        }
+        extra.extend(files);
+    }
+    if !wipe && have_build.is_some_and(|h| h.needs_base_again(build)) {
+        ctx.log("Turning a pack off needs the aircraft's own files back, so it is installed again from its base".to_owned());
+        wipe = true;
+        first = 0;
+    }
     if !wipe && have_textures.is_some_and(|have| have < FULL_TEXTURES && textures > have) {
         ctx.log(format!("{textures} px textures need the aircraft downloaded again (it has {} px ones)", have_textures.unwrap_or_default()));
         wipe = true;
@@ -591,9 +695,9 @@ fn work(a: &Answers, ctx: &Ctx) -> Result<String, String> {
     }
     if !wipe && first >= latest.chain.len() {
         apply_sounds(a, &aircraft, &work_root, ctx)?;
-        if have_textures != Some(textures) {
-            apply_textures(&aircraft, textures, &pack, &work_root.join("textures"), ctx)?;
-            return Ok(format!("Textures set to {textures} px"));
+        if have_textures != Some(textures) || have_build != Some(build) {
+            apply_textures(&aircraft, textures, &pack, build, &extra, &work_root.join("textures"), ctx)?;
+            return Ok(format!("Aircraft set to {textures} px textures{}", describe(build)));
         }
         return Ok(format!("Already up to date ({})", latest.version));
     }
@@ -620,7 +724,7 @@ fn work(a: &Answers, ctx: &Ctx) -> Result<String, String> {
             unzip(&work_root.join(&f.name), dir)?;
         }
     }
-    apply_textures(&aircraft, textures, &pack, &work_root.join("textures"), ctx)?;
+    apply_textures(&aircraft, textures, &pack, build, &extra, &work_root.join("textures"), ctx)?;
     apply_sounds(a, &aircraft, &work_root, ctx)?;
     if let Some(cap) = a.cockpit_cap {
         ctx.status(format!("Resizing the cockpit textures to {cap} px..."));
@@ -1968,5 +2072,41 @@ mod tests {
         assert_eq!(mega_download(SOUND_PACK_URL, &dir.join("pack.zip")).unwrap(), SOUND_PACK_SHA256);
         let sasl = stream_to(ureq::get(SASL_URL).call().unwrap().into_reader(), &dir.join("sasl.zip"), |b| b.to_vec()).unwrap();
         assert_eq!(sasl, SASL_SHA256);
+    }
+}
+
+#[cfg(test)]
+mod build_tests {
+    use super::*;
+
+    #[test]
+    fn each_choice_asks_for_its_own_pack() {
+        assert!(Build::default().packs().is_empty(), "the shipped aircraft needs no pack");
+        let all = Build { normals: 4096, cockpit_full: true, cabin_full: true };
+        assert_eq!(all.packs(), [PACK_COCKPIT_FULL, PACK_CABIN_FULL, PACK_NORMALS_4K]);
+        assert!(Build { normals: 1024, ..Default::default() }.packs().is_empty(), "1K normals are a resize, not a download");
+    }
+
+    #[test]
+    fn only_turning_a_pack_off_needs_the_base_again() {
+        let full = Build { normals: 4096, cockpit_full: true, cabin_full: true };
+        assert!(full.needs_base_again(Build { cockpit_full: false, ..full }));
+        assert!(full.needs_base_again(Build { cabin_full: false, ..full }));
+        assert!(!full.needs_base_again(Build { normals: 1024, ..full }), "4K to 1K is a resize");
+        assert!(!Build::default().needs_base_again(full), "turning packs on lays them over");
+    }
+
+    #[test]
+    fn normal_maps_follow_their_own_choice_not_the_texture_size() {
+        assert_eq!(normal_cap(2048, Build::default()), Some(2048), "no choice: as before, the texture size");
+        assert_eq!(normal_cap(1024, Build { normals: 4096, ..Default::default() }), None, "4K normals stay 4K under 1K textures");
+        assert_eq!(normal_cap(8192, Build { normals: 1024, ..Default::default() }), Some(1024));
+    }
+
+    #[test]
+    fn a_release_without_a_pack_drops_only_that_choice() {
+        let full = Build { normals: 4096, cockpit_full: true, cabin_full: true };
+        assert_eq!(full.without(PACK_CABIN_FULL), Build { cabin_full: false, ..full });
+        assert_eq!(full.without(PACK_NORMALS_4K).normals, 0);
     }
 }

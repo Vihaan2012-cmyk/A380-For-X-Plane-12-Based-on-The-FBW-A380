@@ -175,6 +175,22 @@ pub fn cap_all(aircraft: &Path, cap: u32, progress: impl FnMut(usize, usize)) ->
     cap_files(&all_textures(aircraft), power_of_two_at_most(cap), progress)
 }
 
+/// A normal map, by the converter's `_NML` suffix.
+pub fn is_normal_map(path: &Path) -> bool {
+    path.file_stem().is_some_and(|s| s.to_string_lossy().to_ascii_uppercase().ends_with("_NML"))
+}
+
+/// Every texture but the normal maps, which follow their own choice.
+pub fn cap_colour(aircraft: &Path, cap: u32, progress: impl FnMut(usize, usize)) -> Result<Summary, String> {
+    let files: Vec<PathBuf> = all_textures(aircraft).into_iter().filter(|p| !is_normal_map(p)).collect();
+    cap_files(&files, power_of_two_at_most(cap), progress)
+}
+
+pub fn cap_normals(aircraft: &Path, cap: u32, progress: impl FnMut(usize, usize)) -> Result<Summary, String> {
+    let files: Vec<PathBuf> = all_textures(aircraft).into_iter().filter(|p| is_normal_map(p)).collect();
+    cap_files(&files, power_of_two_at_most(cap), progress)
+}
+
 pub fn cap_cockpit(aircraft: &Path, cap: u32, progress: impl FnMut(usize, usize)) -> Result<Summary, String> {
     let files = cockpit_only(&aircraft.join("objects"));
     if files.is_empty() {

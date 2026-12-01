@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
-use a380x_xp_engine::install::{self, Answers, Ctx, Msg, Remembered, Sounds};
+use a380x_xp_engine::install::{self, Answers, Build, Ctx, Msg, Remembered, Sounds};
 use a380x_xp_engine::liveries::{self, Livery};
 use a380x_xp_engine::DEFAULT_REPO;
 use native_windows_gui as nwg;
@@ -13,13 +13,14 @@ use native_windows_gui as nwg;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const TITLE: &str = "A380 for X-Plane";
 const TEXTURES: [(u32, &str); 4] = [(1024, "1K"), (2048, "2K"), (4096, "4K"), (8192, "8K")];
-const NORMALS: [&str; 3] = ["1K", "2K", "4K"];
+const NORMALS: [(u32, &str); 2] = [(1024, "1K"), (4096, "4K")];
 const DETAIL: [&str; 2] = ["Full", "Decimated"];
 const SOUNDS: [(Sounds, &str); 2] = [(Sounds::Ftsim, "FTSiM+"), (Sounds::Fbw, "FlyByWire")];
 
 struct Status {
     installed: Option<String>,
     textures: Option<u32>,
+    build: Option<Build>,
     latest: Result<String, String>,
 }
 
@@ -140,11 +141,11 @@ impl App {
             label(w, text, None, (20, 291 + i as i32 * 34), (90, 22), &mut ui.labels[i])?;
         }
         combo(w, TEXTURES.iter().map(|t| t.1).collect(), 2, (110, 288), &mut ui.textures)?;
-        combo(w, NORMALS.to_vec(), 1, (110, 322), &mut ui.normals)?;
+        combo(w, NORMALS.iter().map(|n| n.1).collect(), 1, (110, 322), &mut ui.normals)?;
         combo(w, DETAIL.to_vec(), 0, (110, 356), &mut ui.cockpit)?;
         combo(w, DETAIL.to_vec(), 0, (110, 390), &mut ui.cabin)?;
         combo(w, SOUNDS.iter().map(|s| s.1).collect(), 0, (110, 424), &mut ui.sounds)?;
-        label(w, "Normal map, cockpit and cabin choices arrive with the next release.", None, (20, 460), (600, 20), &mut ui.note)?;
+        label(w, "Full adds FlyByWire's whole cockpit and cabin detail; Decimated is lighter on older computers.", None, (20, 460), (600, 20), &mut ui.note)?;
 
         button(w, "Liveries…", (20, 492), (195, 30), &mut ui.liveries)?;
         button(w, "Uninstall", (223, 492), (195, 30), &mut ui.uninstall)?;
@@ -194,9 +195,6 @@ impl App {
         let (tx, rx) = channel();
         let app = Rc::new(App { ui, state: RefCell::new(State::default()), tx, rx, handlers: RefCell::new(Vec::new()) });
         app.bind();
-        for c in [&app.ui.normals, &app.ui.cockpit, &app.ui.cabin] {
-            c.set_enabled(false);
-        }
         app.pick_sim(false);
         Ok(app)
     }
@@ -269,7 +267,9 @@ impl App {
         install::set_xp11(xp11);
         let found = Remembered::load().xplane.filter(|p| p.join("Aircraft").is_dir() && !xp11).or_else(install::detect_xplane);
         self.ui.folder.set_text(&found.map(|p| p.display().to_string()).unwrap_or_default());
-        self.ui.textures.set_enabled(!xp11);
+        for c in [&self.ui.textures, &self.ui.normals, &self.ui.cockpit, &self.ui.cabin] {
+            c.set_enabled(!xp11);
+        }
         self.refresh();
     }
 
@@ -286,8 +286,9 @@ impl App {
             install::set_xp11(xp11);
             let installed = xplane.as_deref().and_then(install::installed_version);
             let textures = xplane.as_deref().and_then(install::installed_textures);
+            let build = xplane.as_deref().and_then(install::installed_build);
             let latest = install::latest_release(DEFAULT_REPO).map(|r| r.version);
-            let _ = tx.send(Event::Status(Status { installed, textures, latest }));
+            let _ = tx.send(Event::Status(Status { installed, textures, build, latest }));
             notice.notice();
         });
     }
@@ -336,6 +337,11 @@ impl App {
             xplane12: None,
             sounds: Some(sounds),
             sounds_apply: true,
+            build: (!self.xp11()).then(|| Build {
+                normals: NORMALS[self.ui.normals.selection().unwrap_or(1)].0,
+                cockpit_full: self.ui.cockpit.selection() == Some(0),
+                cabin_full: self.ui.cabin.selection() == Some(0),
+            }),
         };
         self.ui.line.set_text("Starting…");
         self.start(move |ctx| {
@@ -419,6 +425,11 @@ impl App {
                     self.ui.detail.set_text(&detail);
                     if let Some(i) = s.textures.and_then(|t| TEXTURES.iter().position(|x| x.0 == t)) {
                         self.ui.textures.set_selection(Some(i));
+                    }
+                    if let Some(b) = s.build {
+                        self.ui.normals.set_selection(Some(if b.normals == 1024 { 0 } else { 1 }));
+                        self.ui.cockpit.set_selection(Some(if b.cockpit_full { 0 } else { 1 }));
+                        self.ui.cabin.set_selection(Some(if b.cabin_full { 0 } else { 1 }));
                     }
                     self.state.borrow_mut().status = Some(s);
                     self.update_buttons();
