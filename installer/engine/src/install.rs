@@ -716,6 +716,7 @@ fn work(a: &Answers, ctx: &Ctx) -> Result<String, String> {
             let _ = std::fs::remove_dir_all(&work_root);
             return Ok(format!("Aircraft set to {textures} px textures{}", describe(build)));
         }
+        install_platform_plugin(&aircraft, ctx)?;
         return Ok(format!("Already up to date ({})", latest.version));
     }
     let todo = &latest.chain[first..];
@@ -759,6 +760,7 @@ fn work(a: &Answers, ctx: &Ctx) -> Result<String, String> {
             summary.kept
         ));
     }
+    install_platform_plugin(&aircraft, ctx)?;
     Remembered { xplane: Some(a.xplane.clone()), converter: a.converter.clone(), cockpit_cap: a.cockpit_cap }.save();
     // Downloads and the unpacked release only help a retry; a failed run returns early and keeps them.
     let _ = std::fs::remove_dir_all(&work_root);
@@ -771,6 +773,51 @@ fn work(a: &Answers, ctx: &Ctx) -> Result<String, String> {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Release asset, installed name: the plugin and native screens CI builds for this OS (releases carry win.xpl only).
+fn platform_files() -> Option<[(&'static str, &'static str); 2]> {
+    if cfg!(target_os = "macos") {
+        Some([("fbw_a380_systems-mac.xpl", "mac.xpl"), ("liba380_displays-mac.dylib", "liba380_displays.dylib")])
+    } else if cfg!(target_os = "linux") {
+        Some([("fbw_a380_systems-linux-x64.xpl", "lin.xpl"), ("liba380_displays-linux-x64.so", "liba380_displays.so")])
+    } else {
+        None
+    }
+}
+
+/// On macOS and Linux, puts this OS's plugin and screens library from the newest release that has them into plugins/fbw_a380_systems/64.
+fn install_platform_plugin(aircraft: &Path, ctx: &Ctx) -> Result<(), String> {
+    let Some(files) = platform_files().filter(|_| !xp11()) else { return Ok(()) };
+    let list = github_get(&format!("https://api.github.com/repos/{}/releases?per_page=10", crate::mirror::OFFICIAL_REPO))?.into_string().map_err(|e| e.to_string())?;
+    let releases: serde_json::Value = serde_json::from_str(&list).map_err(|e| format!("release list: {e}"))?;
+    let asset = |r: &serde_json::Value, name: &str| r["assets"].as_array().into_iter().flatten().find(|a| a["name"] == name).cloned();
+    let Some(r) = releases.as_array().into_iter().flatten().find(|r| !r["draft"].as_bool().unwrap_or(false) && files.iter().all(|(n, _)| asset(r, n).is_some())) else {
+        ctx.log("No release has this computer's plugin yet; the aircraft is installed without it.");
+        return Ok(());
+    };
+    let dir = aircraft.join("plugins").join("fbw_a380_systems").join("64");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let tag = r["tag_name"].as_str().unwrap_or("");
+    let stamp = dir.join("platform_plugin.txt");
+    let want = files.iter().map(|(n, _)| format!("{tag} {n} {}", asset(r, n).map_or(0, |a| a["size"].as_u64().unwrap_or(0)))).collect::<Vec<_>>().join("
+");
+    if std::fs::read_to_string(&stamp).is_ok_and(|s| s == want) && files.iter().all(|(_, to)| dir.join(to).is_file()) {
+        return Ok(());
+    }
+    for (name, to) in files {
+        ctx.status(format!("Downloading the {} plugin files ({name})...", if cfg!(target_os = "macos") { "macOS" } else { "Linux" }));
+        let url = asset(r, name).and_then(|a| a["browser_download_url"].as_str().map(str::to_string)).ok_or_else(|| format!("{name}: no download URL"))?;
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::Read::take(github_get(&url)?.into_reader(), 512 << 20), &mut bytes).map_err(|e| format!("{name}: {e}"))?;
+        std::fs::write(dir.join(to), &bytes).map_err(|e| format!("{}: {e}", dir.join(to).display()))?;
+        if cfg!(target_os = "macos") {
+            let _ = std::process::Command::new("codesign").args(["--force", "--sign", "-"]).arg(dir.join(to)).status();
+        }
+        ctx.log(format!("Installed {to} from {tag}"));
+    }
+    std::fs::write(&stamp, want).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// The A380's .acf and airfoils are built from Laminar's A330-300, so a base install checks it first (#77).
 fn laminar_a330_problem(xplane: &Path) -> Option<String> {
     let dir = xplane.join("Aircraft").join("Laminar Research").join("Airbus A330-300");
