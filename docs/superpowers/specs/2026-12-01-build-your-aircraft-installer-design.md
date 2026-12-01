@@ -3,7 +3,7 @@
 Two sub-projects, built in this order:
 
 1. **Packs**: the release ships the choices below as separate packs, and the installer engine installs the combination a user picks.
-2. **Installer**: a small native Windows window (Rust, native-windows-gui) around the engine, replacing the Electron installer.
+2. **Installer**: a small native window (Rust, egui) around the engine, on Windows, macOS and Linux, replacing the Electron installer and the beta scripts.
 
 ## Choices
 
@@ -118,14 +118,28 @@ All downloads go through the release mirror (`installer/engine/src/mirror.rs` an
 
 ### Build
 
-- **Crate:** `installer/native`, a Rust binary using `native-windows-gui` 1.0.13, the same toolkit as AMDB Bridge.
-- **Output:** one exe, published with each release as `A380-for-X-Plane-Installer-<version>.exe`. A small `installer.json` (`{"version", "name", "sha256"}`) goes with it. The exe needs no install step of its own.
-- **Platforms:** Windows only. Mac and Linux keep `tools/beta/mac.sh` and `linux.sh`.
+- **Crate:** `installer/native`, a Rust binary using `eframe`/`egui` with the `glow` (OpenGL) renderer. The window is fixed-size, small and rectangular, with only the controls in the mockup.
+- **Outputs per release**, each a single file with no install step of its own:
+
+  | OS | File |
+  |---|---|
+  | Windows | `A380-for-X-Plane-Installer-<version>-windows-x64.exe` |
+  | macOS | `A380-for-X-Plane-Installer-<version>-macos.zip`, a universal (arm64 + x86_64) `.app`, signed ad hoc |
+  | Linux | `A380-for-X-Plane-Installer-<version>-linux-x64`, an executable |
+
+  `installer.json` lists each file's name and SHA-256: `{"version", "files": {"windows"|"macos"|"linux": {"name", "sha256"}}}`.
+- **CI:** a GitHub Actions workflow (`.github/workflows/release-binaries.yml`) runs on each published release, or by hand.
+  - **Windows and Linux runners:** build the installer for their OS.
+  - **macOS runner:** builds the installer, and also the plugin as `mac.xpl` (universal, with the `machofix` repair from the beta script) plus the native screens library (PR #79's `mac-displays.yml`).
+  - **Ubuntu 22.04 runner:** also builds the plugin as `lin.xpl` plus `liba380_displays-linux-x64.so`.
+  - Every file built is attached to the release.
+- **Plugin per OS:** the release manifest gets the components `plugin-mac` and `plugin-linux`. The engine installs the one for the OS it runs on into `plugins/fbw_a380_systems/64/`, next to the Windows `win.xpl` that is already in the aircraft zip. The beta scripts stay in the repo for developers.
 
 ### Engine as a library
 
 - `installer/engine` becomes a library crate (`src/lib.rs`), with `main.rs` as a thin command-line front end over it.
-- The window runs each engine command on a worker thread. `install::Ctx` gets a variant that sends each `Msg` (status, progress, log, done) over a channel. The window wakes on a `nwg::Notice` and updates the progress bar, status text and log.
+- The window runs each engine command on a worker thread. `install::Ctx` gets a variant that sends each `Msg` (status, progress, log, done) over a channel. Each message calls `egui::Context::request_repaint`, and the window updates the progress bar, status text and log.
+- The engine's Windows-only parts (the registry lookups in `amdb.rs`, the updater takeover) are behind `cfg(windows)`. X-Plane detection on macOS and Linux reads `~/Library/Preferences/x-plane_install_12.txt` and `~/.x-plane/x-plane_install_12.txt` respectively.
 
 ### Behaviour
 
@@ -134,14 +148,15 @@ All downloads go through the release mirror (`installer/engine/src/mirror.rs` an
 - **Install / Update:** runs `install` with the chosen options. Every control is disabled while the engine runs.
 - **Uninstall:** runs `uninstall` after a yes/no confirmation.
 - **Liveries…:** opens a second window with a list view: each livery's name, a 2K/4K choice, whether it's installed, and Install and Remove buttons. It uses `liveries`, `livery-install` and `livery-remove`.
-- **Self-update:** at start, the window reads the mirror's `releases.json` for the newest release asset named `A380-for-X-Plane-Installer-<version>.exe`. If that version is newer than its own, the **Update** button appears. The button:
-  1. Downloads the exe.
-  2. Checks the SHA-256 listed in that release's `installer.json`.
-  3. Renames the running exe to `.old`.
-  4. Puts the new exe in its place.
+- **Self-update:** at start, the window reads the newest `installer.json` from the mirror's `releases.json`. If that version is newer than its own, the **Update** button appears. The button:
+  1. Downloads this OS's file.
+  2. Checks its SHA-256.
+  3. Renames the running executable (on macOS, the `.app`) to `.old`.
+  4. Puts the new one in its place.
   5. Restarts.
   
-  The next start deletes the `.old` file.
+  The next start deletes the `.old` copy.
+- **macOS quarantine:** the `.app` is signed ad hoc, so the first launch needs right-click → Open. After that, the installer clears the quarantine flag on the plugin files it writes, so X-Plane can load them.
 
 ### Leaving Electron
 
