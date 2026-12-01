@@ -216,6 +216,16 @@ def main():
     a = p.parse_args()
     s = secrets(os.environ["B2_SECRETS"])
     rels = releases(a.repo)
+    # Files only B2 has (an earlier --local) stay listed: GitHub's release list does not know them.
+    try:
+        listed = json.loads(http(f"{MIRROR}/releases.json", headers={"User-Agent": "a380-b2-mirror"}))
+    except Exception:
+        listed = []
+    for old in listed:
+        r = next((r for r in rels if r["tag_name"] == old["tag_name"]), None)
+        if r is not None:
+            names = {x["name"] for x in r["assets"]}
+            r["assets"] += [x for x in old["assets"] if x["name"] not in names]
     local_files = {}
     for spec in a.local:
         tag, folder = spec.split("=", 1)
