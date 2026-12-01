@@ -1,1 +1,13 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" y1="0" x2="0.35" y2="1"><stop offset="0" stop-color="#0A2A6B"/><stop offset="1" stop-color="#1E88FF"/></linearGradient></defs><rect width="64" height="64" rx="14" fill="url(#g)"/><path d="M15 50 L33 12 L41 12 L37 36 L50 36 L50 44 L35 44 L33 50 Z" fill="#fff"/><path d="M36 20 L40 20 L38.6 28 L34.6 28 Z" fill="#00C8FF"/></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+<defs><linearGradient id="g" x1="0" y1="0" x2="0.35" y2="1"><stop offset="0" stop-color="#0A2A6B"/><stop offset="1" stop-color="#1E88FF"/></linearGradient></defs>
+<rect width="64" height="64" rx="14" fill="url(#g)"/>
+<g transform="translate(2.85 21.3) scale(0.55)">
+<path d="M44 29 L70 45 L77 45 L60 29 Z" fill="#bcdcff"/>
+<path d="M80 13 L93 -6 L100 -6 L99 18 Z" fill="#fff"/>
+<path d="M4 25 C4 15 11 10.5 24 10.5 L82 10.5 C90 10.5 96 13 100 17 L100 21 C94 25 86 29 76 31 L14 32 C7 32 4 29.5 4 25 Z" fill="#fff"/>
+<path d="M86 22 L101 18 L102.5 21 L88 25.5 Z" fill="#bcdcff"/>
+<rect x="46" y="33" width="12" height="6" rx="3" fill="#fff"/>
+<rect x="60" y="36.5" width="11" height="5.5" rx="2.75" fill="#fff"/>
+<path d="M7.5 20.2 L13.8 17.6 L14.8 20.6 L8.6 22 Z" fill="#0F4FB0"/>
+<g fill="#1E6FD9"><rect x="26" y="15.6" width="2.2" height="2.6" rx="1" /><rect x="31" y="15.6" width="2.2" height="2.6" rx="1" /><rect x="36" y="15.6" width="2.2" height="2.6" rx="1" /><rect x="41" y="15.6" width="2.2" height="2.6" rx="1" /><rect x="46" y="15.6" width="2.2" height="2.6" rx="1" /><rect x="51" y="15.6" width="2.2" height="2.6" rx="1" /><rect x="56" y="15.6" width="2.2" height="2.6" rx="1" /><rect x="61" y="15.6" width="2.2" height="2.6" rx="1" /><rect x="66" y="15.6" width="2.2" height="2.6" rx="1" /><rect x="71" y="15.6" width="2.2" height="2.6" rx="1" /><rect x="76" y="15.6" width="2.2" height="2.6" rx="1" /><rect x="20" y="23.2" width="2.2" height="2.6" rx="1" /><rect x="25" y="23.2" width="2.2" height="2.6" rx="1" /><rect x="30" y="23.2" width="2.2" height="2.6" rx="1" /><rect x="35" y="23.2" width="2.2" height="2.6" rx="1" /><rect x="40" y="23.2" width="2.2" height="2.6" rx="1" /><rect x="45" y="23.2" width="2.2" height="2.6" rx="1" /><rect x="64" y="23.2" width="2.2" height="2.6" rx="1" /><rect x="69" y="23.2" width="2.2" height="2.6" rx="1" /><rect x="74" y="23.2" width="2.2" height="2.6" rx="1" /><rect x="79" y="23.2" width="2.2" height="2.6" rx="1" /></g>
+</g></svg>
