@@ -1,14 +1,8 @@
-mod amdb;
-mod chain;
-mod install;
-mod liveries;
-mod textures;
+use a380x_xp_engine::{amdb, install, liveries, textures, DEFAULT_REPO};
 
 use std::path::PathBuf;
 
 use install::{Answers, Ctx, Remembered};
-
-pub const DEFAULT_REPO: &str = "Vihaan2012-cmyk/A380-For-X-Plane-12-Based-on-The-FBW-A380";
 
 fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
@@ -35,7 +29,7 @@ fn usage() -> ! {
 
 /// Lines for the installer's window, or plain text for a person (`FBW_XP_PLAIN`).
 fn ctx() -> Ctx {
-    Ctx { json: std::env::var_os("FBW_XP_PLAIN").is_none() }
+    Ctx { json: std::env::var_os("FBW_XP_PLAIN").is_none(), sink: None }
 }
 
 fn finish(result: Result<String, String>) {

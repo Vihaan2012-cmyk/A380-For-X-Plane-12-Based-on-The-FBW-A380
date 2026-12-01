@@ -5,6 +5,10 @@ edition = "2021"
 license = "GPL-3.0-or-later"
 description = "Installs and updates the unofficial FlyByWire A380X for X-Plane 12; driven by the installer app."
 
+[lib]
+name = "a380x_xp_engine"
+path = "src/lib.rs"
+
 [[bin]]
 name = "a380x-xp-engine"
 path = "src/main.rs"
