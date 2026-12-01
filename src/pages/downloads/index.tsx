@@ -5,11 +5,16 @@ import Container from '../../components/Utils/Container';
 import Button from '../../components/Button/Button';
 import { links } from '../../constants/links';
 
-const Platform = (props: { name: string, note: string, label: string, link: string }) => (
+const Platform = (props: { name: string, note: string, label: string, link: string, script?: string }) => (
     <div className="flex flex-col gap-y-2 rounded-lg bg-navy-light p-6">
         <h3>{props.name}</h3>
-        <p className="text-white/70">{props.note}</p>
+        <p className="grow text-white/70">{props.note}</p>
         <Button theme="primary" link={props.link}>{props.label}</Button>
+        {props.script && (
+            <a className="text-sm text-white/60 underline" href={props.script}>
+                Or build it from source with the script
+            </a>
+        )}
     </div>
 );
 
@@ -30,9 +35,9 @@ const Downloads: NextPage = () => (
         </Section>
         <Section theme="dark" className="pt-0">
             <Container className="grid gap-6 lg:grid-cols-3">
-                <Platform name="Windows" note="Windows 10 or 11, 64-bit. X-Plane 12 or X-Plane 11." label="Download for Windows" link={links.installer_windows} />
-                <Platform name="macOS" note="Apple silicon or Intel. The installer for macOS is on its way; until then, this script builds the aircraft from source on your Mac." label="Get the macOS script" link={links.beta_mac} />
-                <Platform name="Linux" note="x86-64 with glibc 2.38 or later. The installer for Linux is on its way; until then, this script builds the aircraft from source." label="Get the Linux script" link={links.beta_linux} />
+                <Platform name="Windows" note="Windows 10 or 11, 64-bit, with X-Plane 12. It updates itself and the aircraft from then on." label="Download for Windows" link={links.installer_windows} />
+                <Platform name="macOS" note="Apple silicon or Intel, macOS 11 or later. Beta: the installer puts in the aircraft with its macOS plugin. Unzip it, then right-click the app and choose Open the first time." label="Download for macOS" link={links.installer_mac} script={links.beta_mac} />
+                <Platform name="Linux" note="x86-64 with glibc 2.38 or later (Ubuntu 24.04, Fedora 39, Debian 13). Beta: the installer puts in the aircraft with its Linux plugin. Make the file executable, then run it." label="Download for Linux" link={links.installer_linux} script={links.beta_linux} />
             </Container>
         </Section>
         <Section theme="light">

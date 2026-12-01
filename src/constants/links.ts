@@ -8,6 +8,8 @@ export const links: { [name: string]: string } = {
     license: `${repo}/blob/main/LICENSE`,
     thirdPartyNotices: `${repo}/blob/main/THIRD_PARTY_NOTICES.txt`,
     installer_windows: `${repo}/releases/latest/download/A380-for-X-Plane-Installer-windows-x64.exe`,
+    installer_mac: `${repo}/releases/latest/download/A380-for-X-Plane-Installer-macos.zip`,
+    installer_linux: `${repo}/releases/latest/download/A380-for-X-Plane-Installer-linux-x64`,
     beta_mac: `${repo}/releases/latest/download/mac.sh`,
     beta_linux: `${repo}/releases/latest/download/linux.sh`,
     flybywire: 'https://flybywiresim.com/',
