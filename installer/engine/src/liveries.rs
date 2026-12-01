@@ -97,9 +97,7 @@ pub fn available(repo: &str) -> Result<Vec<Livery>, String> {
         }
         return index_from(&text, &assets);
     }
-    let list = github_get(&format!("https://api.github.com/repos/{repo}/releases?per_page=30"))?
-        .into_string()
-        .map_err(|e| format!("GitHub's release list: {e}"))?;
+    let list = crate::mirror::release_list(repo)?;
     let releases: Vec<GhRelease> = serde_json::from_str(&list).map_err(|e| format!("GitHub's release list: {e}"))?;
     let release = releases
         .into_iter()

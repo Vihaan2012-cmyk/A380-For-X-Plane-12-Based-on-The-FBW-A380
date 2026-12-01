@@ -113,6 +113,10 @@ struct GhAsset {
 }
 
 pub fn github_get(url: &str) -> Result<ureq::Response, String> {
+    get_once(url).or_else(|e| crate::mirror::github_twin(url).map_or(Err(e), |twin| get_once(&twin)))
+}
+
+fn get_once(url: &str) -> Result<ureq::Response, String> {
     ureq::get(url)
         .set("User-Agent", "fbw-a380x-installer")
         .set("Accept", "application/vnd.github+json")
@@ -136,9 +140,7 @@ pub fn pick_release(releases_json: &str) -> Result<(String, Vec<(String, String)
 }
 
 pub fn latest_release(repo: &str) -> Result<Release, String> {
-    let list = github_get(&format!("https://api.github.com/repos/{repo}/releases?per_page=30"))?
-        .into_string()
-        .map_err(|e| format!("GitHub's release list: {e}"))?;
+    let list = crate::mirror::release_list(repo)?;
     let (manifest_url, assets) = pick_release(&list)?;
     let text = github_get(&manifest_url)?.into_string().map_err(|e| format!("manifest.json: {e}"))?;
     release_from(&text, &assets, repo)
@@ -162,7 +164,7 @@ pub fn release_from(manifest_json: &str, assets: &[(String, String)], repo: &str
     } else {
         for entry in &mut chain {
             for f in &mut entry.files {
-                f.url = format!("https://github.com/{repo}/releases/download/v{}/{}", entry.version, f.name);
+                f.url = crate::mirror::file_url(repo, &format!("v{}", entry.version), &f.name);
             }
         }
     }
@@ -411,7 +413,7 @@ pub fn pack_files(repo: &str, latest: &Release, component: &str, fetch: impl Fn(
         return Ok(own);
     }
     for entry in latest.chain.iter().rev().filter(|e| e.version != latest.version) {
-        let url = format!("https://github.com/{repo}/releases/download/v{}/manifest.json", entry.version);
+        let url = crate::mirror::file_url(repo, &format!("v{}", entry.version), "manifest.json");
         let Ok(text) = fetch(&url) else { continue };
         let Ok(manifest) = serde_json::from_str::<Manifest>(&text) else { continue };
         let found: Vec<ReleaseFile> = manifest
@@ -419,7 +421,7 @@ pub fn pack_files(repo: &str, latest: &Release, component: &str, fetch: impl Fn(
             .into_iter()
             .filter(|f| f.component == component)
             .map(|mut f| {
-                f.url = format!("https://github.com/{repo}/releases/download/v{}/{}", entry.version, f.name);
+                f.url = crate::mirror::file_url(repo, &format!("v{}", entry.version), &f.name);
                 f
             })
             .collect();
@@ -488,11 +490,17 @@ pub fn uninstall(xplane: &Path, ctx: &Ctx) -> Result<String, String> {
 
 pub struct Ctx {
     pub json: bool,
+    /// The installer window's channel; when set, messages go there instead of stdout.
+    pub sink: Option<std::sync::mpsc::Sender<Msg>>,
 }
 
 impl Ctx {
     pub fn send(&self, m: Msg) {
         use std::io::Write as _;
+        if let Some(sink) = &self.sink {
+            let _ = sink.send(m);
+            return;
+        }
         if self.json {
             let line = match m {
                 Msg::Status(s) => serde_json::json!({ "kind": "status", "text": s }),
@@ -549,7 +557,7 @@ pub fn takeover(xplane: PathBuf) -> Result<String, String> {
         sounds: None,
         sounds_apply: false,
     };
-    work(&a, &Ctx { json: false })
+    work(&a, &Ctx { json: false, sink: None })
 }
 
 fn work(a: &Answers, ctx: &Ctx) -> Result<String, String> {
@@ -1058,6 +1066,21 @@ pub(crate) fn download(url: &str, path: &Path, f: &ReleaseFile, ctx: &Ctx, done:
         ctx.log(format!("{} already downloaded and verified", f.name));
         return Ok(());
     }
+    let start = *done;
+    match download_from(url, path, f, ctx, done, total) {
+        Err(e) => match crate::mirror::github_twin(url) {
+            Some(twin) => {
+                ctx.log(format!("{e}; downloading {} from GitHub instead", f.name));
+                *done = start;
+                download_from(&twin, path, f, ctx, done, total)
+            }
+            None => Err(e),
+        },
+        ok => ok,
+    }
+}
+
+fn download_from(url: &str, path: &Path, f: &ReleaseFile, ctx: &Ctx, done: &mut u64, total: u64) -> Result<(), String> {
     let response = ureq::get(url).set("User-Agent", "fbw-a380x-installer").call().map_err(|e| format!("download {}: {e}", f.name))?;
     let mut reader = response.into_reader();
     let mut out = std::fs::File::create(path).map_err(|e| e.to_string())?;
@@ -1563,7 +1586,7 @@ fn run_program(program: &Path, args: &[String], ctx: &Ctx) -> Result<(), String>
     if let Some(err) = child.stderr.take() {
         let json = ctx.json;
         std::thread::spawn(move || {
-            let ctx = Ctx { json };
+            let ctx = Ctx { json, sink: None };
             for line in std::io::BufReader::new(err).lines().map_while(Result::ok) {
                 ctx.log(line);
             }

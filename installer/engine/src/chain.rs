@@ -118,6 +118,10 @@ pub fn extract(span: &[u8], m: &Member) -> Result<Vec<u8>, String> {
 }
 
 pub fn http_range(url: &str, start: u64, end: u64) -> Result<Vec<u8>, String> {
+    range_once(url, start, end).or_else(|e| crate::mirror::github_twin(url).map_or(Err(e), |twin| range_once(&twin, start, end)))
+}
+
+fn range_once(url: &str, start: u64, end: u64) -> Result<Vec<u8>, String> {
     let response = ureq::get(url)
         .set("User-Agent", "fbw-a380x-installer")
         .set("Range", &format!("bytes={start}-{}", end.saturating_sub(1)))
