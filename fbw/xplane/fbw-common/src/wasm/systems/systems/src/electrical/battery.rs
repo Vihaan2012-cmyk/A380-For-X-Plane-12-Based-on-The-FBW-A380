@@ -352,6 +352,12 @@ impl Battery {
         overcharge_power * runaway_multiplier
     }
 
+    /// The resting voltage for the charge held, without the drop a load puts across
+    /// the battery's resistance: what a state-of-charge check should read.
+    pub fn open_circuit_potential(&self) -> ElectricPotential {
+        self.ocv_for_charge(self.charge)
+    }
+
     pub fn needs_charging(&self) -> bool {
         self.charge <= ElectricCharge::new::<ampere_hour>(Battery::RATED_CAPACITY_AMPERE_HOURS - 3.)
     }
@@ -901,6 +907,20 @@ mod tests {
             test_bed.run();
 
             assert_gt!(test_bed.current(1), ElectricCurrent::new::<ampere>(0.));
+        }
+
+        #[test]
+        fn a_heavy_load_sags_the_terminal_but_not_the_open_circuit_potential() {
+            let mut test_bed = BatteryTestBed::with_half_charged_batteries();
+
+            test_bed.command(|a| a.power_demand(Power::new::<watt>(4000.)));
+            // The draw reaches the terminal voltage on the step after it is consumed.
+            test_bed.run();
+            test_bed.run();
+
+            let below_soc_20 = ElectricPotential::new::<volt>(24.5);
+            assert_lt!(test_bed.potential(1), below_soc_20);
+            assert_gt!(test_bed.query(|a| a.battery_1.open_circuit_potential()), below_soc_20);
         }
 
         #[test]

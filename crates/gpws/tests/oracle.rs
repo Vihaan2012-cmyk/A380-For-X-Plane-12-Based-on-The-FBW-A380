@@ -63,6 +63,7 @@ fn replay(path: &PathBuf) -> usize {
 }
 
 #[test]
+#[ignore = "needs the FBW oracle goldens (E:/A380/fbw-build, or the env var above); run with --include-ignored"]
 fn every_golden_scenario_matches_flybywires_javascript() {
     let dir = golden_dir();
     if !dir.exists() {

@@ -47,6 +47,7 @@ fn same(a: &[(String, String, f64, Option<f64>)], b: &[(String, String, f64, Opt
 }
 
 #[test]
+#[ignore = "needs the FBW oracle goldens (E:/A380/fbw-build, or the env var above); run with --include-ignored"]
 fn light_sync_matches_the_original_typescript() {
     let Some(cases) = golden() else {
         eprintln!("light_sync.golden.json not found, skipping (run E:/A380/fbw-build/hosts-oracle/light_sync_oracle.mjs)");

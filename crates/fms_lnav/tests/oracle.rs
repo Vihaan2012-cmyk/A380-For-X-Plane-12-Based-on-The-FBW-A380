@@ -56,6 +56,7 @@ fn close(a: f64, b: f64, tol: f64) -> bool {
 }
 
 #[test]
+#[ignore = "needs the FBW oracle goldens (E:/A380/fbw-build, or the env var above); run with --include-ignored"]
 fn uplink_egll_kjfk_active_vectors_match_the_recording() {
     let Ok(text) = std::fs::read_to_string(GOLDEN) else {
         eprintln!("golden missing, skipping");

@@ -214,6 +214,7 @@ fn golden_dir() -> PathBuf {
 }
 
 #[test]
+#[ignore = "needs the FBW oracle goldens (E:/A380/fbw-build, or the env var above); run with --include-ignored"]
 fn native_matches_fbw_javascript_in_every_scenario() {
     let dir = golden_dir();
     let Ok(read) = std::fs::read_dir(&dir) else {

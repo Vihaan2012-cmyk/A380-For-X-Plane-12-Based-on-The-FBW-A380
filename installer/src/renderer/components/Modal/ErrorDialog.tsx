@@ -1,16 +1,7 @@
 import React, { FC, useState } from 'react';
 import { AlertModal } from 'renderer/components/Modal/index';
-import {
-  Clipboard,
-  ClipboardCheck,
-  Ethernet,
-  ExclamationTriangle,
-  Hdd,
-  ShieldExclamation,
-  ShieldLock,
-} from 'react-bootstrap-icons';
+import { Clipboard, ClipboardCheck, ExclamationTriangle } from 'react-bootstrap-icons';
 import { clipboard, shell } from 'electron';
-import { FragmenterError, FragmenterErrorCode } from '@flybywiresim/fragmenter';
 
 const DISCORD_SUPPORT_URL = 'https://github.com/Vihaan2012-cmyk/A380-For-X-Plane-12-Based-on-The-FBW-A380/issues';
 
@@ -23,62 +14,6 @@ export const ErrorDialog: FC<ErrorDialogProps> = ({ error, onAcknowledge }) => {
   const handleOpenDiscordSupport = async () => {
     await shell.openExternal(DISCORD_SUPPORT_URL);
   };
-
-  let fragmenterError;
-  try {
-    fragmenterError = FragmenterError.parseFromMessage(error.message);
-  } catch (e) {
-    // noop
-  }
-
-  let errorVisualisation = null;
-  if (fragmenterError) {
-    switch (fragmenterError.code) {
-      case FragmenterErrorCode.PermissionsError:
-        errorVisualisation = (
-          <ErrorVisualisationBox icon={<ShieldLock className="text-utility-red" size={36} />}>
-            <span className="font-manrope text-4xl font-bold">Windows permissions error</span>
-            <span className="text-2xl">Make sure the install folder has appropriate permissions.</span>
-          </ErrorVisualisationBox>
-        );
-        break;
-      case FragmenterErrorCode.NoSpaceOnDevice:
-        errorVisualisation = (
-          <ErrorVisualisationBox icon={<Hdd className="text-utility-red" size={36} />}>
-            <span className="font-manrope text-4xl font-bold">No space left on device</span>
-            <span className="text-2xl">Try to free up space in order to install this addon.</span>
-          </ErrorVisualisationBox>
-        );
-        break;
-      case FragmenterErrorCode.NetworkError:
-        errorVisualisation = (
-          <ErrorVisualisationBox icon={<Ethernet className="text-utility-red" size={36} />}>
-            <span className="font-manrope text-4xl font-bold">Network error</span>
-            <span className="text-2xl">Try again or use a VPN when connection problems persist.</span>
-          </ErrorVisualisationBox>
-        );
-        break;
-      case FragmenterErrorCode.ResourcesBusy: // fallthrough
-      case FragmenterErrorCode.MaxModuleRetries: // fallthrough
-      case FragmenterErrorCode.FileNotFound: // fallthrough
-      case FragmenterErrorCode.DirectoryNotEmpty: // fallthrough
-      case FragmenterErrorCode.NotADirectory: // fallthrough
-      case FragmenterErrorCode.ModuleJsonInvalid: // fallthrough
-      case FragmenterErrorCode.ModuleCrcMismatch: // fallthrough
-      case FragmenterErrorCode.UserAborted: // fallthrough
-      case FragmenterErrorCode.CorruptedZipFile:
-      case FragmenterErrorCode.Null: // fallthrough
-      case FragmenterErrorCode.Unknown: // Fallthrough
-      default:
-        errorVisualisation = (
-          <ErrorVisualisationBox icon={<ShieldExclamation className="text-utility-red" size={36} />}>
-            <span className="font-manrope text-4xl font-bold">An error has occurred!</span>
-            <span className="text-2xl">Please report it on GitHub. See below.</span>
-          </ErrorVisualisationBox>
-        );
-        break;
-    }
-  }
 
   // Error stack to clipboard handling
   const [showCopied, setShowCopied] = useState(false);
@@ -101,7 +36,6 @@ export const ErrorDialog: FC<ErrorDialogProps> = ({ error, onAcknowledge }) => {
       bodyText={
         <div className="flex flex-col gap-y-5">
           <div className="flex flex-col">
-            {errorVisualisation}
             <pre className="h-96 overflow-scroll rounded-md bg-gray-800 p-2.5 text-2xl">{error.stack}</pre>
           </div>
 
@@ -146,15 +80,3 @@ export const ErrorDialog: FC<ErrorDialogProps> = ({ error, onAcknowledge }) => {
     />
   );
 };
-
-interface ErrorVisualisationBoxProps {
-  icon: JSX.Element;
-}
-
-const ErrorVisualisationBox: FC<ErrorVisualisationBoxProps> = ({ icon, children }) => (
-  <div className="mb-5 flex w-full items-center gap-x-7 rounded-md border-2 border-utility-red px-7 py-3.5 text-utility-red">
-    {icon}
-
-    <div className="flex flex-col gap-y-2.5">{children}</div>
-  </div>
-);

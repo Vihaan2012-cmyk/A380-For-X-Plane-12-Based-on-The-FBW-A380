@@ -18,6 +18,7 @@ aes = "0.8"
 zip = { version = "6", default-features = false, features = ["deflate-flate2-zlib-rs", "lzma"] }
 flate2 = "1"
 crc32fast = "1"
+lzma-rust2 = "0.13"
 texpresso = "2"
 image = { version = "0.25", default-features = false, features = ["png"] }
 

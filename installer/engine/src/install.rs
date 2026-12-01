@@ -112,8 +112,15 @@ struct GhAsset {
     browser_download_url: String,
 }
 
+/// Every request goes through this agent: a connection that stops sending
+/// for a minute is an error the user sees, not a download frozen forever.
+pub(crate) fn http() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| ureq::AgentBuilder::new().timeout_connect(std::time::Duration::from_secs(30)).timeout_read(std::time::Duration::from_secs(60)).build())
+}
+
 pub fn github_get(url: &str) -> Result<ureq::Response, String> {
-    ureq::get(url)
+    http().get(url)
         .set("User-Agent", "fbw-a380x-installer")
         .set("Accept", "application/vnd.github+json")
         .call()
@@ -124,23 +131,30 @@ pub fn github_get(url: &str) -> Result<ureq::Response, String> {
         })
 }
 
-pub fn pick_release(releases_json: &str) -> Result<(String, Vec<(String, String)>), String> {
+/// The newest published release that carries `marker`: the marker's URL and every (asset name, URL).
+pub fn pick_release(releases_json: &str, marker: &str) -> Result<(String, Vec<(String, String)>), String> {
     let releases: Vec<GhRelease> = serde_json::from_str(releases_json).map_err(|e| format!("GitHub's release list: {e}"))?;
     let release = releases
         .into_iter()
         .filter(|r| !r.draft)
-        .find(|r| r.assets.iter().any(|a| a.name == manifest_name()))
-        .ok_or_else(|| format!("no release on GitHub has a {} yet", manifest_name()))?;
-    let manifest_url = release.assets.iter().find(|a| a.name == manifest_name()).map(|a| a.browser_download_url.clone()).unwrap_or_default();
-    Ok((manifest_url, release.assets.into_iter().map(|a| (a.name, a.browser_download_url)).collect()))
+        .find(|r| r.assets.iter().any(|a| a.name == marker))
+        .ok_or_else(|| format!("no release on GitHub has a {marker} yet"))?;
+    let marker_url = release.assets.iter().find(|a| a.name == marker).map(|a| a.browser_download_url.clone()).unwrap_or_default();
+    Ok((marker_url, release.assets.into_iter().map(|a| (a.name, a.browser_download_url)).collect()))
 }
 
-pub fn latest_release(repo: &str) -> Result<Release, String> {
+/// `pick_release` over the repository's last 30 releases; returns the marker file's text and the assets.
+pub fn newest_release_with(repo: &str, marker: &str) -> Result<(String, Vec<(String, String)>), String> {
     let list = github_get(&format!("https://api.github.com/repos/{repo}/releases?per_page=30"))?
         .into_string()
         .map_err(|e| format!("GitHub's release list: {e}"))?;
-    let (manifest_url, assets) = pick_release(&list)?;
-    let text = github_get(&manifest_url)?.into_string().map_err(|e| format!("manifest.json: {e}"))?;
+    let (url, assets) = pick_release(&list, marker)?;
+    let text = github_get(&url)?.into_string().map_err(|e| format!("{marker}: {e}"))?;
+    Ok((text, assets))
+}
+
+pub fn latest_release(repo: &str) -> Result<Release, String> {
+    let (text, assets) = newest_release_with(repo, manifest_name())?;
     release_from(&text, &assets, repo)
 }
 
@@ -194,8 +208,10 @@ fn inside(aircraft: &Path, rel: &str) -> Option<PathBuf> {
 /// `Output/fbw-a380x`, `%LOCALAPPDATA%/XPHFBW`, and earlier downloads in
 /// `temp` (all but `keep`, this run's own). The updater may be the program
 /// running, which Windows will not delete, so it is moved to `OLD_UPDATER`
-/// first. Returns what it removed.
-pub fn wipe_traces(xplane: &Path, local_appdata: Option<&Path>, temp: &Path, keep: &Path) -> Result<Vec<PathBuf>, String> {
+/// first. The preferences (the user's EFB and airframe settings) go only
+/// when `prefs` is set: on uninstall and on a clean reinstall asked for.
+/// Returns what it removed.
+pub fn wipe_traces(xplane: &Path, local_appdata: Option<&Path>, temp: &Path, keep: &Path, prefs: bool) -> Result<Vec<PathBuf>, String> {
     let mut removed = Vec::new();
     let mut gone = |p: PathBuf| -> Result<(), String> {
         let r = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
@@ -218,8 +234,8 @@ pub fn wipe_traces(xplane: &Path, local_appdata: Option<&Path>, temp: &Path, kee
         }
         gone(xplane.join(dir))?;
     }
-    let prefs = xplane.join("Output").join("preferences");
-    if let Ok(entries) = std::fs::read_dir(&prefs) {
+    let prefs_dir = xplane.join("Output").join("preferences");
+    if let Some(entries) = std::fs::read_dir(&prefs_dir).ok().filter(|_| prefs) {
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().to_ascii_lowercase();
             if name.starts_with("fbw_a380x_") || name.starts_with("xphfbw.json") {
@@ -479,7 +495,7 @@ pub fn uninstall(xplane: &Path, ctx: &Ctx) -> Result<String, String> {
     ctx.status("Removing the A380X and every trace of it...");
     let local = data_home();
     let temp = std::env::temp_dir();
-    let removed = wipe_traces(xplane, local.as_deref(), &temp, &temp.join("fbw-a380x-xp-keep-nothing"))?;
+    let removed = wipe_traces(xplane, local.as_deref(), &temp, &temp.join("fbw-a380x-xp-keep-nothing"), true)?;
     for p in &removed {
         ctx.log(format!("Removed {}", p.display()));
     }
@@ -585,6 +601,7 @@ fn work(a: &Answers, ctx: &Ctx) -> Result<String, String> {
         apply_sounds(a, &aircraft, &work_root, ctx)?;
         if have_textures != Some(textures) {
             apply_textures(&aircraft, textures, &pack, &work_root.join("textures"), ctx)?;
+            let _ = std::fs::remove_dir_all(&work_root);
             return Ok(format!("Textures set to {textures} px"));
         }
         return Ok(format!("Already up to date ({})", latest.version));
@@ -626,6 +643,8 @@ fn work(a: &Answers, ctx: &Ctx) -> Result<String, String> {
         ));
     }
     Remembered { xplane: Some(a.xplane.clone()), converter: a.converter.clone(), cockpit_cap: a.cockpit_cap }.save();
+    // Downloads and the unpacked release only help a retry; a failed run returns early and keeps them.
+    let _ = std::fs::remove_dir_all(&work_root);
     ctx.send(Msg::Progress(1.0));
     Ok(match (before, wipe) {
         (Some(v), false) => format!("Updated {v} -> {} in {}", latest.version, aircraft.display()),
@@ -671,16 +690,7 @@ fn install_sequential(a: &Answers, ctx: &Ctx, todo: &[ChainEntry], aircraft: &Pa
             unzip(&dir.join(&f.name), &release)?;
         }
         if entry.kind == "patch" {
-            for rel in &entry.deleted {
-                match inside(aircraft, rel) {
-                    Some(p) => match std::fs::remove_file(&p) {
-                        Ok(()) => ctx.log(format!("Removed {rel}")),
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => return Err(format!("could not remove {}: {e}", p.display())),
-                    },
-                    None => ctx.log(format!("Skipped a deletion outside the aircraft: {rel}")),
-                }
-            }
+            remove_deleted(aircraft, &entry.deleted, ctx)?;
         }
         let steps: Steps = serde_json::from_str(&std::fs::read_to_string(release.join("install.json")).map_err(|e| format!("install.json: {e}"))?)
             .map_err(|e| format!("install.json: {e}"))?;
@@ -705,7 +715,7 @@ fn move_path(from: &Path, to: &Path) -> Result<(), String> {
         return Ok(());
     }
     if from.is_dir() {
-        crate::liveries::copy_dir(from, to)?;
+        copy_tree(from, to)?;
         std::fs::remove_dir_all(from)
     } else {
         std::fs::copy(from, to).map(|_| ()).and_then(|_| std::fs::remove_file(from))
@@ -736,7 +746,7 @@ fn wipe_install(a: &Answers, ctx: &Ctx, work_root: &Path) -> Result<(), String> 
     }
     let keep = kept.is_dir();
     let local = data_home();
-    let wiped = wipe_traces(&a.xplane, local.as_deref(), &std::env::temp_dir(), work_root);
+    let wiped = wipe_traces(&a.xplane, local.as_deref(), &std::env::temp_dir(), work_root, a.clean);
     if keep {
         move_entries(&kept, &liveries).map_err(|e| format!("could not put the liveries back from {}: {e}", kept.display()))?;
         let _ = std::fs::remove_dir(&kept);
@@ -1058,7 +1068,7 @@ pub(crate) fn download(url: &str, path: &Path, f: &ReleaseFile, ctx: &Ctx, done:
         ctx.log(format!("{} already downloaded and verified", f.name));
         return Ok(());
     }
-    let response = ureq::get(url).set("User-Agent", "fbw-a380x-installer").call().map_err(|e| format!("download {}: {e}", f.name))?;
+    let response = http().get(url).set("User-Agent", "fbw-a380x-installer").call().map_err(|e| format!("download {}: {e}", f.name))?;
     let mut reader = response.into_reader();
     let mut out = std::fs::File::create(path).map_err(|e| e.to_string())?;
     let mut hasher = Sha256::new();
@@ -1311,7 +1321,7 @@ fn fetch_cached(url: &str, sha256: &str, dir: &Path, ctx: &Ctx) -> Result<PathBu
     let got = if url.starts_with("https://mega.nz/") {
         mega_download(url, &path)?
     } else {
-        stream_to(ureq::get(url).call().map_err(|e| format!("download {url}: {e}"))?.into_reader(), &path, |b| b.to_vec())?
+        stream_to(http().get(url).call().map_err(|e| format!("download {url}: {e}"))?.into_reader(), &path, |b| b.to_vec())?
     };
     if !got.eq_ignore_ascii_case(sha256) {
         let _ = std::fs::remove_file(&path);
@@ -1410,7 +1420,7 @@ impl AesCtr {
 fn mega_download(link: &str, to: &Path) -> Result<String, String> {
     let (handle, key, nonce) = mega_link(link)?;
     let request = serde_json::json!([{ "a": "g", "g": 1, "ssl": 2, "p": handle }]).to_string();
-    let reply: serde_json::Value = ureq::post("https://g.api.mega.co.nz/cs?id=1")
+    let reply: serde_json::Value = http().post("https://g.api.mega.co.nz/cs?id=1")
         .set("Content-Type", "application/json")
         .send_string(&request)
         .map_err(|e| format!("MEGA: {e}"))?
@@ -1419,7 +1429,7 @@ fn mega_download(link: &str, to: &Path) -> Result<String, String> {
         .and_then(|t| serde_json::from_str(&t).map_err(|e| format!("MEGA: {e}")))?;
     let url = reply[0]["g"].as_str().ok_or_else(|| format!("MEGA refused {link}: {reply}"))?;
     let mut ctr = AesCtr::new(&key, nonce);
-    stream_to(ureq::get(url).call().map_err(|e| format!("MEGA download: {e}"))?.into_reader(), to, |b| ctr.apply(b))
+    stream_to(http().get(url).call().map_err(|e| format!("MEGA download: {e}"))?.into_reader(), to, |b| ctr.apply(b))
 }
 
 /// Downloads `url` to `to` unless `to` already holds those bytes; true when it downloaded.
@@ -1481,7 +1491,7 @@ fn write_sound_setting(path: &Path, sounds: Sounds, force: bool) -> Result<(), S
 
 fn fetch_verified(url: &str, sha256: &str, to: &Path) -> Result<(), String> {
     let mut bytes = Vec::new();
-    ureq::get(url)
+    http().get(url)
         .call()
         .map_err(|e| format!("download {url}: {e}"))?
         .into_reader()
@@ -1536,7 +1546,7 @@ pub(crate) fn unzip(archive: &Path, into: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
+pub(crate) fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
     std::fs::create_dir_all(to).map_err(|e| e.to_string())?;
     for entry in std::fs::read_dir(from).map_err(|e| format!("{}: {e}", from.display()))? {
         let entry = entry.map_err(|e| e.to_string())?;
@@ -1684,15 +1694,15 @@ mod tests {
 
     #[test]
     fn the_newest_published_release_with_a_manifest_is_chosen() {
-        let (manifest, assets) = pick_release(RELEASES).unwrap();
+        let (manifest, assets) = pick_release(RELEASES, manifest_name()).unwrap();
         assert_eq!(manifest, "https://x/v2/manifest.json");
         assert_eq!(assets.len(), 3);
-        assert!(pick_release(r#"[{"draft": false, "assets": []}]"#).is_err());
+        assert!(pick_release(r#"[{"draft": false, "assets": []}]"#, manifest_name()).is_err());
     }
 
     #[test]
     fn manifest_files_get_their_github_download_urls() {
-        let (_, assets) = pick_release(RELEASES).unwrap();
+        let (_, assets) = pick_release(RELEASES, manifest_name()).unwrap();
         let manifest = r#"{"version": "0.2.0", "notes": "n", "files": [
             {"name": "aircraft.part01.zip", "size": 10, "sha256": "ab"},
             {"name": "converter.zip", "size": 5, "sha256": "cd", "component": "converter"}
@@ -1783,6 +1793,17 @@ mod tests {
         assert_eq!(inside(aircraft, ""), None);
     }
 
+    /// A zip member read by range must never land outside the unpacked release.
+    #[test]
+    fn a_ranged_member_stays_inside_the_release() {
+        let (release, steps) = (Path::new("C:/T/release"), Path::new("C:/T/steps"));
+        assert_eq!(member_path(release, steps, 3, "install.json"), Some(steps.join("0003.json")));
+        assert_eq!(member_path(release, steps, 0, "aircraft/objects/a.obj"), Some(release.join("aircraft/objects/a.obj")));
+        for bad in ["../x", "aircraft/../../x", "./x", "C:/x", "C:x", "/x", "dir/", ""] {
+            assert_eq!(member_path(release, steps, 0, bad), None, "{bad}");
+        }
+    }
+
     #[test]
     fn a_clean_install_removes_every_trace_and_nothing_else() {
         let root = std::env::temp_dir().join(format!("fbw-wipe-test-{}", std::process::id()));
@@ -1797,7 +1818,14 @@ mod tests {
             std::fs::write(xplane.join(f), "x").unwrap();
         }
         let keep = temp.join("fbw-a380x-xp-0.3.0");
-        let removed = wipe_traces(&xplane, Some(&local), &temp, &keep).unwrap();
+        wipe_traces(&xplane, Some(&local), &temp, &keep, false).unwrap();
+        assert!(!xplane.join(AIRCRAFT_DIR).exists());
+        assert!(xplane.join("Output/preferences/xphfbw.json").exists(), "a wipe for an update keeps the EFB settings");
+        assert!(xplane.join("Output/preferences/fbw_a380x_airframe.json").exists());
+        for d in [xplane.join(AIRCRAFT_DIR), xplane.join("Output/fbw-a380x"), local.join("XPHFBW"), temp.join("fbw-a380x-xp-0.2.7")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let removed = wipe_traces(&xplane, Some(&local), &temp, &keep, true).unwrap();
         assert!(!xplane.join(AIRCRAFT_DIR).exists());
         assert!(!xplane.join("Output/preferences/fbw_a380x_airframe.json").exists());
         assert!(!xplane.join("Output/preferences/xphfbw.json.bak").exists());
@@ -1943,7 +1971,7 @@ mod tests {
         let dir = std::env::temp_dir().join("fbw-installer-download-test");
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(mega_download(SOUND_PACK_URL, &dir.join("pack.zip")).unwrap(), SOUND_PACK_SHA256);
-        let sasl = stream_to(ureq::get(SASL_URL).call().unwrap().into_reader(), &dir.join("sasl.zip"), |b| b.to_vec()).unwrap();
+        let sasl = stream_to(http().get(SASL_URL).call().unwrap().into_reader(), &dir.join("sasl.zip"), |b| b.to_vec()).unwrap();
         assert_eq!(sasl, SASL_SHA256);
     }
 }

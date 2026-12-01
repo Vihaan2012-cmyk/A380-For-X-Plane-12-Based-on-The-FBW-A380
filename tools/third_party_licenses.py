@@ -31,8 +31,7 @@ EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR
 IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
 USE OR OTHER DEALINGS IN THE SOFTWARE.'''
 CRATES = (
-    ('the systems plugin (win.xpl, fbw_a380_systems_server.exe)', ROOT, 'x86_64-pc-windows-gnu', ['--features', 'js']),
-    ('XPHFBW (XPHFBW.exe)', ROOT / 'app', 'x86_64-pc-windows-msvc', []),
+    ('the systems plugin (win.xpl, fbw_a380_systems_server.exe)', ROOT, 'x86_64-pc-windows-gnu', ['--features', 'js,native-displays']),
     ('the installer and updater', ROOT / 'installer', 'x86_64-pc-windows-msvc', []),
 )
 
@@ -147,9 +146,9 @@ def main() -> int:
 
     out = [
         'A380 for X-Plane 12 (Ported from FBW A380): third-party software licences\n',
-        'The instrument pages (html_ui) bundle the npm packages listed first; the plugin, XPHFBW and the',
+        'The instrument pages (html_ui) bundle the npm packages listed first; the plugin and the',
         'installer are built from the Rust crates listed after them. Each entry is the package\'s own licence',
-        'and notice text. Chromium and its components: plugins/fbw_a380_systems/XPHFBW/CREDITS.html.',
+        'and notice text.',
         'Fonts under the SIL Open Font License: html_ui/Fonts/fbw-a380x/OFL-FONTS.txt.\n',
     ]
     npm = npm_packages(a.aircraft, a.node_modules, a.vendor)

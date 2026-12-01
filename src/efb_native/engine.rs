@@ -28,6 +28,8 @@ impl StyleWorker {
             .name("fbw-efb-style".into())
             .spawn(move || {
                 let styler = Styler::new(&[]);
+                // One line a minute: the loadsheet tab restyled slowly every 2 s and logged each time.
+                let (mut slow, mut logged_at) = (0u32, None::<std::time::Instant>);
                 while let Ok(mut job) = rx.recv() {
                     while let Ok(newer) = rx.try_recv() {
                         job = newer;
@@ -37,7 +39,11 @@ impl StyleWorker {
                     let built = styler.build(&body, &tab);
                     let ms = started.elapsed().as_secs_f64() * 1e3;
                     if ms >= 15.0 {
-                        crate::log(&format!("efb: slow page styling {ms:.1} ms (off the flight loop), tab {tab}, {} elements", built.nodes.len()));
+                        slow += 1;
+                        if logged_at.map_or(true, |t| t.elapsed().as_secs() >= 60) {
+                            crate::log(&format!("efb: slow page styling {ms:.1} ms (off the flight loop), tab {tab}, {} elements; {slow} slow since the last line", built.nodes.len()));
+                            (slow, logged_at) = (0, Some(std::time::Instant::now()));
+                        }
                     }
                     if tx.send((gen, built)).is_err() {
                         return;

@@ -30,7 +30,7 @@ fn settings_marks_only_the_selected_category_visible() {
     let t = settings_page(&table, &m);
     let rows = count(&t, "st-row");
     let off = count(&t, "st-off");
-    assert_eq!(rows, 121);
+    assert_eq!(rows, 122);
     assert_eq!(rows - off, table.categories[1].items.len());
     assert_eq!(count(&t, "st-cat"), 8);
 }

@@ -84,26 +84,6 @@ const App = () => {
     return () => clearInterval(updateCheck);
   }, [addons]);
 
-  const configUrl = settings.get('mainSettings.configDownloadUrl') as string;
-
-  const isDevelopmentConfigURL = () => {
-    const productionURL = packageInfo.configUrls.production;
-    // Protection against accidental screenshots of confidential config urls
-    // Limited to flybywire config url to prevent 3rd party urls to be hidden
-    let showDevURL = 'n/a';
-    if (!configUrl.includes(packageInfo.configUrls.confidentialBaseUrl)) {
-      showDevURL = configUrl;
-    }
-    return (
-      configUrl !== productionURL && (
-        <div className="my-auto ml-32 flex gap-x-4 text-2xl text-gray-400">
-          <pre className="text-utility-amber">Developer Configuration Used: </pre>
-          <pre className="text-quasi-white">{showDevURL}</pre>
-        </div>
-      )
-    );
-  };
-
   return (
     <>
       <ErrorModal />
@@ -126,7 +106,6 @@ const App = () => {
                     <pre className="text-quasi-white">{location.pathname}</pre>
                   </div>
                 )}
-                {isDevelopmentConfigURL()}
               </div>
 
               <div className="not-draggable flex h-full flex-row">

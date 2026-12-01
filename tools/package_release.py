@@ -10,7 +10,7 @@ whole chain from the base, so the installer can build any install from it.
 
 Run after `tools/install.sh` has built and installed everything into the
 aircraft folder. The archive holds the whole converted aircraft (the
-plugin, XPHFBW, FlyByWire's instruments, the converted model and panel) and
+plugin, FlyByWire's instruments, the converted model and panel) and
 install.json, the steps the installer runs. The liveries are their own
 release (distribution/publish_liveries.sh) for the installer's Liveries page.
 
@@ -108,8 +108,8 @@ INSTALLER_OWNED = {"fbw_xp_installed_version.txt", "FlyByWire A380X Updater.exe"
 
 # Never in the release either: the converter's own notes, dev pages and test
 # fixtures, source maps, logs, backups, and the user's own X-Plane state.
-DEV_FILES = {"README.txt", "cockpit_bindings.txt", "plugins/fbw_a380_systems/XPHFBW/ui/harness.html", "xp11_build.json"}
-DEV_DIRS = ("Output/", "Documents/Exports/", "html_ui/Pages/VCockpit/Instruments/A380X/IFE/theme/", "html_ui/Pages/VCockpit/Instruments/A380X/EFB/", "plugins/fbw_a380_systems/XPHFBW/ui/test/", "plugins/fbw_a380_systems/XPHFBW/js/test/")
+DEV_FILES = {"README.txt", "cockpit_bindings.txt", "xp11_build.json"}
+DEV_DIRS = ("Output/", "Documents/Exports/", "html_ui/Pages/VCockpit/Instruments/A380X/IFE/theme/", "html_ui/Pages/VCockpit/Instruments/A380X/EFB/", "plugins/fbw_a380_systems/XPHFBW/")  # the retired companion app, if an old install left it
 BACKUP = re.compile(r"\.(before|with|bak|orig|old)\b|\.(map|log|tmp|pdb)$|~$|_prefs\.txt$", re.I)
 
 PATCH_INSTALL = {"aircraft": AIRCRAFT_IN_XPLANE, "steps": [TAKEOVER, {"kind": "copy", "from": "aircraft", "to": ""}, *FROM_XPLANE]}

@@ -10,6 +10,7 @@ dependencies = [
  "crc32fast",
  "flate2",
  "image",
+ "lzma-rust2",
  "serde",
  "serde_json",
  "sha2",

@@ -67,6 +67,9 @@ pub struct TerrainMap {
     pub levels: Vec<GeoGrid>,
     scheduler: Scheduler,
     frame: u32,
+    /// Each level's generation when a plan last found nothing to probe: until one changes, the next
+    /// plan (other than a miss retry) would find nothing again, so it skips the full scan of every grid.
+    idle: Option<Vec<u64>>,
 }
 
 impl Default for TerrainMap {
@@ -79,7 +82,7 @@ impl TerrainMap {
     pub fn new(n: usize, cells_nm: &[f64]) -> Self {
         let levels: Vec<GeoGrid> = cells_nm.iter().map(|&c| GeoGrid::new(n, c)).collect();
         let n = levels.first().map_or(n, |g| g.n);
-        TerrainMap { levels, scheduler: Scheduler::new(n), frame: 0 }
+        TerrainMap { levels, scheduler: Scheduler::new(n), frame: 0, idle: None }
     }
 
     /// The finest level whose grid still covers `radius_nm` around the aircraft.
@@ -95,6 +98,10 @@ impl TerrainMap {
             g.recentre(lat, lon);
         }
         let retry = self.frame % MISS_RETRY_FRAMES == 0;
+        let generations: Vec<u64> = self.levels.iter().map(|g| g.generation).collect();
+        if !retry && self.idle.as_ref() == Some(&generations) {
+            return Vec::new();
+        }
         let main = self.level_for(needed_radius_nm);
         let mut out = Vec::with_capacity(budget);
         self.scheduler.pick(&self.levels[main], main, track_deg, retry, budget * 3 / 4, &mut out);
@@ -111,6 +118,7 @@ impl TerrainMap {
             self.scheduler.pick(&self.levels[main], main, track_deg, retry, taken + left, &mut more);
             out.extend(more.into_iter().skip(taken));
         }
+        self.idle = out.is_empty().then_some(generations);
         out
     }
 
@@ -175,6 +183,21 @@ mod tests {
         assert!(m.plan(30., 30., 0., 5., 64).is_empty());
         let e = m.elevation_ft(30., 30.).unwrap();
         assert!((e - (1000. + 3000. + 300.)).abs() < 20.);
+    }
+
+    #[test]
+    fn an_idle_map_skips_the_scan_until_its_grid_moves() {
+        let mut m = TerrainMap::new(16, &[1.0]);
+        for _ in 0..10 {
+            for r in m.plan(30., 30., 0., 5., 64) {
+                m.store(&r, world(r.lat, r.lon));
+            }
+        }
+        assert!(m.plan(30., 30., 0., 5., 64).is_empty());
+        assert!(m.idle.is_some());
+        // Far enough to move the grid: new cells to probe straight away.
+        assert!(!m.plan(30.2, 30., 0., 5., 64).is_empty());
+        assert!(m.idle.is_none());
     }
 
     #[test]

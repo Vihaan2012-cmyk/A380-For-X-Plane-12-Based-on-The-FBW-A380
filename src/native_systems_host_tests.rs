@@ -47,6 +47,8 @@ impl Io for Fake {
 
 fn natives(raw: &str) -> Natives {
     let mut n = Natives::new();
+    // Natives::new reads the live screen selection; under native-displays that starts the RMP panels, which write their own vars and keys.
+    n.rmp = RmpPanels::new([false; 3]);
     n.set_config(Config::parse(raw));
     n
 }

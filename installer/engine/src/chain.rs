@@ -54,6 +54,7 @@ pub struct Member {
     pub offset: u64,
     pub end: u64,
     pub compressed: u64,
+    pub size: u64,
     pub method: u16,
     pub crc: u32,
 }
@@ -79,10 +80,11 @@ pub fn members(size: u64, fetch: &dyn Fn(u64, u64) -> Result<Vec<u8>, String>) -
         let method = u16_at(&dir, i + 10).ok_or("short directory")?;
         let crc = u32_at(&dir, i + 16).ok_or("short directory")?;
         let compressed = u32_at(&dir, i + 20).ok_or("short directory")? as u64;
+        let size = u32_at(&dir, i + 24).ok_or("short directory")? as u64;
         let (n, e, c) = (u16_at(&dir, i + 28).ok_or("short directory")? as usize, u16_at(&dir, i + 30).ok_or("short directory")? as usize, u16_at(&dir, i + 32).ok_or("short directory")? as usize);
         let offset = u32_at(&dir, i + 42).ok_or("short directory")? as u64;
         let name = String::from_utf8_lossy(dir.get(i + 46..i + 46 + n).ok_or("short directory")?).replace('\\', "/");
-        out.push(Member { name, offset, end: 0, compressed, method, crc });
+        out.push(Member { name, offset, end: 0, compressed, size, method, crc });
         i += 46 + n + e + c;
     }
     if out.is_empty() {
@@ -109,6 +111,19 @@ pub fn extract(span: &[u8], m: &Member) -> Result<Vec<u8>, String> {
             flate2::read::DeflateDecoder::new(data).read_to_end(&mut v).map_err(|e| format!("{}: {e}", m.name))?;
             v
         }
+        // Zip's LZMA: version (2 bytes), properties size (2, always 5), properties byte, dictionary size (4), then raw LZMA.
+        14 => {
+            let head = data.get(..9).ok_or_else(|| format!("{}: short LZMA header", m.name))?;
+            if u16_at(head, 2) != Some(5) {
+                return Err(format!("{}: unexpected LZMA properties size", m.name));
+            }
+            let dict = u32_at(head, 5).ok_or("short LZMA header")?;
+            let mut v = Vec::with_capacity(m.size as usize);
+            lzma_rust2::LzmaReader::new_with_props(&data[9..], m.size, head[4], dict, None)
+                .and_then(|mut r| r.read_to_end(&mut v))
+                .map_err(|e| format!("{}: {e}", m.name))?;
+            v
+        }
         other => return Err(format!("{}: compression method {other}", m.name)),
     };
     if crc32fast::hash(&out) != m.crc {
@@ -118,7 +133,7 @@ pub fn extract(span: &[u8], m: &Member) -> Result<Vec<u8>, String> {
 }
 
 pub fn http_range(url: &str, start: u64, end: u64) -> Result<Vec<u8>, String> {
-    let response = ureq::get(url)
+    let response = crate::install::http().get(url)
         .set("User-Agent", "fbw-a380x-installer")
         .set("Range", &format!("bytes={start}-{}", end.saturating_sub(1)))
         .call()
@@ -179,6 +194,21 @@ mod tests {
         let x = &list[1];
         let body = extract(&fetch(x.offset, x.end).unwrap(), x).unwrap();
         assert_eq!(body, "VT 1 2 3\n".repeat(2000).as_bytes());
+    }
+
+    /// Release archives are LZMA (tools/lzma_zip.py); each member must come back from its range alone.
+    #[test]
+    fn an_lzma_member_is_read_back_from_its_byte_range_alone() {
+        let bytes = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/lzma.zip")).unwrap();
+        let fetch = |s: u64, e: u64| -> Result<Vec<u8>, String> { Ok(bytes[s as usize..e as usize].to_vec()) };
+        let list = members(bytes.len() as u64, &fetch).unwrap();
+        assert!(list.iter().any(|m| m.method == 14), "the test archive holds LZMA members");
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+        for m in list.iter().filter(|m| !m.name.ends_with('/')) {
+            let mut want = Vec::new();
+            zip.by_name(&m.name).unwrap().read_to_end(&mut want).unwrap();
+            assert_eq!(extract(&fetch(m.offset, m.end).unwrap(), m).unwrap(), want, "{}", m.name);
+        }
     }
 
     /// Audit C5: a corrupt end record (directory size past the end of the

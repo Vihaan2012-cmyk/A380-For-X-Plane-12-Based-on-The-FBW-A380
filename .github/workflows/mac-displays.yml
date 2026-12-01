@@ -1,0 +1,102 @@
+# Builds liba380_displays-mac.dylib (arm64 + x86_64) so tools/beta/mac.sh can download it
+# from the latest release and build the plugin with the native screens.
+name: Mac native displays
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to attach the dylib to (empty: artifact only)"
+        required: false
+  release:
+    types: [published]
+  # Vihaan's repo only (see the job's if): merging screens changes into main rebuilds the dylib
+  # and puts it on the latest release, so the first merge attaches it to the current release.
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/mac-displays.yml"
+      - "a380-displays/**"
+
+permissions:
+  contents: write
+
+env:
+  SKIA_BRANCH: chrome/m152
+  MACOSX_DEPLOYMENT_TARGET: "11.0"
+
+jobs:
+  dylib:
+    # forks skip push runs, so pushing to a fork never builds Skia
+    if: github.event_name != 'push' || github.repository == 'Vihaan2012-cmyk/A380-For-X-Plane-12-Based-on-The-FBW-A380'
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tools
+        run: brew install ninja
+
+      - name: Skia source
+        run: |
+          git clone --depth 1 --branch "$SKIA_BRANCH" https://skia.googlesource.com/skia.git "$RUNNER_TEMP/skia"
+          echo "SKIA=$RUNNER_TEMP/skia" >> "$GITHUB_ENV"
+          echo "SKIA_REV=$(git -C "$RUNNER_TEMP/skia" rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - name: Cache Skia build
+        id: skia-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.SKIA }}/out/mac-arm64
+            ${{ env.SKIA }}/out/mac-x64
+          key: skia-mac-${{ env.SKIA_REV }}-${{ hashFiles('a380-displays/tools/skia/args.mac.gn') }}
+
+      - name: Build Skia
+        if: steps.skia-cache.outputs.cache-hit != 'true'
+        working-directory: ${{ env.SKIA }}
+        run: |
+          python3 tools/git-sync-deps
+          python3 bin/fetch-gn
+          for cpu in arm64 x64; do
+            mkdir -p out/mac-$cpu
+            { cat "$GITHUB_WORKSPACE/a380-displays/tools/skia/args.mac.gn"; echo "target_cpu = \"$cpu\""; } > out/mac-$cpu/args.gn
+            bin/gn gen out/mac-$cpu
+            ninja -C out/mac-$cpu skia
+          done
+
+      - name: Build dylib
+        run: |
+          for cpu in arm64 x64; do
+            arch=$cpu; [ "$cpu" = x64 ] && arch=x86_64
+            # the build folder must be outside the source tree
+            cmake -S a380-displays -B "$RUNNER_TEMP/build-$cpu" -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=$arch -DA380_GPU=OFF \
+              -DA380_SKIA_ROOT="$SKIA" -DA380_SKIA_LIB_DIR_LINUX="$SKIA/out/mac-$cpu"
+            cmake --build "$RUNNER_TEMP/build-$cpu" --target a380_displays
+          done
+          lipo -create "$RUNNER_TEMP/build-arm64/liba380_displays.dylib" "$RUNNER_TEMP/build-x64/liba380_displays.dylib" \
+            -output liba380_displays-mac.dylib
+
+      - name: Check dylib
+        run: |
+          lipo -info liba380_displays-mac.dylib
+          lipo -info liba380_displays-mac.dylib | grep -q arm64
+          lipo -info liba380_displays-mac.dylib | grep -q x86_64
+          nm -gU liba380_displays-mac.dylib | grep -q " _a380d_gpu_init$"
+          # dlopen it on this (arm64) runner and call an export
+          python3 -c 'import ctypes; ctypes.CDLL("./liba380_displays-mac.dylib").a380d_gpu_init; print("dlopen ok")'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: liba380_displays-mac
+          path: liba380_displays-mac.dylib
+
+      - name: Attach to release
+        if: github.event_name != 'workflow_dispatch' || inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
+        run: |
+          # a push to main goes on the latest release, the one mac.sh downloads from
+          [ -n "$TAG" ] || TAG=$(gh release view --json tagName -q .tagName)
+          gh release upload "$TAG" liba380_displays-mac.dylib --clobber

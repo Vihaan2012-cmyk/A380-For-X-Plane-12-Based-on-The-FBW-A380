@@ -1,4 +1,4 @@
-import React, { FC, useState } from 'react';
+import React, { FC } from 'react';
 import { GeneralSettings } from 'renderer/components/SettingsSection/General';
 import { Redirect, Route } from 'react-router-dom';
 import { AboutSettings } from 'renderer/components/SettingsSection/About';
@@ -6,7 +6,6 @@ import { AdvancedSettings } from 'renderer/components/SettingsSection/Advanced';
 import { SideBar, SideBarLink, SideBarTitle } from 'renderer/components/SideBar';
 import { CustomizationSettings } from './Customization';
 import { DownloadSettings } from './Download';
-import { DeveloperSettings } from './Developer';
 import settings from 'renderer/rendererSettings';
 import * as packageInfo from '../../../../package.json';
 import { Button, ButtonType } from '../Button';
@@ -30,8 +29,6 @@ export const ResetButton: FC<InstallButtonProps> = ({ type = ButtonType.Neutral,
 export const SettingsSection = (): JSX.Element => {
   const { showModal } = useModals();
 
-  const [showDevSettings, setShowDevSettings] = useState(false);
-
   const handleReset = async () => {
     showModal(
       <PromptModal
@@ -53,15 +50,7 @@ export const SettingsSection = (): JSX.Element => {
     <div className="w-full overflow-hidden bg-navy-lighter text-white">
       <div className="flex size-full flex-row items-stretch">
         <SideBar className="shrink-0">
-          <div
-            onClick={(event) => {
-              if (event.ctrlKey && event.altKey) {
-                setShowDevSettings((old) => !old);
-              }
-            }}
-          >
-            <SideBarTitle>Settings</SideBarTitle>
-          </div>
+          <SideBarTitle>Settings</SideBarTitle>
 
           <SideBarLink to="/settings/general">
             <span className="font-manrope text-3xl font-semibold">General</span>
@@ -80,12 +69,6 @@ export const SettingsSection = (): JSX.Element => {
           <SideBarLink to="/settings/advanced">
             <span className="font-manrope text-3xl font-semibold">Advanced</span>
           </SideBarLink>
-
-          {showDevSettings && (
-            <SideBarLink to="/settings/developer">
-              <span className="font-manrope text-3xl font-semibold">Developer</span>
-            </SideBarLink>
-          )}
 
           <SideBarLink to="/settings/about">
             <span className="font-manrope text-3xl font-semibold">About</span>
@@ -118,12 +101,6 @@ export const SettingsSection = (): JSX.Element => {
           <Route path="/settings/advanced">
             <AdvancedSettings />
           </Route>
-
-          {showDevSettings && (
-            <Route path="/settings/developer">
-              <DeveloperSettings />
-            </Route>
-          )}
 
           <Route path="/settings/about">
             <AboutSettings />

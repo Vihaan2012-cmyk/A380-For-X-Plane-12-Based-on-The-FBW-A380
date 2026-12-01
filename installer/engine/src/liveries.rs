@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::install::{aircraft_dir, download, github_get, unzip, Ctx, ReleaseFile};
+use crate::install::{aircraft_dir, copy_tree, download, github_get, newest_release_with, unzip, Ctx, ReleaseFile};
 
 pub const INDEX: &str = "liveries.json";
 
@@ -48,20 +48,6 @@ struct Index {
     liveries: Vec<Livery>,
 }
 
-#[derive(Deserialize)]
-struct GhRelease {
-    #[serde(default)]
-    draft: bool,
-    #[serde(default)]
-    assets: Vec<GhAsset>,
-}
-
-#[derive(Deserialize)]
-struct GhAsset {
-    name: String,
-    browser_download_url: String,
-}
-
 pub fn folder_name_ok(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', ':']) && !name.starts_with('.')
 }
@@ -97,18 +83,8 @@ pub fn available(repo: &str) -> Result<Vec<Livery>, String> {
         }
         return index_from(&text, &assets);
     }
-    let list = github_get(&format!("https://api.github.com/repos/{repo}/releases?per_page=30"))?
-        .into_string()
-        .map_err(|e| format!("GitHub's release list: {e}"))?;
-    let releases: Vec<GhRelease> = serde_json::from_str(&list).map_err(|e| format!("GitHub's release list: {e}"))?;
-    let release = releases
-        .into_iter()
-        .filter(|r| !r.draft)
-        .find(|r| r.assets.iter().any(|a| a.name == INDEX))
-        .ok_or("no release on GitHub has liveries yet")?;
-    let assets: BTreeMap<String, String> = release.assets.into_iter().map(|a| (a.name, a.browser_download_url)).collect();
-    let text = github_get(&assets[INDEX])?.into_string().map_err(|e| format!("{INDEX}: {e}"))?;
-    index_from(&text, &assets)
+    let (text, assets) = newest_release_with(repo, INDEX)?;
+    index_from(&text, &assets.into_iter().collect())
 }
 
 pub fn liveries_dir(xplane: &Path) -> PathBuf {
@@ -162,7 +138,7 @@ pub fn install(xplane: &Path, repo: &str, id: &str, edition: &str, ctx: &Ctx) ->
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let target = dir.join(&e.folder);
     let _ = std::fs::remove_dir_all(&target);
-    std::fs::rename(staging.join(&e.folder), &target).or_else(|_| copy_dir(&staging.join(&e.folder), &target))?;
+    std::fs::rename(staging.join(&e.folder), &target).or_else(|_| copy_tree(&staging.join(&e.folder), &target))?;
     let _ = std::fs::remove_dir_all(&staging);
     let _ = std::fs::remove_file(&archive);
     Ok(format!("{} {} ({edition}) installed", livery.airline, livery.name))
@@ -178,20 +154,6 @@ pub fn remove(xplane: &Path, folder: &str) -> Result<String, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(format!("{folder} was not installed")),
         Err(e) => Err(format!("could not remove {}: {e}", target.display())),
     }
-}
-
-pub(crate) fn copy_dir(from: &Path, to: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(to).map_err(|e| e.to_string())?;
-    for entry in std::fs::read_dir(from).map_err(|e| e.to_string())?.flatten() {
-        let path = entry.path();
-        let dest = to.join(entry.file_name());
-        if path.is_dir() {
-            copy_dir(&path, &dest)?;
-        } else {
-            std::fs::copy(&path, &dest).map_err(|e| format!("{}: {e}", dest.display()))?;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

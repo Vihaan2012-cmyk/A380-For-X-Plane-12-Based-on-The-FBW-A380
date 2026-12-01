@@ -236,7 +236,8 @@ pub fn action(paths: &Paths, name: &str, restart_displays: &dyn Fn()) -> Value {
             json!({ "ok": true, "message": "Opened the state dumps (turn them on in Settings to record)" })
         }
         "report" => {
-            open("https://github.com/flybywiresim/aircraft/issues");
+            // The port's own tracker (README "Bugs"): FlyByWire does not support this port.
+            open("https://github.com/Vihaan2012-cmyk/A380-For-X-Plane-12-Based-on-The-FBW-A380/issues");
             json!({ "ok": true })
         }
         "discord" => {

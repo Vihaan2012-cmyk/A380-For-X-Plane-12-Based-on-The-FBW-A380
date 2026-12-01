@@ -1539,9 +1539,9 @@ pub fn main_lua(title: &str, rigs: &[&Rig], sim: Option<&SimState>) -> String {
          local PRESSED = {}\n\
          local function knob_pp(name, up, down, push, pull, turn, clip)\n\
          \x20 createFunctionalPropertyf(name, function() return 0 end, function(v)\n\
-         \x20   if v > 0.5 then\n\
+         \x20   if v < -0.5 then\n\
          \x20     if pull then pull() end\n\
-         \x20   elseif v < -0.5 then\n\
+         \x20   elseif v > 0.5 then\n\
          \x20     if push then push() end\n\
          \x20     local p = clip and D[clip]\n\
          \x20     if p then set(p, 1) PRESSED[p] = NOW + 0.2 end\n\

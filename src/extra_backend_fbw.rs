@@ -333,9 +333,11 @@ impl FlyByWireGlue {
     /// limits are applied to the change once it has happened.
     fn performance_and_rate<V: VariableRegistry + SimulatorReaderWriter, X: XplaneIo>(&mut self, vars: &mut V, xplane: &mut X, r: &Readings, delta: f64) {
         let Some(rate) = xplane.get(SIM_SPEED, None) else { return };
-        // X-Plane's frame time is real time; FlyByWire's sample time is
-        // simulation time (cpp:1035).
-        let sample_time = (delta * rate.max(1.)).max(0.002);
+        // `delta` is already simulation time, FlyByWire's sample time
+        // (cpp:1035; lib.rs `sim_delta` scales by the sim speed); `frame` is
+        // the real frame it took.
+        let sample_time = delta.max(0.002);
+        let frame = delta / rate.max(1.);
         // cpp:1048-1067.
         if sample_time > MAX_ACCEPTABLE_SAMPLE_TIME && self.low_performance_timer < LOW_PERFORMANCE_TIMER_THRESHOLD {
             self.low_performance_timer += 1;
@@ -353,7 +355,7 @@ impl FlyByWireGlue {
         // SIM_RATE_INCR (SimConnectInterface.cpp:3692-3708), with the
         // theoretical frame rate at the previous rate.
         if rate > self.last_rate && self.last_rate >= 1. {
-            let theoretical_fps = (1. / (delta * self.last_rate).max(0.002)) / (self.last_rate * 2.);
+            let theoretical_fps = (1. / (frame * self.last_rate).max(0.002)) / (self.last_rate * 2.);
             if !(self.last_rate < max_rate && theoretical_fps >= 6.) {
                 set(xplane, self.last_rate, "limited by max sim rate or theoretical fps");
                 self.last_rate = self.last_rate.max(1.);

@@ -34,12 +34,8 @@ pub mod user_prefs;
 pub mod remote;
 pub mod xphfbw_bridge;
 pub mod xphfbw_bridge_views;
-// [slot modules: xphfbw_datarefs] The xphfbw/ status datarefs, its three
-// commands, and the "XPHFBW settings" aircraft menu entry.
-mod xphfbw_datarefs;
-// The XPHFBW app's own settings (xphfbw.json): pub so app/src/settings.rs
-// can use with_settings_lock (rule 8) and so agent A's start_systems can
-// read systems_out_of_process().
+// The plugin's own settings (xphfbw.json, the name kept so saved settings
+// carry over from when the XPHFBW app owned it).
 pub mod app_settings;
 mod big_stack;
 pub mod state_dump;
@@ -203,7 +199,6 @@ mod copilot;
 mod oit_files;
 pub mod charts;
 #[cfg(feature = "js")]
-pub mod browser_screens;
 #[cfg(windows)]
 pub mod gpu_share;
 pub mod efb_settings;
@@ -256,16 +251,9 @@ mod js;
 mod js_bridge;
 #[cfg(feature = "js")]
 mod js_worker;
-// The plugin's per-frame driver for XPHFBW's shared-memory bridge
-// (docs/briefs/xphfbw-js-bridge.md): resolves and publishes slots the same
-// way js_bridge's QuickJS host does, so it needs the same feature.
-#[cfg(feature = "js")]
-mod xphfbw_host;
 mod perf;
 pub mod diag;
 pub mod diag_health;
-#[cfg(all(test, feature = "js"))]
-mod xphfbw_harness;
 // [slot modules: display] The cockpit screens FlyByWire's instruments draw on.
 #[cfg(feature = "js")]
 mod display;
@@ -1546,20 +1534,7 @@ struct Plugin {
     /// The script engine, when the plugin has scripts.
     #[cfg(feature = "js")]
     js: Option<js_bridge::JsHost>,
-    /// XPHFBW's shared-memory bridge (docs/briefs/xphfbw-js-bridge.md), once
-    /// something has created it for XPHFBW.exe's session tag (start_systems,
-    /// agent A's fallback chain: `None` here just means the plugin's own
-    /// QuickJS engine (`js`, above) is the only one running).
     gaps_logged: bool,
-    #[cfg(feature = "js")]
-    xphfbw: Option<xphfbw_host::XphfbwHost>,
-    /// Times XPHFBW was started again after its process went away.
-    #[cfg(feature = "js")]
-    xphfbw_relaunches: u32,
-    /// The `xphfbw/` status datarefs, its three commands, and the "XPHFBW
-    /// settings" aircraft menu entry (docs/briefs/xphfbw-js-bridge.md,
-    /// "Custom datarefs and commands").
-    xphfbw_datarefs: xphfbw_datarefs::XphfbwDatarefs,
     /// The deep-systems areas (`src/deep`), stepped once per frame with
     /// this tick's `Truth` and the armed deep failures, publishing what the
     /// ECAM triggers and the Study pages read. See `deep::plugin`'s module
@@ -1811,6 +1786,7 @@ struct Computed {
     mass: Option<DataRef>,
     paused: Option<DataRef>,
     sim_step: Option<DataRef>,
+    sim_speed: Option<DataRef>,
     gear_deploy: Option<DataRef>,
     zulu: Option<DataRef>,
     local_time: Option<DataRef>,
@@ -2067,8 +2043,6 @@ impl Plugin {
         // fbw/hevent/ commands.
         #[cfg(feature = "js")]
         let js = js_bridge::JsHost::find(xplm);
-        #[cfg(feature = "js")]
-        let xphfbw = start_xphfbw_host(&simulation, xplm);
         // [slot new: deep] The deep-systems areas. Resolves every variable
         // id it reads and writes here, once, and builds the deep failure
         // catalogue's id set once, so its per-frame work is reads, writes
@@ -2099,6 +2073,7 @@ impl Plugin {
             mass: xplm.find("sim/flightmodel/weight/m_total"),
             paused: xplm.find("sim/time/paused"),
             sim_step: xplm.find("sim/operation/misc/frame_rate_period"),
+            sim_speed: xplm.find("sim/time/sim_speed_actual"),
             gear_deploy: xplm.find("sim/flightmodel2/gear/deploy_ratio"),
             zulu: xplm.find("sim/time/zulu_time_sec"),
             local_time: xplm.find("sim/time/local_time_sec"),
@@ -2246,31 +2221,11 @@ impl Plugin {
             #[cfg(feature = "js")]
             js,
             gaps_logged: false,
-            #[cfg(feature = "js")]
-            xphfbw,
-            #[cfg(feature = "js")]
-            xphfbw_relaunches: 0,
-            xphfbw_datarefs: xphfbw_datarefs::XphfbwDatarefs::new(),
             // [slot init: deep]
             deep,
             // [slot init: xp_force_sink]
             xp_force_sink,
             xp_consequence_ids,
-        }
-    }
-
-    fn relaunch_systems(&mut self, xplm: &Xplm) {
-        #[cfg(feature = "js")]
-        {
-            self.xphfbw = None;
-        }
-        self.simulation = start_systems(start_state::detect(xplm, &mut self.vars), &mut self.vars);
-        #[cfg(feature = "js")]
-        {
-            self.xphfbw = start_xphfbw_host(&self.simulation, xplm);
-            if let Some(host) = self.xphfbw.as_mut() {
-                host.mark_ready();
-            }
         }
     }
 
@@ -2281,7 +2236,8 @@ impl Plugin {
     }
 
     fn sim_delta(&self, elapsed_wall_s: f64) -> f64 {
-        sim_delta(elapsed_wall_s, self.computed.sim_step.map(|d| self.vars.xplm.get_f(d) as f64))
+        let x = self.vars.xplm;
+        sim_delta(elapsed_wall_s, self.computed.sim_step.map(|d| x.get_f(d) as f64), self.computed.sim_speed.map(|d| x.get_f(d) as f64))
     }
 
     /// Decide the start state again once X-Plane has placed the aircraft,
@@ -2356,10 +2312,6 @@ impl Plugin {
         // A turnaround's Powered preset moves the cockpit on from here.
         let turnaround = start_state::last_deep_start() == deep::live::DeepStart::Turnaround;
         self.start_check = start_check::StartCheck::armed(state, if turnaround { &[] } else { &cockpit }, loading);
-        #[cfg(feature = "js")]
-        if let Some(host) = self.xphfbw.as_mut() {
-            host.mark_ready();
-        }
         true
     }
 
@@ -2597,15 +2549,6 @@ impl Plugin {
         // [slot tick-before-systems: flight_controls]
         self.handling.before_systems(&mut self.vars, delta);
         self.correctness.before_systems(&mut self.vars, &mut self.simulation, delta);
-        crate::perf::lap("tick-before-systems: xphfbw_host");
-        // [slot tick-before-systems: xphfbw_host] Rule 3 (docs/briefs/
-        // xphfbw-js-bridge.md): a view's slot writes apply before the
-        // systems tick reads the variables, so the tick sees this frame's
-        // cockpit input, not last frame's.
-        #[cfg(feature = "js")]
-        if let Some(host) = self.xphfbw.as_mut() {
-            host.pre_tick(&mut self.vars);
-        }
         self.time += delta;
         self.ticks += 1;
         self.simulation
@@ -2952,13 +2895,6 @@ impl Plugin {
                     self.vars.write(&id, mask as f64);
                 }
             }
-            // XPHFBW first, so this tick's switch between the two display
-            // engines is settled before either consumes this tick's cockpit
-            // events: otherwise, on the tick its views finish loading (or
-            // reload after a script error), the same KCCU keystroke reached
-            // both the plugin's own QuickJS cockpit and XPHFBW's views — a
-            // double press (docs/deep/debug_mcdu.md).
-            let was_active = self.xphfbw.as_ref().is_some_and(|h| h.displays_active());
             if app_settings::native_mode::any_native_work() {
                 crate::perf::lap("native: shadow");
                 native_shadow::tick(&mut self.vars, self.time);
@@ -2978,9 +2914,7 @@ impl Plugin {
             app_settings::native_mode::show_notices();
             crate::perf::lap("native: screen feed");
             #[cfg(feature = "native-displays")]
-            if self.xphfbw.as_ref().map_or(true, |h| h.gone()) {
-                publish_native_without_xphfbw(&mut self.vars, self.time, &h_events);
-            }
+            publish_native_without_xphfbw(&mut self.vars, self.time, &h_events);
             if !self.gaps_logged && self.time >= 90. {
                 self.gaps_logged = true;
                 let gaps = self.vars.unwritten_reads();
@@ -2989,29 +2923,8 @@ impl Plugin {
                     log(&format!("gaps: {}", chunk.join(", ")));
                 }
             }
-            if let Some(host) = self.xphfbw.as_mut() {
-                host.post_tick(&mut self.vars, self.time, &h_events, &provider_events);
-                events.extend(host.take_events());
-                crate::perf::lap("tick-after-systems: xphfbw_datarefs");
-                // [slot tick-after-systems: xphfbw_datarefs] xphfbw/views_loaded.
-                xphfbw_datarefs::set_views_loaded(host.views_loaded());
-                // Rule 7: "never both engines drawing one screen" — the
-                // plugin's own QuickJS cockpit stops once every screened
-                // XPHFBW view has loaded, and resumes if XPHFBW goes away.
-                let active = host.displays_active();
-                if let Some(js) = self.js.as_mut() {
-                    if active && js.running() {
-                        js.suspend();
-                    } else if !active && !js.running() {
-                        js.resume();
-                    }
-                }
-            }
             if let Some(js) = self.js.as_mut() {
-                // Cockpit events went to XPHFBW above whenever its views were
-                // the authoritative displays going into this tick.
-                let cockpit_events: &[_] = if was_active { &[] } else { &h_events };
-                js.update(&mut self.vars, delta, self.time, cockpit_events, &provider_events);
+                js.update(&mut self.vars, delta, self.time, &h_events, &provider_events);
                 events.extend(js.take_events());
             }
             crate::perf::lap("tick-after-systems: radios");
@@ -3123,33 +3036,6 @@ impl Plugin {
                 self.state_dump.tick(s.time, s.ticks, &s.names, &s.datarefs, &s.values, &s.sources);
             }
         }
-        crate::perf::lap("tick-after-systems: xphfbw_datarefs #2");
-        // [slot tick-after-systems: xphfbw_datarefs] The xphfbw/ status
-        // datarefs and its three commands (docs/briefs/xphfbw-js-bridge.md,
-        // "Custom datarefs and commands"). Last: acting on a restart_app
-        // press replaces self.simulation, so nothing above should still be
-        // holding a borrow of the old one.
-        let cmds = self.xphfbw_datarefs.poll_commands();
-        if cmds.show_app {
-            xphfbw_datarefs::signal_show_app();
-        }
-        if cmds.restart_displays {
-            xphfbw_datarefs::signal_restart_displays();
-            #[cfg(feature = "js")]
-            browser_screens::request_refresh();
-        }
-        if cmds.restart_app {
-            log("XPHFBW: restart_app pressed; relaunching the systems backend");
-            self.relaunch_systems(xplm);
-        }
-        #[cfg(feature = "js")]
-        if self.xphfbw.as_ref().is_some_and(|h| h.gone()) && self.xphfbw_relaunches < XPHFBW_MAX_RELAUNCHES {
-            self.xphfbw_relaunches += 1;
-            log(&format!("XPHFBW: its process went away; starting it again ({} of {XPHFBW_MAX_RELAUNCHES})", self.xphfbw_relaunches));
-            self.relaunch_systems(xplm);
-        }
-        let status = xphfbw_status(&self.simulation);
-        self.xphfbw_datarefs.update(&status, session_tag().as_deref());
         crate::perf::sim_frame(xplm);
         crate::perf::end_frame();
     }
@@ -3188,8 +3074,6 @@ impl Plugin {
         let xplm = self.vars.xplm;
         self.flight_deck_view.update(xplm);
         self.light_spills.update(xplm);
-        #[cfg(feature = "js")]
-        browser_screens::note_view(xplm);
     }
 
     /// A frame of X-Plane's replay: the recorded systems state, X-Plane's own
@@ -3198,10 +3082,6 @@ impl Plugin {
         let xplm = self.vars.xplm;
         self.replay.play(&mut self.vars, xplm);
         self.vars.read_inputs();
-        #[cfg(feature = "js")]
-        if let Some(host) = self.xphfbw.as_mut() {
-            host.post_tick(&mut self.vars, self.time, &[], &[]);
-        }
         self.take_snapshot();
     }
 
@@ -3249,8 +3129,7 @@ impl Plugin {
 
 }
 
-/// What the XPHFBW app (app/) needs from the plugin's library: where FlyByWire's
-/// settings live and how they are written, so both write them one way.
+/// Where FlyByWire's settings live and how they are written.
 pub mod settings_files {
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
@@ -3265,7 +3144,7 @@ pub mod settings_files {
         xplane.join(crate::efb::settings_path())
     }
 
-    /// The XPHFBW app's own settings.
+    /// The plugin's own settings (named for the XPHFBW app that once owned them).
     pub fn app_settings_path(xplane: &Path) -> PathBuf {
         xplane.join("Output").join("preferences").join("xphfbw.json")
     }
@@ -3330,58 +3209,9 @@ pub fn serve_systems(tag: &str, parent: Option<u32>) -> Result<(), String> {
     remote::server::serve(tag, parent)
 }
 
-/// The tag XPHFBW's systems block (and its js-bridge session,
-/// `xphfbw_bridge::Session`) were created with, once `start_systems` chose
-/// XPHFBW as the backend: "the systems tag is the session tag"
-/// (docs/briefs/xphfbw-js-bridge.md, architecture recap). `None` before that,
-/// or when the fallback chain picked `fbw_a380_systems_server.exe` or the
-/// in-process systems instead, neither of which has a js-bridge session.
-/// Whoever creates `xphfbw_bridge::Session` (agent C, xphfbw_host.rs) opens
-/// it by this same tag rather than inventing its own.
-fn session_tag_cell() -> &'static std::sync::Mutex<Option<String>> {
-    static SESSION_TAG: std::sync::OnceLock<std::sync::Mutex<Option<String>>> = std::sync::OnceLock::new();
-    SESSION_TAG.get_or_init(|| std::sync::Mutex::new(None))
-}
-
-fn set_session_tag(tag: String) {
-    if let Ok(mut g) = session_tag_cell().lock() {
-        *g = Some(tag);
-    }
-}
-
-#[cfg(feature = "js")]
-fn set_session_tag_str(tag: &str) {
-    set_session_tag(tag.to_string());
-}
-
-pub(crate) fn session_tag() -> Option<String> {
-    session_tag_cell().lock().ok().and_then(|g| g.clone())
-}
-
-/// What `Plugin::tick` knows about the chosen backend, for
-/// [`xphfbw_datarefs::XphfbwDatarefs::update`].
-fn xphfbw_status(sim: &remote::Systems) -> xphfbw_datarefs::Status {
-    match sim {
-        remote::Systems::Remote(r) => xphfbw_datarefs::Status {
-            app_running: session_tag().is_some(),
-            systems_remote: true,
-            systems_round_trip_ms: if r.stats.ticks > 0 {
-                r.stats.round_trip_us as f64 / r.stats.ticks as f64 / 1000.
-            } else {
-                0.
-            },
-            systems_late_ticks: r.stats.late.min(u32::MAX as u64) as u32,
-        },
-        _ => xphfbw_datarefs::Status { app_running: session_tag().is_some(), ..Default::default() },
-    }
-}
-
-/// FlyByWire's systems: in XPHFBW.exe (with the JS bridge and FlyByWire's
-/// own instruments), in `fbw_a380_systems_server.exe` alongside the plugin,
-/// or in the plugin itself, in that fallback order
-/// (docs/briefs/xphfbw-app.md "Plugin changes"; docs/briefs/xphfbw-js-bridge.md
-/// agent A). `xphfbw.json`'s `systemsOutOfProcess` (app_settings.rs, agent B)
-/// gates the first two: off skips straight to the plugin, same as
+/// FlyByWire's systems: in `fbw_a380_systems_server.exe` alongside the
+/// plugin, or in the plugin itself. `xphfbw.json`'s `systemsOutOfProcess`
+/// (app_settings.rs) off skips straight to the plugin, same as
 /// `FBW_SYSTEMS_IN_PROCESS=1`.
 /// The overhead pushbuttons FlyByWire's systems construct in a position
 /// other than the variable's zero.
@@ -3569,83 +3399,16 @@ fn seed_overhead_defaults() {
     }
 }
 
-#[cfg(feature = "js")]
-const XPHFBW_MAX_RELAUNCHES: u32 = 2;
-
-/// XPHFBW's bridge (xphfbw_host.rs): only once start_systems actually started
-/// XPHFBW.exe (session_tag() is set only then, in start_xphfbw), with its pid
-/// so the host notices the app going away.
-#[cfg(feature = "js")]
-fn start_xphfbw_host(simulation: &remote::Systems, xplm: &Xplm) -> Option<xphfbw_host::XphfbwHost> {
-    let tag = session_tag()?;
-    let panel_cfg = js_bridge::plugin_dir()
-        .and_then(|dir| dir.parent().and_then(|p| p.parent()).map(|p| p.to_path_buf()))
-        .and_then(|aircraft| std::fs::read_to_string(aircraft.join("panel").join("panel.cfg")).ok());
-    let pid = match simulation {
-        remote::Systems::Remote(r) => r.process_id(),
-        _ => None,
-    };
-    let host = panel_cfg.and_then(|cfg| xphfbw_host::XphfbwHost::start(&tag, xplm, &cfg, pid));
-    if host.is_none() {
-        log("XPHFBW: could not start the plugin's side of the js-bridge; the QuickJS engine keeps the displays");
-    }
-    host
-}
-
 fn start_systems(start_state: StartState, vars: &mut Vars) -> remote::Systems {
     seed_overhead_defaults();
     const SERVER_EXE: &str = "fbw_a380_systems_server.exe";
     let env_in_process = std::env::var("FBW_SYSTEMS_IN_PROCESS").is_ok_and(|v| v == "1");
-    // XPHFBW.exe and the systems server are Windows programs.
+    log(&app_settings::native_mode::current().log_line());
+    // The systems server is a Windows program.
     let out_of_process = cfg!(windows) && app_settings::systems_out_of_process() && !env_in_process;
-    #[cfg(feature = "js")]
-    let browser = browser_screens::enabled();
-    #[cfg(feature = "js")]
-    if browser {
-        set_session_tag(format!("browser_{}", std::process::id()));
-    }
-    #[cfg(feature = "js")]
-    if browser && std::env::var("FBW_SYSTEMS_IN_PROCESS").map_or(true, |v| v != "0") {
-        match remote::client::RemoteSystems::on_thread(start_state, vars, set_session_tag_str) {
-            Ok(r) => {
-                log(&format!("systems: running on a thread of the plugin, {} variables shared, in lockstep with the frame", r.variable_count()));
-                return remote::Systems::Remote(r);
-            }
-            Err(e) => {
-                log(&format!("systems: {e}; running them on the main thread"));
-                return remote::Systems::local(start_state, vars);
-            }
-        }
-    }
     if out_of_process {
         #[cfg(feature = "js")]
         if let Some(dir) = js_bridge::plugin_dir() {
-            if browser {
-                let exe = dir.join("64").join(SERVER_EXE);
-                match start_headless_systems(&exe, start_state, vars) {
-                    Ok(r) => {
-                        log(&format!("systems process: running, {} variables shared, for screens in X-Plane's browser", r.variable_count()));
-                        return remote::Systems::Remote(r);
-                    }
-                    Err(e) => {
-                        log(&format!("systems process: {e}; running the systems in the plugin"));
-                        return remote::Systems::local(start_state, vars);
-                    }
-                }
-            }
-            let xphfbw_exe = dir.join("XPHFBW").join("XPHFBW.exe");
-            let aircraft_dir = dir.parent().and_then(|p| p.parent()).map(|p| p.to_path_buf());
-            if !app_settings::native_mode::cef_wanted(aircraft_dir.as_deref()) {
-            } else if xphfbw_exe.is_file() {
-                let xp_root = xp::system_path();
-                match start_xphfbw(&xphfbw_exe, xp_root.as_deref(), aircraft_dir.as_deref(), start_state, vars) {
-                    Ok(r) => {
-                        log(&format!("XPHFBW: running, {} variables shared, in lockstep with the frame", r.variable_count()));
-                        return remote::Systems::Remote(r);
-                    }
-                    Err(e) => log(&format!("XPHFBW: {e}; trying {SERVER_EXE}")),
-                }
-            }
             let exe = dir.join("64").join(SERVER_EXE);
             if exe.is_file() {
                 match remote::client::RemoteSystems::start(&exe, start_state, vars) {
@@ -3659,91 +3422,6 @@ fn start_systems(start_state: StartState, vars: &mut Vars) -> remote::Systems {
         }
     }
     remote::Systems::local(start_state, vars)
-}
-
-/// Start XPHFBW.exe (`XPHFBW.exe <tag> <X-Plane pid> --xp-root=<X-Plane
-/// folder> --aircraft=<aircraft folder>`, docs/briefs/xphfbw-app.md) and
-/// connect to its systems, capturing the session tag `RemoteSystems::connect`
-/// generates so [`session_tag`] can hand it to whoever creates the js-bridge
-/// session with it.
-#[cfg(feature = "js")]
-#[cfg(not(windows))]
-pub(crate) fn set_gpu_preference(_exe: &std::path::Path, _integrated: bool) {}
-
-#[cfg(feature = "js")]
-#[cfg(windows)]
-pub(crate) fn set_gpu_preference(exe: &std::path::Path, integrated: bool) {
-    use std::os::windows::process::CommandExt;
-    const KEY: &str = r"HKCU\Software\Microsoft\DirectX\UserGpuPreferences";
-    let path = exe.to_string_lossy().replace('/', "\\");
-    let mut reg = std::process::Command::new("reg");
-    if integrated {
-        reg.args(["add", KEY, "/v", &path, "/t", "REG_SZ", "/d", "GpuPreference=1;", "/f"]);
-    } else {
-        reg.args(["delete", KEY, "/v", &path, "/f"]);
-    }
-    let ok = reg.creation_flags(0x0800_0000).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
-    if integrated || ok {
-        log(&format!("XPHFBW: screens drawn on the {} ({})", if integrated { "integrated graphics" } else { "graphics card" }, if ok { "set" } else { "could not set" }));
-    }
-}
-
-#[cfg(feature = "js")]
-#[cfg(feature = "js")]
-fn start_headless_systems<V: VariableRegistry + SimulatorReaderWriter>(exe: &std::path::Path, state: StartState, vars: &mut V) -> Result<remote::client::RemoteSystems, String> {
-    let exe = exe.to_path_buf();
-    remote::client::RemoteSystems::connect(state, vars, move |tag| {
-        set_session_tag(tag.to_string());
-        let mut cmd = std::process::Command::new(&exe);
-        cmd.arg(tag).arg(std::process::id().to_string());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
-        cmd.spawn().map(Some).map_err(|e| format!("cannot start {}: {e}", exe.display()))
-    })
-}
-
-#[cfg(feature = "js")]
-fn start_xphfbw<V: VariableRegistry + SimulatorReaderWriter>(
-    exe: &std::path::Path,
-    xp_root: Option<&std::path::Path>,
-    aircraft_dir: Option<&std::path::Path>,
-    state: StartState,
-    vars: &mut V,
-) -> Result<remote::client::RemoteSystems, String> {
-    let exe = exe.to_path_buf();
-    let xp_root = xp_root.map(|p| p.to_path_buf());
-    let aircraft_dir = aircraft_dir.map(|p| p.to_path_buf());
-    let captured_tag: std::rc::Rc<std::cell::RefCell<Option<String>>> = std::rc::Rc::new(std::cell::RefCell::new(None));
-    let holder = captured_tag.clone();
-    let result = remote::client::RemoteSystems::connect(state, vars, move |tag| {
-        *holder.borrow_mut() = Some(tag.to_string());
-        let mut cmd = std::process::Command::new(&exe);
-        cmd.arg(tag).arg(std::process::id().to_string());
-        if let Some(root) = &xp_root {
-            cmd.arg(format!("--xp-root={}", root.display()));
-        }
-        if let Some(dir) = &aircraft_dir {
-            cmd.arg(format!("--aircraft={}", dir.display()));
-        }
-        set_gpu_preference(&exe, crate::app_settings::current().screens_on_integrated_gpu);
-        cmd.env(crate::xphfbw_bridge_views::SCREEN_SUPERSAMPLE_ENV, crate::xphfbw_bridge_views::screen_supersample().to_string());
-        cmd.env(crate::xphfbw_bridge_views::GLASS_SCREENS_ENV, crate::xphfbw_bridge_views::glass_env());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
-        cmd.spawn().map(Some).map_err(|e| format!("cannot start {}: {e}", exe.display()))
-    });
-    if result.is_ok() {
-        if let Some(tag) = captured_tag.borrow_mut().take() {
-            set_session_tag(tag);
-        }
-    }
-    result
 }
 
 static mut PLUGIN: Option<Box<Plugin>> = None;
@@ -3898,8 +3576,11 @@ unsafe extern "C" fn flight_loop(
 
 static mut DIAG_SAMPLER: Option<diag::Sampler> = None;
 
-fn sim_delta(elapsed_wall_s: f64, sim_step_s: Option<f64>) -> f64 {
-    let step = sim_step_s.filter(|s| s.is_finite() && *s > 0.).unwrap_or(elapsed_wall_s);
+/// One frame of sim time: X-Plane's physics step times how many of them the
+/// frame ran (`sim_speed_actual`: 4 at 4x time acceleration, per DataRefs.txt).
+fn sim_delta(elapsed_wall_s: f64, sim_step_s: Option<f64>, sim_speed: Option<f64>) -> f64 {
+    let speed = sim_speed.filter(|s| s.is_finite() && *s >= 1.).unwrap_or(1.);
+    let step = sim_step_s.filter(|s| s.is_finite() && *s > 0.).unwrap_or(elapsed_wall_s) * speed;
     step.clamp(0.001, 0.2)
 }
 
@@ -3989,8 +3670,6 @@ pub unsafe extern "C" fn XPluginStart(
     *xplm_ref = Some(xplm);
     diag::start();
     log(&format!("starting on {} {}, X-Plane at {:?}", std::env::consts::OS, std::env::consts::ARCH, xp::system_path()));
-    #[cfg(feature = "js")]
-    browser_screens::prepare_chromium();
     if let Some(dir) = diag::dir() {
         log(&format!("diagnostics capture is on: {}", dir.display()));
     }
@@ -4026,7 +3705,6 @@ pub unsafe extern "C" fn XPluginEnable() -> c_int {
                 Err(e) => log(&format!("no systems panel: {e}")),
             }
             study::build_menu(xplm);
-            xphfbw_datarefs::build_menu(xplm);
             diag::register_commands(xplm);
             // [slot enable: display] The screens' cockpit devices.
             #[cfg(feature = "js")]
@@ -4054,7 +3732,6 @@ pub unsafe extern "C" fn XPluginDisable() {
     if let Some(xplm) = (*xplm).as_ref() {
         xplm.unregister_loop(flight_loop);
         study::destroy(xplm);
-        xphfbw_datarefs::destroy_menu(xplm);
         // [slot disable: display]
         hud::stop();
         #[cfg(feature = "js")]
@@ -4178,13 +3855,21 @@ mod tests {
 
     #[test]
     fn the_systems_tick_on_x_planes_sim_step_when_low_fps_slows_its_clock() {
-        assert_eq!(sim_delta(0.124, Some(0.05)), 0.05, "8 fps: X-Plane advanced 0.05 s of flight, not 0.124");
-        assert_eq!(sim_delta(0.033, Some(0.033)), 0.033);
-        assert_eq!(sim_delta(0.04, None), 0.04);
-        assert_eq!(sim_delta(0.04, Some(0.)), 0.04);
-        assert_eq!(sim_delta(0.04, Some(f64::NAN)), 0.04);
-        assert_eq!(sim_delta(5.0, Some(3.0)), 0.2);
-        assert_eq!(sim_delta(0.0, None), 0.001);
+        assert_eq!(sim_delta(0.124, Some(0.05), None), 0.05, "8 fps: X-Plane advanced 0.05 s of flight, not 0.124");
+        assert_eq!(sim_delta(0.033, Some(0.033), None), 0.033);
+        assert_eq!(sim_delta(0.04, None, None), 0.04);
+        assert_eq!(sim_delta(0.04, Some(0.), None), 0.04);
+        assert_eq!(sim_delta(0.04, Some(f64::NAN), None), 0.04);
+        assert_eq!(sim_delta(5.0, Some(3.0), None), 0.2);
+        assert_eq!(sim_delta(0.0, None, None), 0.001);
+    }
+
+    #[test]
+    fn time_acceleration_advances_the_systems_by_the_sims_actual_speed() {
+        assert_eq!(sim_delta(0.025, Some(0.025), Some(4.)), 0.1, "4x: four physics steps per frame");
+        assert_eq!(sim_delta(0.025, Some(0.025), Some(1.)), 0.025);
+        assert_eq!(sim_delta(0.025, Some(0.025), Some(0.)), 0.025, "paused reads 0; the pause check handles it");
+        assert_eq!(sim_delta(0.025, Some(0.025), Some(f64::NAN)), 0.025);
     }
 
     /// W99: `A32NX_RUDDER_PEDAL_POSITION` read a constant 13.6054% at cold

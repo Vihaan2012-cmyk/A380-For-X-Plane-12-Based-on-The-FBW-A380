@@ -198,15 +198,16 @@ pub fn unit_of(name: &str) -> &'static str {
         "PLANE LATITUDE" | "PLANE LONGITUDE" | "GPS GROUND TRUE TRACK" | "PLANE HEADING DEGREES TRUE" | "MAGVAR" => "degrees",
         "GPS GROUND SPEED" | "AIRSPEED TRUE" => "knots",
         "PLANE ALT ABOVE GROUND" | "INDICATED ALTITUDE" | "AUTOPILOT ALTITUDE LOCK VAR:3" => "feet",
-        "ZULU TIME" => "seconds",
+        "E:ZULU TIME" => "seconds",
         "FUEL TOTAL QUANTITY WEIGHT" => "pounds",
         "SIM ON GROUND" | "IS SLEW ACTIVE" => "bool",
         _ => "number",
     }
 }
 
+// E: stays: VarsHost resolves E:ZULU TIME to the X-Plane clock, bare ZULU TIME to an unwritten var (0 = no ETAs).
 fn sim_name(name: &str) -> &str {
-    name.strip_prefix("A:").or_else(|| name.strip_prefix("E:")).unwrap_or(name)
+    name.strip_prefix("A:").unwrap_or(name)
 }
 
 #[derive(Default)]
@@ -470,7 +471,8 @@ mod tests {
     #[test]
     fn sim_variables_get_their_units() {
         assert_eq!(sim_name("A:PLANE LATITUDE"), "PLANE LATITUDE");
-        assert_eq!(sim_name("E:ZULU TIME"), "ZULU TIME");
+        assert_eq!(sim_name("E:ZULU TIME"), "E:ZULU TIME");
+        assert_eq!(unit_of("E:ZULU TIME"), "seconds");
         assert_eq!(unit_of("PLANE LATITUDE"), "degrees");
         assert_eq!(unit_of("L:A32NX_FMA_LATERAL_MODE"), "number");
     }

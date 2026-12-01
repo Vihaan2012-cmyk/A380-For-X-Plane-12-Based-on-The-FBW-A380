@@ -70,7 +70,7 @@ impl BatteryChargeRectifierUnit {
         &mut self,
         context: &UpdateContext,
         electricity: &Electricity,
-        battery: &impl ProvidePotential,
+        battery: &super::Battery,
         battery_push_buttons: &impl BatteryPushButtons,
         ground_servicing: bool,
     ) {
@@ -99,8 +99,9 @@ impl BatteryChargeRectifierUnit {
                 || self.contactor_closed && self.loss_of_ac_duration < Duration::from_secs(3));
         self.ground_service_contactor_closed = ground_servicing && ac_bus_powered;
 
-        // The battery contactor opens when the battery SOC < 20%
-        self.battery_soc_20 = battery.potential().get::<volt>() < 24.5;
+        // The battery contactor opens when the battery SOC < 20%. Read on the resting voltage:
+        // the loaded one sagged ~3 V once a contactor closed onto DC ESS, so 6PC1 chattered.
+        self.battery_soc_20 = battery.open_circuit_potential().get::<volt>() < 24.5;
     }
 
     pub fn update(&mut self, emergency_config: bool) {

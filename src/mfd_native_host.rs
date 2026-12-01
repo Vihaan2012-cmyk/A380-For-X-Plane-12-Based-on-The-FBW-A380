@@ -223,6 +223,7 @@ pub fn tick(get: &dyn Fn(&str) -> f64, fms: Option<&mut FmsHost>, messages: &[St
         }
         let hover_changed = std::mem::take(&mut HOVER.lock().unwrap_or_else(|e| e.into_inner()).1);
         let had_input = !h.pending.is_empty() || hover_changed;
+        let due = had_input || offline() || LAST_BUILD.with(|t| t.get().is_none_or(|t| t.elapsed() >= REBUILD_PERIOD));
         if let Some(fms) = fms {
             for o in h.pending.drain(..) {
                 match o {
@@ -240,17 +241,27 @@ pub fn tick(get: &dyn Fn(&str) -> f64, fms: Option<&mut FmsHost>, messages: &[St
             if h.snapshot.as_ref().is_some_and(|s| s.phase == fms_host::FlightPhase::Done as u8) && h.mfd.preflight_page_open() {
                 fms.send(fms_host::HostCommand::PreflightPageShown);
             }
-            if let Some(s) = fms.snapshot() {
-                h.snapshot = Some(s);
+            // A snapshot is a deep copy of every flight plan: taken every frame it grew with the plan
+            // (FMS + MFD host 0.4 -> 1.2 ms on a weak CPU); only a page build reads it.
+            if due {
+                if let Some(s) = fms.snapshot() {
+                    h.snapshot = Some(s);
+                }
             }
         }
-        let due = had_input || offline() || LAST_BUILD.with(|t| t.get().is_none_or(|t| t.elapsed() >= REBUILD_PERIOD));
         if !due {
             return writes;
         }
         LAST_BUILD.with(|t| t.set(Some(std::time::Instant::now())));
-        let snap = h.snapshot.clone().unwrap_or_else(|| Snapshot { plans: vec![None; 6], ..Default::default() });
-        let src = Sources::from_snapshot(&snap, get, messages);
+        let empty;
+        let snap = match &h.snapshot {
+            Some(s) => s,
+            None => {
+                empty = Snapshot { plans: vec![None; 6], ..Default::default() };
+                &empty
+            }
+        };
+        let src = Sources::from_snapshot(snap, get, messages);
         let mut tree = h.mfd.build(&src).clone();
         if let Some(act) = HOVER.lock().unwrap_or_else(|e| e.into_inner()).0.clone() {
             mark_hover(&mut tree, &act);
