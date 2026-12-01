@@ -2690,8 +2690,14 @@ mod plugin {
         env: EnvRefs,
         resolved: HashMap<(String, String), Resolved>,
         last_time: Option<f64>,
+        /// Sim time since the last full update.
+        pending: f64,
         published: [String; 2],
     }
+
+    /// The pages rebuild at most every REBUILD_S anyway, so a full update (live reads, FMS follow,
+    /// datalink, models) every frame cost about 1.4 ms on a weak CPU for nothing; input still runs at once.
+    const TICK_S: f64 = 0.1;
 
     thread_local! {
         static GLUE: RefCell<Option<Glue>> = const { RefCell::new(None) };
@@ -2743,16 +2749,22 @@ mod plugin {
                 env: EnvRefs::new(vars.xplm),
                 resolved: HashMap::new(),
                 last_time: None,
+                pending: 0.0,
                 published: [String::new(), String::new()],
             });
-            let dt = g.last_time.map_or(0.0, |t| (time - t).clamp(0.0, 1.0));
+            let first = g.last_time.is_none();
+            g.pending += g.last_time.map_or(0.0, |t| (time - t).clamp(0.0, 1.0));
             g.last_time = Some(time);
-            let mut b = PluginBackend { host: VarsHost::new(vars, &mut g.state, &g.env, time), resolved: &mut g.resolved };
             for (i, bx) in boxes.into_iter().enumerate() {
                 if let Some(bx) = bx {
                     g.oit.sides[i].boxes = bx;
                 }
             }
+            if !first && pointers.is_empty() && keys.is_empty() && g.pending < TICK_S {
+                return;
+            }
+            let dt = std::mem::take(&mut g.pending).min(1.0);
+            let mut b = PluginBackend { host: VarsHost::new(vars, &mut g.state, &g.env, time), resolved: &mut g.resolved };
             for (i, x, y) in pointers {
                 g.oit.sides[i].pointer(&mut b, x, y);
             }

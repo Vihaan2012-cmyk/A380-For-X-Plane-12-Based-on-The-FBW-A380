@@ -64,6 +64,8 @@ const GL_UNSIGNED_BYTE: c_uint = 0x1401;
 const GL_UNSIGNED_INT_8_8_8_8_REV: c_uint = 0x8367;
 const GL_ARRAY_BUFFER: c_uint = 0x8892;
 const GL_DYNAMIC_DRAW: c_uint = 0x88E8;
+const GL_STREAM_DRAW: c_uint = 0x88E0;
+const GL_PIXEL_UNPACK_BUFFER: c_uint = 0x88EC;
 const GL_TEXTURE_2D: c_uint = 0x0DE1;
 const GL_ALPHA: c_uint = 0x1906;
 const GL_RGBA: c_uint = 0x1908;
@@ -281,6 +283,7 @@ macro_rules! gl_functions {
 
 gl_functions! {
     gen_queries: "glGenQueries" => fn(c_int, *mut c_uint);
+    delete_queries: "glDeleteQueries" => fn(c_int, *const c_uint);
     query_counter: "glQueryCounter" => fn(c_uint, c_uint);
     get_query_object_iv: "glGetQueryObjectiv" => fn(c_uint, c_uint, *mut c_int);
     get_query_object_ui64v: "glGetQueryObjectui64v" => fn(c_uint, c_uint, *mut u64);
@@ -518,6 +521,10 @@ pub struct BridgeGpu {
     /// The texture's current size, so a size change is caught and uploaded
     /// whole even if the caller thinks it only has a dirty rect.
     size: (u32, u32),
+    /// macOS: pixel buffer the dirty rects go through, and the tightly packed
+    /// copy of them that fills it.
+    unpack: c_uint,
+    staging: Vec<u8>,
 }
 
 /// A device's picture of where it is drawing, from X-Plane's state on entry.
@@ -540,6 +547,8 @@ pub struct Renderer {
     /// Mip bias for the next `draw_bridge`: `view_scale.rs`, how far this screen is minified on the monitor.
     pub prefilter_lod: f32,
     gpu_times: HashMap<usize, GpuTimes>,
+    /// Whether GL_TIMESTAMP queries work: unknown until the first one is tried.
+    timer_queries: Option<bool>,
     gl: Fns,
     xp: AvionicsApi,
     multisample: Option<Multisample>,
@@ -639,6 +648,7 @@ impl Renderer {
             gl_error_warned: std::collections::HashSet::new(),
             target_multisampled: None,
             gpu_times: HashMap::new(),
+            timer_queries: None,
             target_stencil: None,
             bridge_no_texture_warned: std::collections::HashSet::new(),
             prefilter_lod: 0.,
@@ -753,6 +763,9 @@ impl Renderer {
             for b in bridges.iter_mut() {
                 if b.buffer != 0 {
                     (gl.delete_buffers)(1, &b.buffer);
+                }
+                if b.unpack != 0 {
+                    (gl.delete_buffers)(1, &b.unpack);
                 }
                 if b.texture != 0 {
                     textures.push(b.texture as c_uint);
@@ -1203,7 +1216,29 @@ impl Renderer {
         const GL_TIMESTAMP: c_uint = 0x8E28;
         const AVAILABLE: c_uint = 0x8867;
         const RESULT: c_uint = 0x8866;
+        if self.timer_queries == Some(false) {
+            return;
+        }
         let gl = &self.gl;
+        if self.timer_queries.is_none() {
+            // X-Plane's GL 2.1 bridge on macOS has no ARB_timer_query: every
+            // glQueryCounter there raises an error that later checks then
+            // blame on whatever ran next (the atlas upload). Try one, once.
+            let mut id = 0;
+            unsafe {
+                for _ in 0..8 { if (gl.get_error)() == GL_NO_ERROR { break } }
+                (gl.gen_queries)(1, &mut id);
+                (gl.query_counter)(id, GL_TIMESTAMP);
+                let ok = (gl.get_error)() == GL_NO_ERROR;
+                for _ in 0..8 { if (gl.get_error)() == GL_NO_ERROR { break } }
+                (gl.delete_queries)(1, &id);
+                self.timer_queries = Some(ok);
+                if !ok {
+                    crate::log("display: this OpenGL has no timestamp queries; per-screen GPU timing is off");
+                    return;
+                }
+            }
+        }
         let t = self.gpu_times.entry(slot).or_default();
         for p in t.pairs.iter_mut().filter(|p| p.2) {
             let mut ready = 0;
@@ -1298,19 +1333,45 @@ impl Renderer {
                 gpu.size = (width, height);
                 return;
             }
-            (gl.pixel_store)(GL_UNPACK_ROW_LENGTH, width as c_int);
             let upload_started = std::time::Instant::now();
-            let mut updated = false;
-            for &[x, y, w, h] in rects {
-                if w == 0 || h == 0 || x + w > width || y + h > height {
-                    continue;
-                }
-                let offset = (y as usize * width as usize + x as usize) * 4;
+            let rects: Vec<[u32; 4]> = rects.iter().copied().filter(|&[x, y, w, h]| w != 0 && h != 0 && x + w <= width && y + h <= height).collect();
+            let updated = !rects.is_empty();
+            for &[_, _, w, h] in &rects {
                 crate::perf::UPLOADED_BYTES.fetch_add(w as u64 * h as u64 * 4, std::sync::atomic::Ordering::Relaxed);
-                (gl.tex_sub_image)(GL_TEXTURE_2D, 0, x as c_int, y as c_int, w as c_int, h as c_int, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, pixels[offset..].as_ptr().cast());
-                updated = true;
             }
-            (gl.pixel_store)(GL_UNPACK_ROW_LENGTH, 0);
+            if cfg!(target_os = "macos") && updated {
+                // Apple's GL makes glTexSubImage2D from client memory wait until
+                // the GPU has finished drawing with the texture (~30 ms a frame
+                // when X-Plane is GPU-bound); from a freshly filled pixel buffer
+                // the copy is queued on the GPU instead and returns at once.
+                gpu.staging.clear();
+                for &[x, y, w, h] in &rects {
+                    for row in y..y + h {
+                        let start = (row as usize * width as usize + x as usize) * 4;
+                        gpu.staging.extend_from_slice(&pixels[start..start + w as usize * 4]);
+                    }
+                }
+                if gpu.unpack == 0 {
+                    (gl.gen_buffers)(1, &mut gpu.unpack);
+                }
+                (gl.bind_buffer)(GL_PIXEL_UNPACK_BUFFER, gpu.unpack);
+                // a new data store each time, so the GPU can still read the last one
+                (gl.buffer_data)(GL_PIXEL_UNPACK_BUFFER, gpu.staging.len() as isize, gpu.staging.as_ptr().cast(), GL_STREAM_DRAW);
+                let mut offset = 0usize;
+                for &[x, y, w, h] in &rects {
+                    (gl.tex_sub_image)(GL_TEXTURE_2D, 0, x as c_int, y as c_int, w as c_int, h as c_int, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, offset as *const c_void);
+                    offset += w as usize * h as usize * 4;
+                }
+                // everything else in X-Plane uploads from client memory
+                (gl.bind_buffer)(GL_PIXEL_UNPACK_BUFFER, 0);
+            } else {
+                (gl.pixel_store)(GL_UNPACK_ROW_LENGTH, width as c_int);
+                for &[x, y, w, h] in &rects {
+                    let offset = (y as usize * width as usize + x as usize) * 4;
+                    (gl.tex_sub_image)(GL_TEXTURE_2D, 0, x as c_int, y as c_int, w as c_int, h as c_int, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, pixels[offset..].as_ptr().cast());
+                }
+                (gl.pixel_store)(GL_UNPACK_ROW_LENGTH, 0);
+            }
             crate::perf::note("of the draw callbacks: uploads", upload_started.elapsed());
             // Sub-image writes don't touch the mip levels above 0 by
             // themselves (unlike glTexImage2D, which reallocates and leaves

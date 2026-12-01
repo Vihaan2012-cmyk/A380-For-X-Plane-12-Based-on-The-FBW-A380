@@ -203,7 +203,7 @@ fn legs_lines(plan: &FlightPlan, start: usize, altn: bool, preds: Preds, pwps: &
 
 /// Predictions exist for the active plan only (index 0).
 pub fn preds<'a>(idx: usize, src: &Sources<'a>) -> Preds<'a> {
-    (idx == 0).then(|| (src.predictions, src.var("ZULU TIME")))
+    (idx == 0).then(|| (src.predictions, src.var("E:ZULU TIME")))
 }
 
 /// FBW `MfdFmsFpln.update`: the plan's legs from the FROM leg, DISCONTINUITY and END OF F-PLN lines, then the alternate.
@@ -582,6 +582,8 @@ pub fn perf(ui: &UiState, src: &Sources) -> PerfModel {
         des_managed_spd: d(|p| p.pilot_managed_descent_speed),
         des_managed_mach: d(|p| p.pilot_managed_descent_mach),
         appr_ident: plan.and_then(|p| p.approach.as_ref()).map(|a| a.ident.clone()).unwrap_or_default(),
+        // FBW: the RADIO minimum field only exists for ILS (5) or GLS (6) approaches.
+        precision_approach: plan.and_then(|p| p.approach.as_ref()).is_some_and(|a| matches!(a.approach_type, 5 | 6)),
         dest_airport_missing: plan.is_none_or(|p| p.destination_airport.is_none()),
         appr_wind_direction: d(|p| p.approach_wind_direction),
         appr_wind_magnitude: d(|p| p.approach_wind_magnitude),

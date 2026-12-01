@@ -244,7 +244,7 @@ impl InputLog {
         self.seq.store(seq, Ordering::Release);
     }
 
-    /// The same bookkeeping tools/golden-tour/rec.js does for a
+    /// The same bookkeeping the golden-tour recorder (rec.js, in git history) did for a
     /// `JS_LISTENER_GENERICDATA` event: `xplane-js.bus` batches split per topic,
     /// `EB_EVENTS` packs also split per topic, everything else stored by key.
     pub fn generic_data(&self, key: &str, data: &str) {

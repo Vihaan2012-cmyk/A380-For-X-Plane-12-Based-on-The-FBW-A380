@@ -60,6 +60,7 @@ fn cell_is_blank(text: &str) -> bool {
 }
 
 #[test]
+#[ignore = "needs the FBW oracle goldens (E:/A380/fbw-build, or the env var above); run with --include-ignored"]
 fn recorded_goldens_have_no_predictions_and_the_profile_is_not_computable() {
     for name in ["uplink-egll-kjfk", "city-pair-procedures", "edits-tmpy", "secondary"] {
         let Some(golden) = load(name) else { continue };
@@ -78,6 +79,7 @@ fn recorded_goldens_have_no_predictions_and_the_profile_is_not_computable() {
 }
 
 #[test]
+#[ignore = "needs the FBW oracle goldens (E:/A380/fbw-build, or the env var above); run with --include-ignored"]
 fn uplink_fpln_page_prediction_cells_are_all_blank() {
     let Some(golden) = load("uplink-egll-kjfk") else { return };
     let snap = golden["snapshots"].as_array().unwrap().iter().find(|s| s["label"] == "fpln-page").unwrap();
@@ -91,6 +93,7 @@ fn uplink_fpln_page_prediction_cells_are_all_blank() {
 }
 
 #[test]
+#[ignore = "needs the FBW oracle goldens (E:/A380/fbw-build, or the env var above); run with --include-ignored"]
 fn uplink_plan_with_weights_gives_a_plausible_climb() {
     let Some(golden) = load("uplink-egll-kjfk") else { return };
     let snap = golden["snapshots"].as_array().unwrap().iter().find(|s| s["label"] == "fpln-page").unwrap();

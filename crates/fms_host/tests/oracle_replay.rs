@@ -185,6 +185,7 @@ const KEY_VARS: &[&str] = &[
 ];
 
 #[test]
+#[ignore = "needs the FBW oracle goldens (E:/A380/fbw-build, or the env var above); run with --include-ignored"]
 fn uplink_egll_kjfk_host_outputs_match_the_js_recording() {
     let Some(rec) = load() else {
         eprintln!("oracle missing, skipping");
@@ -229,6 +230,7 @@ fn uplink_egll_kjfk_host_outputs_match_the_js_recording() {
     assert!(differing.is_empty(), "{differing:#?}");
 }
 
+#[test]
 #[test]
 fn worker_restarts_after_a_panic_and_keeps_the_plan() {
     let db: Arc<dyn fms::navdb::NavDatabase + Send + Sync> = Arc::new(db());
@@ -372,6 +374,7 @@ fn symbols_summary(v: Option<&Value>, vd: bool) -> Vec<String> {
 }
 
 #[test]
+#[ignore = "needs the FBW oracle goldens (E:/A380/fbw-build, or the env var above); run with --include-ignored"]
 fn uplink_efis_symbols_and_vd_symbols_match_the_js_recording() {
     let Some(rec) = load() else {
         eprintln!("oracle missing, skipping");
@@ -403,6 +406,7 @@ fn uplink_efis_symbols_and_vd_symbols_match_the_js_recording() {
 }
 
 #[test]
+#[ignore = "needs the FBW oracle goldens (E:/A380/fbw-build, or the env var above); run with --include-ignored"]
 fn uplink_flight_plan_sync_stream_rebuilds_the_js_plans() {
     let Some(rec) = load() else {
         eprintln!("oracle missing, skipping");
@@ -467,6 +471,7 @@ fn vnav_dump(raw: &Value, label: &str) -> Option<Value> {
 }
 
 #[test]
+#[ignore = "needs the FBW oracle goldens (E:/A380/fbw-build, or the env var above); run with --include-ignored"]
 fn preflight_predictions_reach_the_snapshot_and_match_the_js_vnav_dump() {
     let Some(rec) = load_from("E:/A380/fbw-build/fms-oracle/predictions-egll-kjfk.json") else {
         eprintln!("oracle missing, skipping");
@@ -535,6 +540,7 @@ fn preflight_predictions_reach_the_snapshot_and_match_the_js_vnav_dump() {
 }
 
 #[test]
+#[ignore = "needs the FBW oracle goldens (E:/A380/fbw-build, or the env var above); run with --include-ignored"]
 fn engine_out_vectors_follow_the_eosid_after_the_branch() {
     let Some(rec) = load() else {
         eprintln!("oracle missing, skipping");

@@ -1,6 +1,5 @@
 import Store, { Schema } from 'electron-store';
 import { Dispatch, SetStateAction, useEffect, useState } from 'react';
-import * as packageInfo from '../../package.json';
 import { defaultCommunityDir, msfsBasePath, xplaneAircraftDir, xplaneBasePath } from './actions/install-path.utils';
 import { Simulators } from './utils/SimManager';
 import { Directories } from './utils/Directories';
@@ -42,7 +41,6 @@ interface RendererSettings {
     useLongDateFormat: boolean;
     useDarkTheme: boolean;
     allowSeasonalEffects: boolean;
-    qaConfigUrls: Record<number, string>;
     sounds: string | null;
     soundsApply: boolean;
   };
@@ -241,21 +239,6 @@ const schema: Schema<RendererSettings> = {
       tempLocation: {
         type: 'string',
         default: Directories.osTemp(),
-      },
-      configDownloadUrl: {
-        type: 'string',
-        default: packageInfo.configUrls.production,
-      },
-      configForceUseLocal: {
-        type: 'boolean',
-        default: false,
-      },
-      qaConfigUrls: {
-        type: 'object',
-        default: {},
-        additionalProperties: {
-          type: 'string',
-        },
       },
     },
   },

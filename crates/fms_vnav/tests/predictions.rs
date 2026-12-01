@@ -81,6 +81,7 @@ fn params_from_golden(state: &Value) -> ComputationParameters {
 }
 
 #[test]
+#[ignore = "needs the FBW oracle goldens (E:/A380/fbw-build, or the env var above); run with --include-ignored"]
 fn recorded_waypoint_predictions_are_ordered_and_consistent() {
     let Some(golden) = load() else { return };
     for label in ["NOWIND", "WIND"] {
@@ -366,21 +367,25 @@ fn compare_checkpoints(name: &str, gcp: &[Value], built: &Built) {
 }
 
 #[test]
+#[ignore = "needs the FBW oracle goldens (E:/A380/fbw-build, or the env var above); run with --include-ignored"]
 fn f_pln_waypoint_predictions_no_wind() {
     compare_waypoints("predictions-egll-kjfk", "predictions-no-wind", "NOWIND", false);
 }
 
 #[test]
+#[ignore = "needs the FBW oracle goldens (E:/A380/fbw-build, or the env var above); run with --include-ignored"]
 fn f_pln_waypoint_predictions_winds() {
     compare_waypoints("predictions-egll-kjfk-winds", "predictions-winds", "WIND", true);
 }
 
 #[test]
+#[ignore = "needs the FBW oracle goldens (E:/A380/fbw-build, or the env var above); run with --include-ignored"]
 fn f_pln_waypoint_predictions_winds2_no_wind() {
     compare_waypoints("predictions-egll-kjfk-winds2", "predictions-no-wind", "NOWIND", false);
 }
 
 #[test]
+#[ignore = "needs the FBW oracle goldens (E:/A380/fbw-build, or the env var above); run with --include-ignored"]
 fn f_pln_waypoint_predictions_winds2_cruise_wind() {
     compare_waypoints("predictions-egll-kjfk-winds2", "predictions-winds", "WIND", true);
 }
@@ -510,6 +515,7 @@ fn inflight_descent_profile<'a>(cfg: &'a AircraftConfig, golden: &Value, label: 
 }
 
 #[test]
+#[ignore = "needs the FBW oracle goldens (E:/A380/fbw-build, or the env var above); run with --include-ignored"]
 fn inflight_guidance_descent_profile() {
     let Some(golden) = load_named(INFLIGHT) else { return };
     let cfg = AircraftConfig::a380();
@@ -522,6 +528,7 @@ fn inflight_guidance_descent_profile() {
 }
 
 #[test]
+#[ignore = "needs the FBW oracle goldens (E:/A380/fbw-build, or the env var above); run with --include-ignored"]
 fn inflight_descent_phase_tactical_profile() {
     let Some(golden) = load_named(INFLIGHT) else { return };
     let cfg = AircraftConfig::a380();
@@ -563,6 +570,7 @@ fn inflight_descent_phase_tactical_profile() {
 /// `VnavDriver.recompute` on the preflight golden: two recomputations (the oracle's count before the NOWIND dump) give the
 /// recorded MCDU profile; the guidance descent profile, relation and ND profile come along.
 #[test]
+#[ignore = "needs the FBW oracle goldens (E:/A380/fbw-build, or the env var above); run with --include-ignored"]
 fn vnav_driver_preflight_matches_golden() {
     use fms_vnav::driver::{RecomputeInputs, VnavDriver, WindsFor};
     let Some(golden) = load() else { return };

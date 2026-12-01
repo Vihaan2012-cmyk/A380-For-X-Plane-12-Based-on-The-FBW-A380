@@ -28,6 +28,7 @@
 #include "nd/nd_prim.h"
 #include "a380/fonts.h"
 #include "a380/inputs.h"
+#include "a380/profile.h"
 #include "nd/nd_layers.h"
 
 namespace a380::nd {
@@ -1396,11 +1397,18 @@ void stroke_circle(SkCanvas& canvas, float cx, float cy, float r, float width, S
 class NdDisplay : public Display {
 public:
     explicit NdDisplay(int side)
-        : side_(side), du_(side == 1 ? "89" : "91", side == 1 ? std::vector<std::string>{"108PH", "DC_1"} : std::vector<std::string>{"DC_1", "DC_2"}) {}
+        : prof_(side == 1 ? "nd-1" : "nd-2"), side_(side), du_(side == 1 ? "89" : "91", side == 1 ? std::vector<std::string>{"108PH", "DC_1"} : std::vector<std::string>{"DC_1", "DC_2"}) {}
     SkISize size() const override { return SkISize::Make(768, 1024); }
 
     void draw(SkCanvas& c, const Inputs& in) override {
         if (!du_.update(c, in, size())) return;
+        draw_frame(c, in);
+        prof_.frame();
+    }
+
+private:
+    // Per-layer times into the log like the PFD's, so a growing ND frame says which layer grows.
+    void draw_frame(SkCanvas& c, const Inputs& in) {
         State s;
         s.arc_rose = &arc_rose_;
         s.rose_rose = &rose_rose_;
@@ -1517,7 +1525,7 @@ public:
         }
 
         if (s.oans) {
-            draw_oans(c, in, f);
+            prof_.time("oans", [&] { draw_oans(c, in, f); });
             if (!plan) {
                 windIndicator(c, in, s);
                 speedIndicator(c, in, s);
@@ -1528,21 +1536,23 @@ public:
             tcasMessages(c, s);
             fmMessages(c, in, s);
             rwyAheadAdvisory(c, in);
-            draw_vertical_display(c, in, f);
-            draw_oans_menu(c, in, side_);
+            prof_.time("vd", [&] { draw_vertical_display(c, in, f); });
+            prof_.time("oans_menu", [&] { draw_oans_menu(c, in, side_); });
             return;
         }
 
-        draw_terrain(c, in, f);
+        prof_.time("terrain", [&] { draw_terrain(c, in, f); });
         blackAreas(c, s.mode);
         if (s.mode == 0) {
             ilsInfo(c, in, s);
             glideSlope(c, in);
         }
         if (s.mode == 1) vorInfo(c, in, s);
-        if (s.mode == 3) arcUnderlay(c, s);
-        else if (rose) roseUnderlay(c, s);
-        else planUnderlay(c, s);
+        prof_.time("underlay", [&] {
+            if (s.mode == 3) arcUnderlay(c, s);
+            else if (rose) roseUnderlay(c, s);
+            else planUnderlay(c, s);
+        });
         if (s.mode == 0) ilsCapture(c, in, s);
         if (s.mode == 1) vorCapture(c, in, s);
 
@@ -1558,8 +1568,8 @@ public:
         terrainThresholds(c, in, s.sc);
         radioNavInfo(c, in, s);
 
-        if (f.map_available && !s.recomputing) draw_route(c, in, f);
-        if (f.map_available && !s.recomputing) draw_traffic(c, in, f);
+        if (f.map_available && !s.recomputing) prof_.time("route", [&] { draw_route(c, in, f); });
+        if (f.map_available && !s.recomputing) prof_.time("traffic", [&] { draw_traffic(c, in, f); });
 
         airplane(c, s, planePos, planeRot, planeVisible, circle);
         tcasMessages(c, s);
@@ -1567,10 +1577,10 @@ public:
         rwyAheadAdvisory(c, in);
         crossTrackError(c, in, s);
         radioNeedles(c, in, s);
-        draw_vertical_display(c, in, f);
+        prof_.time("vd", [&] { draw_vertical_display(c, in, f); });
     }
 
-private:
+    a380::SectionProfile prof_;
     RoseCache arc_rose_, rose_rose_;
     Dyn dyn_;
     bool bus_checked_ = false, bus_owned_ = false;

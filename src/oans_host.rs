@@ -258,6 +258,7 @@ pub struct OansHost {
     ppos_logged: bool,
     pending_map_data: Option<String>,
     nd_maps: std::collections::HashMap<String, Vec<(String, String)>>,
+    nd_maps_failed: std::collections::HashSet<String>,
     nd_maps_ms: f64,
     since_panel_ms: f64,
     last_fms_landing: Option<Option<String>>,
@@ -296,6 +297,7 @@ impl OansHost {
             ppos_logged: false,
             pending_map_data: None,
             nd_maps: Default::default(),
+            nd_maps_failed: Default::default(),
             nd_maps_ms: 0.0,
             since_panel_ms: PANEL_PERIOD_MS,
             last_fms_landing: None,
@@ -423,7 +425,8 @@ impl OansHost {
     }
 
     fn feed_nd_maps(&mut self, io: &mut dyn HostIo, delta_ms: f64) {
-        let wanted: Vec<String> = self.shown.iter().flatten().filter(|icao| !self.nd_maps.contains_key(*icao)).cloned().collect();
+        let wanted: Vec<String> =
+            self.shown.iter().flatten().filter(|icao| !self.nd_maps.contains_key(*icao) && !self.nd_maps_failed.contains(*icao)).cloned().collect();
         for icao in wanted {
             let mut got = Vec::new();
             for q in ND_MAP_QUERIES {
@@ -431,7 +434,12 @@ impl OansHost {
                 match io.amdb(&pq) {
                     Fetch::Ready(t) => got.push((pq, t)),
                     Fetch::Pending => {}
-                    Fetch::Failed => crate::log(&format!("oans: {icao} map fetch failed ({pq})")),
+                    // A failure is final (no AMDB data for it): asking again every frame cost a disk lookup and a log line each time.
+                    Fetch::Failed => {
+                        crate::log(&format!("oans: {icao} map fetch failed ({pq}), not asking again this session"));
+                        self.nd_maps_failed.insert(icao.clone());
+                        break;
+                    }
                 }
             }
             if got.len() == ND_MAP_QUERIES.len() {
@@ -904,6 +912,8 @@ mod tests {
         bus: BTreeMap<String, Value>,
         published: Vec<(String, Value)>,
         pending: bool,
+        fail_nd_map: bool,
+        nd_map_asks: usize,
     }
 
     const SEARCH: &str = r#"[{"idarpt":"YSSY","iata":"SYD","name":"Sydney","coordinates":{"lat":-33.9461,"lon":151.1772}},{"idarpt":"OMDB","iata":"DXB","name":"Dubai Intl","coordinates":{"lat":25.2528,"lon":55.3644}}]"#;
@@ -927,6 +937,12 @@ mod tests {
             }
             if pq.starts_with("/v1/search") {
                 return Fetch::Ready(SEARCH.into());
+            }
+            if pq.ends_with(ND_MAP_QUERIES[0]) {
+                self.nd_map_asks += 1;
+                if self.fail_nd_map {
+                    return Fetch::Failed;
+                }
             }
             if pq.contains("runwaythreshold") {
                 return Fetch::Ready(
@@ -1048,6 +1064,21 @@ mod tests {
         io.vars.insert("L:A32NX_EFIS_L_ND_MODE".into(), 4.0);
         host.tick(&mut io, 50.0, 9000.0, 9.0, &[]);
         assert_eq!(last(&io, "a380.oans.panel.1").unwrap()["pan"], Value::Null);
+    }
+
+    #[test]
+    fn a_failed_nd_map_fetch_is_not_asked_again_every_frame() {
+        let mut host = OansHost::new();
+        let mut io = FakeIo { fail_nd_map: true, ..Default::default() };
+        zoom(&mut io);
+        io.bus.insert("fmsOrigin".into(), json!("YSSY"));
+        host.tick(&mut io, 50.0, 0.0, 0.0, &[]);
+        click(&mut host, &mut io, "A380D_OANS_L_ORIGIN");
+        click(&mut host, &mut io, "A380D_OANS_L_DISPLAY_AIRPORT");
+        for k in 0..100 {
+            host.tick(&mut io, 50.0, 2000.0 + 50.0 * k as f64, 2.0 + 0.05 * k as f64, &[]);
+        }
+        assert_eq!(io.nd_map_asks, 1);
     }
 
     #[test]

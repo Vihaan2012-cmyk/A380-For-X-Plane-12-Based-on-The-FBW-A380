@@ -40,11 +40,7 @@ supported by FlyByWire Simulations, Microsoft, Laminar Research or Airbus.
    (a380-displays) use nlohmann/json (MIT, license text at the top of
    a380-displays/third_party/nlohmann/json.hpp) and Google's Skia (BSD).
 
-5. Chromium Embedded Framework (plugins/fbw_a380_systems/XPHFBW)
-   BSD license, see XPHFBW/CEF-LICENSE.txt. Chromium and its third-party
-   components: see XPHFBW/CREDITS.html.
-
-6. Fonts (html_ui/Fonts/fbw-a380x)
+5. Fonts (html_ui/Fonts/fbw-a380x)
    Inter, JetBrains Mono, Manrope, Noto Sans (Arabic, Devanagari, Hebrew, JP,
    KR, SC, Thai) and Poppins: SIL Open Font License 1.1, see
    html_ui/Fonts/fbw-a380x/OFL-FONTS.txt. The other fonts there are
@@ -52,7 +48,7 @@ supported by FlyByWire Simulations, Microsoft, Laminar Research or Airbus.
    (A380X_FCU.ttf) is not in the release: the installer downloads it from
    FlyByWire's repository.
 
-7. Sounds
+6. Sounds
    Engine, ground, weather, warning, callout and switch sounds (fmod/):
    A380RR_Sp v1.2, demo "P-HAGER" edition (for Peter Hager's A380), by
    FTSiM+Sounds, https://www.ftsimplus.net/a380rr.html. The pack is not in
@@ -63,13 +59,13 @@ supported by FlyByWire Simulations, Microsoft, Laminar Research or Airbus.
    applied to its A388.snd). FTSiM+'s full version is on their Patreon,
    https://www.patreon.com/FTSIM.
 
-8. Laminar Research
+7. Laminar Research
    The aircraft's .acf is built on Laminar Research's Airbus A330-300, and
    its wing uses that aircraft's airfoils. Neither is in the release: the
    installer builds the .acf from your own X-Plane 12's A330.acf and this
    aircraft's own settings, and copies the airfoils from your own X-Plane.
 
-9. SASL
+8. SASL
    SASL is 1-sim's (https://1-sim.com) and is not included: the installer
    downloads it from 1-sim during installation. SASL's notice:
 
@@ -82,19 +78,19 @@ supported by FlyByWire Simulations, Microsoft, Laminar Research or Airbus.
    software. SASL copyright holders are not liable for any properties for
    any end product which uses SASL.
 
-10. Loading screen images
+9. Loading screen images
    The loading screen backgrounds (plugins/fbw_a380_systems/loading) are
    screenshots by a3fatty, used with permission.
 
-11. Map data
+10. Map data
    The cabin IFE moving map draws land outlines from Natural Earth
    (naturalearthdata.com), which is in the public domain.
 
-12. Steam Audio (plugins/fbw_a380_systems/steamaudio)
+11. Steam Audio (plugins/fbw_a380_systems/steamaudio)
    Valve Corporation's Steam Audio, Apache License 2.0, see LICENSE.md and
    THIRDPARTY.md in that folder.
 
-13. First officer voice (plugins/fbw_a380_systems/sound/copilot)
+12. First officer voice (plugins/fbw_a380_systems/sound/copilot)
    Recorded with the Piper text-to-speech engine (MIT) and three of its
    voices:
    - cori: trained on LibriVox recordings, public domain.
@@ -104,29 +100,29 @@ supported by FlyByWire Simulations, Microsoft, Laminar Research or Airbus.
      this voice are shared under the same licence,
      https://creativecommons.org/licenses/by-sa/4.0/
 
-14. B612 font (html_ui/Pages/VCockpit/Instruments/A380X/FAP/fonts)
+13. B612 font (html_ui/Pages/VCockpit/Instruments/A380X/FAP/fonts)
    B612 by Airbus and ENAC (PolarSys), SIL Open Font License 1.1, see OFL.txt
    in that folder.
 
-15. Liveries
+14. Liveries
    The airline liveries are repaints made for this aircraft by D_an_ and
    are included with permission.
 
-16. openSAM (vendor/openSAM-a380x-fork)
+15. openSAM (vendor/openSAM-a380x-fork)
    openSAM by hotbso and its contributors, https://github.com/hotbso/openSAM
    GNU Lesser General Public License v2.1, see vendor/openSAM-a380x-fork/LICENSE.
    This port's fork adds three-door jetway support and cab-angle data.
 
-17. OpenStreetMap
+16. OpenStreetMap
    The EFB airport maps are drawn from OpenStreetMap data,
    (c) OpenStreetMap contributors, Open Database License (ODbL) 1.0,
    https://www.openstreetmap.org/copyright
 
-18. Converter (Converter/)
+17. Converter (Converter/)
    The texture and model conversion library: MIT License, see
    Converter/LICENSE.
 
-19. Trademarks
+18. Trademarks
    Airbus and A380 are Airbus trademarks, used only to identify the aircraft.
    Airline and ground handling company names and logos are their owners'
    trademarks, used only to identify them.

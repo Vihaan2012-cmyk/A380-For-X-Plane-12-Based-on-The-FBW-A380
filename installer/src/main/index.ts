@@ -1,11 +1,9 @@
 import { app, BrowserWindow, Menu, shell, ipcMain } from 'electron';
 import { NsisUpdater } from 'electron-updater';
 import installExtension, { REDUX_DEVTOOLS, REACT_DEVELOPER_TOOLS } from 'electron-devtools-installer';
-import * as packageInfo from '../../package.json';
 import settings, { persistWindowSettings } from './mainSettings';
 import channels from 'common/channels';
 import * as remote from '@electron/remote/main';
-import { InstallManager } from 'main/InstallManager';
 import { XPlaneEngine } from 'main/XPlaneEngine';
 import { SentryClient } from 'main/SentryClient';
 import Store from 'electron-store';
@@ -159,13 +157,6 @@ function initializeApp() {
 
     mainWindow.center();
 
-    if (
-      (settings.get('mainSettings.configDownloadUrl') as string) ===
-      'https://cdn.flybywiresim.com/installer/config/production.json'
-    ) {
-      settings.set('mainSettings.configDownloadUrl', packageInfo.configUrls.production);
-    }
-
     if (import.meta.env.DEV) {
       mainWindow.webContents.openDevTools();
     }
@@ -289,8 +280,6 @@ function initializeApp() {
 }
 
 SentryClient.initialize();
-
-InstallManager.setupIpcListeners();
 
 XPlaneEngine.setupIpcListeners();
 

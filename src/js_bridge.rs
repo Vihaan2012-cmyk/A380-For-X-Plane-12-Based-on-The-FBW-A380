@@ -591,7 +591,7 @@ impl Host for VarsHost<'_> {
     fn set_string(&mut self, name: &str, value: &str) {
         self.state.strings.insert(name.to_string(), value.to_string());
         if name.starts_with("L:") {
-            if let Some(numeric) = crate::xphfbw_host::l_var_number(value) {
+            if let Some(numeric) = l_var_number(value) {
                 let id = self.id(name);
                 self.vars.write(&id, numeric);
             }
@@ -1726,5 +1726,15 @@ mod tests {
             assert!(sunrise.is_finite() && (0. ..86_400.).contains(&sunrise));
             assert!(sunset.is_finite() && (0. ..86_400.).contains(&sunset));
         }
+    }
+}
+
+/// A string L: var's number: blank is 0, text that is not a number is none.
+fn l_var_number(value: &str) -> Option<f64> {
+    let value = value.trim();
+    if value.is_empty() {
+        Some(0.)
+    } else {
+        value.parse().ok()
     }
 }

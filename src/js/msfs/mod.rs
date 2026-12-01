@@ -17,7 +17,7 @@
 //! the files under `html_ui`.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::{CallReply, Engine, EngineOptions, Host, LogLevel};
@@ -793,7 +793,7 @@ impl Host for ViewHost<'_> {
             }
         }
         if !full.exists() {
-            if let Some(found) = crate::browser_screens::server::on_disk(&self.shared.root, &full) {
+            if let Some(found) = on_disk(&self.shared.root, &full) {
                 full = found;
             }
         }
@@ -949,3 +949,14 @@ mod tests;
 
 #[cfg(test)]
 mod fuzz;
+
+/// `path` under `base` with each part matched case-insensitively, as MSFS's file system does.
+fn on_disk(base: &Path, path: &Path) -> Option<PathBuf> {
+    let mut found = base.to_path_buf();
+    for part in path.strip_prefix(base).ok()?.components() {
+        let want = part.as_os_str().to_string_lossy();
+        let name = std::fs::read_dir(&found).ok()?.flatten().map(|e| e.file_name()).find(|n| n.to_string_lossy().eq_ignore_ascii_case(&want))?;
+        found.push(name);
+    }
+    Some(found)
+}

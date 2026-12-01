@@ -487,40 +487,48 @@ fn assert_scenario(name: &str) {
 }
 
 #[test]
+#[ignore = "needs the FBW oracle goldens (E:/A380/fbw-build, or the env var above); run with --include-ignored"]
 fn uplink_egll_kjfk_matches_the_golden() {
     assert_scenario("uplink-egll-kjfk");
 }
 
 #[test]
+#[ignore = "needs the FBW oracle goldens (E:/A380/fbw-build, or the env var above); run with --include-ignored"]
 fn edits_tmpy_matches_the_golden() {
     assert_scenario("edits-tmpy");
 }
 
 #[test]
+#[ignore = "needs the FBW oracle goldens (E:/A380/fbw-build, or the env var above); run with --include-ignored"]
 fn secondary_matches_the_golden() {
     assert_scenario("secondary");
 }
 
 #[test]
+#[ignore = "needs the FBW oracle goldens (E:/A380/fbw-build, or the env var above); run with --include-ignored"]
 fn city_pair_procedures_matches_the_golden() {
     assert_scenario("city-pair-procedures");
 }
 
 #[test]
+#[ignore = "needs the FBW oracle goldens (E:/A380/fbw-build, or the env var above); run with --include-ignored"]
 fn dirto_egll_kjfk_matches_the_golden() {
     assert_scenario("dirto-egll-kjfk");
 }
 
 #[test]
+#[ignore = "needs the FBW oracle goldens (E:/A380/fbw-build, or the env var above); run with --include-ignored"]
 fn sequence_egll_kjfk_matches_the_golden() {
     assert_scenario("sequence-egll-kjfk");
 }
 
 #[test]
+#[ignore = "needs the FBW oracle goldens (E:/A380/fbw-build, or the env var above); run with --include-ignored"]
 fn altn_egll_kjfk_matches_the_golden() {
     assert_scenario("altn-egll-kjfk");
 }
 
+#[test]
 #[test]
 fn memory_navdb_finds_the_uplink_fixes() {
     let db = db();

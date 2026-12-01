@@ -328,6 +328,7 @@ fn run(name: &str) {
 }
 
 #[test]
+#[ignore = "needs the FBW oracle goldens (E:/A380/fbw-build, or the env var above); run with --include-ignored"]
 fn flights_against_the_recording() {
     for name in SCENARIOS {
         run(name);
@@ -368,6 +369,7 @@ fn static_case(path: &std::path::Path) -> (usize, usize) {
 }
 
 #[test]
+#[ignore = "needs the FBW oracle goldens (E:/A380/fbw-build, or the env var above); run with --include-ignored"]
 fn static_recordings() {
     let mut files: Vec<_> = std::fs::read_dir(STATIC_DIR).map(|d| d.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("static-"))).collect()).unwrap_or_default();
     files.sort();

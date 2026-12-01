@@ -36,6 +36,9 @@ pub struct Built {
 pub struct Styler {
     cascade: Cascade,
     sheet: Sheet,
+    /// The last document's elements and their styles. The cascade sees no text, so a page whose
+    /// numbers changed (the loadsheet, every second) reuses them: the cascade was ~30 ms a build.
+    last: std::cell::RefCell<Option<(Vec<css_cascade::dom::Element>, Vec<Style>)>>,
 }
 
 impl Styler {
@@ -50,7 +53,7 @@ impl Styler {
         let sheet = super::style::prepare(&css);
         let mut c = Cascade::with_defaults(VIEW_W, VIEW_H);
         c.add_sheet(&sheet.css, 1);
-        Styler { cascade: c, sheet }
+        Styler { cascade: c, sheet, last: Default::default() }
     }
 
     /// `body` is the whole page; `scroll_prefix` names the generated ids of
@@ -75,7 +78,11 @@ impl Styler {
             add_pseudo(&mut body, &want, &mut cur);
         }
         let (doc, kinds) = doc_of(&body);
-        let styles = self.cascade.compute(&doc);
+        let mut last = self.last.borrow_mut();
+        if last.as_ref().map_or(true, |(els, _)| *els != doc.els) {
+            *last = Some((doc.els.clone(), self.cascade.compute(&doc)));
+        }
+        let styles = &last.as_ref().expect("just set").1;
         let mut nodes: Vec<NodeInfo> = Vec::new();
         let mut box_of: Vec<Option<usize>> = vec![None; doc.els.len()];
         let mut scrollers = 0usize;
@@ -118,7 +125,7 @@ impl Styler {
         let mut out = String::with_capacity(count(&body) * 900);
         let mut cur = 1usize;
         let mut bi = 0usize;
-        write_node(&body, &styles, &nodes, &mut cur, &mut bi, &mut out);
+        write_node(&body, styles, &nodes, &mut cur, &mut bi, &mut out);
         Built { html: out, nodes }
     }
 }
@@ -381,5 +388,23 @@ fn skip_inner(n: &Node, cur: &mut usize) {
         if let Kid::Node(c) = k {
             skip_inner(c, cur);
         }
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn a_text_only_change_reuses_the_styles_and_a_class_change_does_not() {
+        let s = Styler::new(&[]);
+        let page = |text: &str, cls: &str| Node::el("body", "").child(Node::el("div", cls).text(text));
+        let a = s.build(&page("12 kg", "box"), "t");
+        let kept = s.last.borrow().as_ref().unwrap().1.as_ptr();
+        let b = s.build(&page("13 kg", "box"), "t");
+        assert!(b.html.contains("13 kg") && b.html.replace("13 kg", "12 kg") == a.html);
+        assert_eq!(s.last.borrow().as_ref().unwrap().1.as_ptr(), kept, "styles reused");
+        let c = s.build(&page("13 kg", "box ef-box"), "t");
+        assert_ne!(c.html.replace("13 kg", "12 kg"), a.html);
     }
 }

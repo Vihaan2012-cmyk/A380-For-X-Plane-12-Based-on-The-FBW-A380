@@ -317,7 +317,12 @@ pub struct MaintenanceLog {
     local_time: Option<DataRef>,
     local_day: Option<DataRef>,
     engines_running: Option<DataRef>,
+    last_update: Option<std::time::Instant>,
 }
+
+/// Breaker commands, failure sets, MEL and 64 log slots were read and written every frame
+/// (about 0.4 ms on a weak CPU); a maintenance log a quarter of a second behind is still on time.
+const UPDATE_PERIOD: std::time::Duration = std::time::Duration::from_millis(250);
 
 fn ata_of(id: u64) -> u16 {
     crate::study::failures::ata_of(id) as u16
@@ -377,10 +382,15 @@ impl MaintenanceLog {
             local_time: xplm.find("sim/time/local_time_sec"),
             local_day: xplm.find("sim/time/local_date_days"),
             engines_running: xplm.find("sim/flightmodel/engine/ENGN_running"),
+            last_update: None,
         }
     }
 
     pub fn update(&mut self, vars: &mut Vars, xplm: &Xplm) {
+        if self.last_update.is_some_and(|t| t.elapsed() < UPDATE_PERIOD) {
+            return;
+        }
+        self.last_update = Some(std::time::Instant::now());
         for b in &self.breakers {
             match vars.read(&b.cmd).round() as i64 {
                 CMD_OPEN => crate::deep::breakers::live::request_pull(b.id),

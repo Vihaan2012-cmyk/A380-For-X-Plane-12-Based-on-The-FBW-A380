@@ -128,11 +128,13 @@ fn compare(ecl: &Ecl, g: &Golden) -> Vec<String> {
 }
 
 #[test]
+#[ignore = "needs the FBW oracle goldens (E:/A380/fbw-build, or the env var above); run with --include-ignored"]
 fn ecl_matches_fbw_fws_oracle() {
     run("ecl_normal_walk", "ECL_ORACLE_GOLDEN", "E:/A380/fbw-build/ecl39/oracle/ecl_normal_walk.json", 80);
 }
 
 #[test]
+#[ignore = "needs the FBW oracle goldens (E:/A380/fbw-build, or the env var above); run with --include-ignored"]
 fn ecl_complete_and_reset_paths_match_fbw() {
     run("ecl_complete_reset", "ECL_ORACLE_GOLDEN_RESET", "E:/A380/fbw-build/ecl49/oracle/ecl_complete_reset.json", 80);
 }

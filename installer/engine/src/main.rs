@@ -113,6 +113,9 @@ fn main() {
         }
         Some("install") => {
             let Some(xplane) = arg(&args, "--xplane").map(PathBuf::from) else { usage() };
+            if !xplane.join("Aircraft").is_dir() {
+                return finish(Err(format!("{} has no Aircraft folder. Check the X-Plane folder in Settings.", xplane.display())));
+            }
             let answers = Answers {
                 xplane,
                 msfs_package: install::detect_fbw_package(),

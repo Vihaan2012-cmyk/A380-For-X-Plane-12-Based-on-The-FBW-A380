@@ -705,7 +705,7 @@ pub struct Efb {
     /// power unit plugged in and available, its EXT PWR pushbuttons off.
     ext_power_at_start: bool,
     /// Ground power, its pushbuttons and the buses it feeds, as last logged.
-    power_logged: Option<String>,
+    power_logged: SettledLine,
     satcom_generation: u64,
 }
 
@@ -867,7 +867,7 @@ impl Efb {
             spawn_epoch_seen: crate::spawn::epoch(),
             deboard_in: None,
             ext_power_at_start: true,
-            power_logged: None,
+            power_logged: SettledLine::default(),
             satcom_generation: u64::MAX,
         };
         // The flyPad writes every synced setting once at start (sync.ts:229-250),
@@ -1139,9 +1139,8 @@ impl Efb {
             bits(std::slice::from_ref(&self.ids.dc_ess_powered), vars),
             bits(&self.ids.dc_ess_feeds, vars),
         );
-        if self.power_logged.as_deref() != Some(line.as_str()) {
+        if let Some(line) = self.power_logged.feed(line, std::time::Instant::now()) {
             crate::log(&line);
-            self.power_logged = Some(line);
         }
     }
 
@@ -1487,6 +1486,65 @@ fn cg_checks(i: CgInputs) -> CgOutputs {
     let cg_excess_aft = i.gw_cg > AFT_CG_EXCESS_PCT;
 
     CgOutputs { zfw_cg_disagree, weight_disagree, cg_out_of_range, to_cg_out_of_range, cg_at_fwd_limit, cg_excess_aft }
+}
+
+/// A diagnostic line that is logged only once it has held for a second.
+/// A contactor that chattered every few frames wrote about 800 lines in an hour.
+#[derive(Default)]
+struct SettledLine {
+    logged: Option<String>,
+    pending: Option<(String, std::time::Instant)>,
+    skipped: u32,
+}
+
+impl SettledLine {
+    const HOLD: std::time::Duration = std::time::Duration::from_secs(1);
+
+    fn feed(&mut self, line: String, now: std::time::Instant) -> Option<String> {
+        if self.logged.as_deref() == Some(line.as_str()) {
+            self.skipped += self.pending.take().is_some() as u32;
+            return None;
+        }
+        match &self.pending {
+            Some((p, since)) if *p == line => {
+                if now.duration_since(*since) < Self::HOLD {
+                    return None;
+                }
+                self.pending = None;
+                self.logged = Some(line.clone());
+                Some(match std::mem::take(&mut self.skipped) {
+                    0 => line,
+                    n => format!("{line} (after {n} brief changes)"),
+                })
+            }
+            _ => {
+                self.skipped += self.pending.is_some() as u32;
+                self.pending = Some((line, now));
+                None
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod settled_line_tests {
+    use super::SettledLine;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn chatter_stays_quiet_and_a_held_change_is_logged_with_its_count() {
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        let mut s = SettledLine::default();
+        assert_eq!(s.feed("a".into(), ms(0)), None);
+        assert_eq!(s.feed("a".into(), ms(1000)), Some("a".into()));
+        for k in 0..10 {
+            assert_eq!(s.feed(if k % 2 == 0 { "b" } else { "a" }.into(), ms(1100 + k * 20)), None);
+        }
+        assert_eq!(s.feed("c".into(), ms(2000)), None);
+        assert_eq!(s.feed("c".into(), ms(3000)), Some("c (after 5 brief changes)".into()));
+        assert_eq!(s.feed("c".into(), ms(4000)), None);
+    }
 }
 
 #[cfg(test)]

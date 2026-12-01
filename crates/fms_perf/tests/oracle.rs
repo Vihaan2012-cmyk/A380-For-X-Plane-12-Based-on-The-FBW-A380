@@ -64,6 +64,7 @@ const ORACLES: &[&str] = &[
 ];
 
 #[test]
+#[ignore = "needs the FBW oracle goldens (E:/A380/fbw-build, or the env var above); run with --include-ignored"]
 fn oracle_speeds_lvars_at_first_fms_update() {
     let mut checked = 0;
     for name in ORACLES {
@@ -93,6 +94,7 @@ fn oracle_speeds_lvars_at_first_fms_update() {
 }
 
 #[test]
+#[ignore = "needs the FBW oracle goldens (E:/A380/fbw-build, or the env var above); run with --include-ignored"]
 fn oracle_snapshot_computation_parameters() {
     let mut checked = 0;
     for name in ORACLES {
@@ -120,6 +122,7 @@ fn oracle_snapshot_computation_parameters() {
 }
 
 #[test]
+#[ignore = "needs the FBW oracle goldens (E:/A380/fbw-build, or the env var above); run with --include-ignored"]
 fn oracle_managed_econ_speeds() {
     let mut checked = 0;
     for name in ORACLES {
@@ -193,6 +196,7 @@ fn golden_states() -> Vec<GoldenState> {
 }
 
 #[test]
+#[ignore = "needs the FBW oracle goldens (E:/A380/fbw-build, or the env var above); run with --include-ignored"]
 fn golden_tour_states_give_consistent_speeds() {
     let states = golden_states();
     let mut computed = 0;
@@ -245,6 +249,7 @@ fn replay_inputs(g: &GoldenState, cruise_alt_ft: f64) -> PhaseInputs {
 }
 
 #[test]
+#[ignore = "needs the FBW oracle goldens (E:/A380/fbw-build, or the env var above); run with --include-ignored"]
 fn golden_tour_phase_matches_manager_replay() {
     let states = golden_states();
     let mut compared = 0;
@@ -272,6 +277,7 @@ fn golden_tour_phase_matches_manager_replay() {
     eprintln!("golden phases replayed: {}", compared);
 }
 
+#[test]
 #[test]
 fn golden_phase_replay_uses_published_lvars() {
     let mut m = FlightPhaseManager::new();

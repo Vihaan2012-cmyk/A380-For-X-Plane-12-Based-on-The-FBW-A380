@@ -302,7 +302,7 @@ fn fpln_lines_show_the_vnav_speed_and_altitude_predictions() {
     let mut s = snapshot();
     let p = fms_host::WaypointPrediction { altitude: 12000., speed: 250., seconds_from_present: 600., estimated_fuel_on_board: 200_000., ..Default::default() };
     s.predictions.insert(0, p);
-    let vars = |n: &str| if n == "ZULU TIME" { 3600. } else { 0. };
+    let vars = |n: &str| if n == "E:ZULU TIME" { 3600. } else { 0. };
     let src = Sources::from_snapshot(&s, &vars, &[]);
     let mut ui = UiState::new(true);
     ui.navigate("fms/active/f-pln");
@@ -438,7 +438,7 @@ fn fpln_dest_row_shows_the_destination_time_and_efob() {
     let mut s = snapshot();
     let dest = s.plans[0].as_ref().and_then(|p| p.destination_leg_index()).unwrap();
     s.predictions.insert(dest, fms_host::WaypointPrediction { seconds_from_present: 600., estimated_fuel_on_board: 22046.2, ..Default::default() });
-    let now = |n: &str| if n == "ZULU TIME" { 3600. } else { 0. };
+    let now = |n: &str| if n == "E:ZULU TIME" { 3600. } else { 0. };
     let src = Sources::from_snapshot(&s, &now, &[]);
     let mut ui = UiState::new(true);
     ui.navigate("fms/active/f-pln");
@@ -460,4 +460,16 @@ fn perf_activate_appr_asks_then_sends_the_approach_phase() {
     let out = m.act(&src, "c|btn:CONFIRM *");
     assert!(matches!(&out[..], [Out::Fms(fms_host::HostCommand::ActivateApproach)]), "{out:?}");
     assert!(!m.capt.approach_dialog_open);
+}
+
+#[test]
+fn appr_radio_minimum_field_shows_for_ils_and_gls_only() {
+    let mut s = snapshot();
+    let mut ui = UiState::new(true);
+    ui.navigate("fms/active/perf");
+    for (t, want) in [(5, true), (6, true), (12, false)] {
+        s.plans[0].as_mut().unwrap().approach = Some(fms::navdb::Procedure { approach_type: t, ..Default::default() });
+        let src = Sources::from_snapshot(&s, sources::NO_VARS, &[]);
+        assert_eq!(model::perf(&ui, &src).precision_approach, want, "type {t}");
+    }
 }

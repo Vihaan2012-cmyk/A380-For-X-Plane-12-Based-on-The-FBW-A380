@@ -69,6 +69,7 @@ fn check(d: &Value, pd: &PerformanceData) -> Vec<String> {
 }
 
 #[test]
+#[ignore = "needs the FBW oracle goldens (E:/A380/fbw-build, or the env var above); run with --include-ignored"]
 fn perf_data_matches_fbw() {
     let Ok(text) = std::fs::read_to_string(GOLDEN) else {
         eprintln!("perf-data-egll-kjfk: no golden at {GOLDEN}");

@@ -284,6 +284,7 @@ fn screens(name: &str) -> (usize, usize, Vec<String>) {
 const SCENARIOS: [&str; 8] = ["power_up", "vhf_entry_transfer", "incomplete_freq_message", "vhf3_data_emer", "squawk", "transmit_receive", "rmp_failure", "rmp3_backup"];
 
 #[test]
+#[ignore = "needs the FBW oracle goldens (E:/A380/fbw-build, or the env var above); run with --include-ignored"]
 fn model_matches_oracle_writes_and_keys() {
     let mut failed = Vec::new();
     for name in SCENARIOS {
@@ -300,6 +301,7 @@ fn model_matches_oracle_writes_and_keys() {
 }
 
 #[test]
+#[ignore = "needs the FBW oracle goldens (E:/A380/fbw-build, or the env var above); run with --include-ignored"]
 fn model_screens_match_oracle_dom() {
     let mut failed = Vec::new();
     for name in SCENARIOS {

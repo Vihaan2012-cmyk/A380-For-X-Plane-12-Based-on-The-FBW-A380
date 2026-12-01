@@ -248,7 +248,7 @@ export const AddonSection = (): JSX.Element => {
   };
 
   const handleInstall = async () => {
-    await InstallManager.installAddon(selectedAddon, publisherData, showModalAsync);
+    await InstallManager.installAddon(selectedAddon, showModalAsync);
   };
 
   const handleCancel = useCallback(() => {
@@ -267,7 +267,7 @@ export const AddonSection = (): JSX.Element => {
         return (
           <SidebarButton
             type={ButtonType.Neutral}
-            onClick={() => InstallManager.uninstallAddon(selectedAddon, publisherData, showModalAsync)}
+            onClick={() => InstallManager.uninstallAddon(selectedAddon, showModalAsync)}
           >
             Uninstall
           </SidebarButton>
