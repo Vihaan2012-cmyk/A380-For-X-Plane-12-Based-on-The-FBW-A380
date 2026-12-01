@@ -702,6 +702,11 @@ fn work(a: &Answers, ctx: &Ctx) -> Result<String, String> {
         return Ok(format!("Already up to date ({})", latest.version));
     }
     let todo = &latest.chain[first..];
+    if !xp11() && todo.iter().any(|e| e.kind != "patch") {
+        if let Some(problem) = laminar_a330_problem(&a.xplane) {
+            return Err(problem);
+        }
+    }
     match (&before, wipe) {
         (Some(v), true) => ctx.log(format!("Installed: {v}. It and every trace of it are removed, then {} is installed from its base.", latest.version)),
         (Some(v), false) => ctx.log(format!("Installed: {v}. Applying {} update(s).", todo.len())),
@@ -747,6 +752,20 @@ fn work(a: &Answers, ctx: &Ctx) -> Result<String, String> {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// The A380's .acf and airfoils are built from Laminar's A330-300, so a base install checks it first (#77).
+fn laminar_a330_problem(xplane: &Path) -> Option<String> {
+    let dir = xplane.join("Aircraft").join("Laminar Research").join("Airbus A330-300");
+    let fix = "Repair it with X-Plane's installer (Update, which puts back missing files) or remove the mod that replaced it, then run this again.";
+    if !dir.join("A330.acf").is_file() {
+        return Some(format!("The A380 is built from X-Plane 12's Airbus A330-300, and {} has no A330.acf. {fix}", dir.display()));
+    }
+    let airfoils = std::fs::read_dir(dir.join("airfoils")).map(|d| d.flatten().filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("afl"))).count()).unwrap_or(0);
+    if airfoils == 0 {
+        return Some(format!("The A380 is built from X-Plane 12's Airbus A330-300, and its airfoils folder ({}) is missing or empty. {fix}", dir.join("airfoils").display()));
+    }
+    None
+}
+
 fn install_sequential(a: &Answers, ctx: &Ctx, todo: &[ChainEntry], aircraft: &Path, work_root: &Path, wipe: bool, converter_files: &[&ReleaseFile]) -> Result<(), String> {
     let total: u64 = (todo.iter().flat_map(|e| e.files.iter()).filter(|f| wanted(f)).map(|f| f.size).sum::<u64>() + converter_files.iter().map(|f| f.size).sum::<u64>()).max(1);
     let mut done = 0u64;
@@ -2072,6 +2091,25 @@ mod tests {
         assert_eq!(mega_download(SOUND_PACK_URL, &dir.join("pack.zip")).unwrap(), SOUND_PACK_SHA256);
         let sasl = stream_to(ureq::get(SASL_URL).call().unwrap().into_reader(), &dir.join("sasl.zip"), |b| b.to_vec()).unwrap();
         assert_eq!(sasl, SASL_SHA256);
+    }
+}
+
+#[cfg(test)]
+mod a330_tests {
+    use super::laminar_a330_problem;
+
+    #[test]
+    fn a_missing_or_emptied_a330_is_reported_before_any_download() {
+        let x = std::env::temp_dir().join(format!("a330-check-{}", std::process::id()));
+        let dir = x.join("Aircraft").join("Laminar Research").join("Airbus A330-300");
+        let _ = std::fs::remove_dir_all(&x);
+        assert!(laminar_a330_problem(&x).unwrap().contains("no A330.acf"));
+        std::fs::create_dir_all(dir.join("airfoils")).unwrap();
+        std::fs::write(dir.join("A330.acf"), "").unwrap();
+        assert!(laminar_a330_problem(&x).unwrap().contains("airfoils"));
+        std::fs::write(dir.join("airfoils").join("Airbus Root (high subsonic).afl"), "").unwrap();
+        assert!(laminar_a330_problem(&x).is_none());
+        let _ = std::fs::remove_dir_all(&x);
     }
 }
 
