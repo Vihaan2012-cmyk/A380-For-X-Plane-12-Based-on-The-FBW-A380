@@ -212,9 +212,21 @@ def main():
     p.add_argument("--cache", required=True, type=Path)
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--jobs", type=int, default=6)
+    p.add_argument("--local", action="append", default=[], metavar="TAG=DIR", help="files of release TAG that only B2 gets (not uploaded to GitHub)")
     a = p.parse_args()
     s = secrets(os.environ["B2_SECRETS"])
     rels = releases(a.repo)
+    local_files = {}
+    for spec in a.local:
+        tag, folder = spec.split("=", 1)
+        r = next((r for r in rels if r["tag_name"] == tag), None)
+        if r is None:
+            sys.exit(f"--local {tag}: no published GitHub release has that tag")
+        names = {x["name"] for x in r["assets"]}
+        for f in sorted(Path(folder).iterdir()):
+            if f.is_file() and f.name not in names:
+                r["assets"].append({"name": f.name, "size": f.stat().st_size, "browser_download_url": f.resolve().as_uri()})
+                local_files[(tag, f.name)] = f
     need = wanted(rels)
     by_tag = {r["tag_name"]: asset_map(r) for r in rels}
     missing = sorted(n for n in need if n[1] not in by_tag.get(n[0], {}))
@@ -235,8 +247,9 @@ def main():
     def one(job):
         i, (t, n) = job
         asset = by_tag[t][n]
-        local = a.cache / t / n
-        fetch(asset["browser_download_url"], local, asset["size"])
+        local = local_files.get((t, n)) or a.cache / t / n
+        if (t, n) not in local_files:
+            fetch(asset["browser_download_url"], local, asset["size"])
         b2.upload(f"{t}/{n}", local)
         print(f"[{i}/{len(todo)}] {t}/{n} ({asset['size'] / 1024**2:.0f} MiB) uploaded", flush=True)
 

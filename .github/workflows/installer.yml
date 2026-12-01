@@ -43,6 +43,8 @@ jobs:
           mkdir -p ../../dist-installer
           if [ "$RUNNER_OS" = Windows ]; then
             cp ../../target/release/A380-for-X-Plane-Installer.exe "../../dist-installer/A380-for-X-Plane-Installer-${{ matrix.name }}.exe"
+            version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+            printf '{"version": "%s"}' "$version" > ../../dist-installer/installer.json
           else
             cp ../../target/release/A380-for-X-Plane-Installer "../../dist-installer/A380-for-X-Plane-Installer-${{ matrix.name }}"
           fi

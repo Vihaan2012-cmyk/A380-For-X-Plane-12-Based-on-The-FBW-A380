@@ -31,6 +31,7 @@ enum Event {
     Job(Msg),
     Liveries(Result<Vec<Livery>, String>),
     Preview(String, Result<Vec<u8>, String>),
+    SelfUpdate(Result<(String, PathBuf), String>),
 }
 
 #[derive(Default)]
@@ -206,6 +207,7 @@ impl App {
         let app = Rc::new(App { ui, state: RefCell::new(State::default()), tx, rx, handlers: RefCell::new(Vec::new()) });
         app.bind();
         app.pick_sim(false);
+        app.check_for_update();
         Ok(app)
     }
 
@@ -402,6 +404,23 @@ impl App {
         });
     }
 
+    /// A newer installer on the latest release replaces this one and restarts it.
+    fn check_for_update(&self) {
+        let Ok(exe) = std::env::current_exe() else { return };
+        let _ = std::fs::remove_file(a380x_xp_engine::self_update::old_copy(&exe));
+        let tx = self.tx.clone();
+        let sender = self.ui.notice.sender();
+        std::thread::spawn(move || {
+            let found = match a380x_xp_engine::self_update::available(DEFAULT_REPO, VERSION, "A380-for-X-Plane-Installer-windows-x64.exe") {
+                Ok(Some(found)) => found,
+                _ => return,
+            };
+            let r = a380x_xp_engine::self_update::install(&found.1, &exe).map(|p| (found.0, p));
+            let _ = tx.send(Event::SelfUpdate(r));
+            sender.notice();
+        });
+    }
+
     fn show_preview(&self) {
         let Some(row) = self.ui.liv_list.selected_item() else { return };
         let Some(l) = self.state.borrow().liveries.get(row).cloned() else { return };
@@ -496,6 +515,14 @@ impl App {
                 }
                 Event::Liveries(Ok(list)) => self.fill_liveries(list),
                 Event::Liveries(Err(e)) => self.ui.liv_note.set_text(&e),
+                Event::SelfUpdate(Ok((version, exe))) => {
+                    if self.state.borrow().busy {
+                        self.ui.log.appendln(&format!("Installer {version} is downloaded; it starts the next time you open the installer."));
+                    } else if std::process::Command::new(&exe).spawn().is_ok() {
+                        nwg::stop_thread_dispatch();
+                    }
+                }
+                Event::SelfUpdate(Err(e)) => self.ui.log.appendln(&format!("The installer could not update itself: {e}")),
                 Event::Preview(url, Ok(bytes)) => {
                     self.state.borrow_mut().previews.insert(url.clone(), bytes.clone());
                     if self.state.borrow().shown.as_deref() == Some(url.as_str()) {
