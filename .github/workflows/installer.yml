@@ -29,7 +29,8 @@ jobs:
       # Only the installer: FlyByWire's model paths are too long for a Windows checkout.
       - uses: actions/checkout@v4
         with:
-          sparse-checkout: installer
+          sparse-checkout: /installer/
+          sparse-checkout-cone-mode: false
 
       - uses: dtolnay/rust-toolchain@stable
         with:
