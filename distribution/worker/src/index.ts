@@ -67,8 +67,36 @@ function passThrough(r: Response, cacheControl: string): Response {
 	return new Response(r.body, { status: r.status, headers });
 }
 
+// Cloudflare's free cache takes files up to 512 MB; larger ones always come from B2.
+const CACHE_MAX_BYTES = 500 * 1000 * 1000;
+
+function cacheFor(file: string): string {
+	return file.endsWith(".json") ? "public, max-age=300" : "public, max-age=604800";
+}
+
+async function download(env: Config, ctx: ExecutionContext, request: Request, tag: string, file: string): Promise<Response | null> {
+	const cache = caches.default;
+	const key = new Request(new URL(`/download/${tag}/${file}`, request.url).toString(), { method: "GET" });
+	const hit = await cache.match(new Request(key.url, { headers: request.headers }));
+	if (hit) {
+		log("download", { tag, file, cache: "hit", range: request.headers.get("range") ?? undefined });
+		return hit;
+	}
+	const r = await fromBucket(env, `${tag}/${file}`, request);
+	if (r.status !== 200 && r.status !== 206) {
+		return null;
+	}
+	const out = passThrough(r, cacheFor(file));
+	const size = Number(r.headers.get("content-length") ?? "0");
+	log("download", { tag, file, cache: "miss", range: request.headers.get("range") ?? undefined });
+	if (r.status === 200 && request.method === "GET" && size > 0 && size <= CACHE_MAX_BYTES) {
+		ctx.waitUntil(cache.put(key, out.clone()));
+	}
+	return out;
+}
+
 export default {
-	async fetch(request, env: Config): Promise<Response> {
+	async fetch(request, env: Config, ctx): Promise<Response> {
 		const url = new URL(request.url);
 		if (request.method !== "GET" && request.method !== "HEAD") {
 			return error(405, "method not allowed");
@@ -88,12 +116,11 @@ export default {
 				if (!SAFE.test(tag) || !SAFE.test(file) || tag.startsWith(".") || file.startsWith(".")) {
 					return error(400, "bad release path");
 				}
-				const r = await fromBucket(env, `${tag}/${file}`, request);
-				if (r.status === 200 || r.status === 206) {
-					log("download", { tag, file, range: request.headers.get("range") ?? undefined });
-					return passThrough(r, "public, max-age=3600");
+				const served = await download(env, ctx, request, tag, file);
+				if (served) {
+					return served;
 				}
-				log("fallback", { tag, file, status: r.status });
+				log("fallback", { tag, file });
 				return Response.redirect(`https://github.com/${env.GITHUB_REPO}/releases/download/${tag}/${file}`, 302);
 			}
 
