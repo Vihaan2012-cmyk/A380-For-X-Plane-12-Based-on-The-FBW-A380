@@ -6,3 +6,5 @@ Source of the website for [A380 for X-Plane](https://github.com/Vihaan2012-cmyk/
 npm install
 npm run dev
 ```
+
+Pushing this `website` branch builds the site and publishes it to the `gh-pages` branch.
