@@ -10,15 +10,15 @@ const Statistic = (props: { value: string, label: string }) => (
     </div>
 );
 const Insights = () => {
-    const [downloads, setDownloads] = useState('0');
-    const [commitCount, setCommitCount] = useState('0');
-    const [contributorCount, setContributorCount] = useState('0');
+    const [downloads, setDownloads] = useState('-');
+    const [stars, setStars] = useState('-');
+    const [forks, setForks] = useState('-');
 
     useEffect(() => {
         fetchInsightData().then((res) => {
             setDownloads(res.downloads);
-            setCommitCount(res.commitCount);
-            setContributorCount(res.contributorCount);
+            setStars(res.stars);
+            setForks(res.forks);
         });
     }, []);
 
@@ -41,8 +41,8 @@ const Insights = () => {
                     <div className="flex flex-col justify-center xl:max-w-3xl">
                         <ul className="grid grid-cols-2 gap-20 py-2 lg:grid-cols-4">
                             <Statistic value={downloads} label="Downloads" />
-                            <Statistic value={commitCount} label="Commits" />
-                            <Statistic value={contributorCount} label="Contributors" />
+                            <Statistic value={stars} label="GitHub Stars" />
+                            <Statistic value={forks} label="Forks" />
                             <Statistic value="32" label="Liveries" />
                         </ul>
 
