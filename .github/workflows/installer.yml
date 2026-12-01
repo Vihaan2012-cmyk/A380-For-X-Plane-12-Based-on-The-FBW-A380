@@ -26,7 +26,10 @@ jobs:
         shell: bash
         working-directory: installer/native
     steps:
+      # Only the installer: FlyByWire's model paths are too long for a Windows checkout.
       - uses: actions/checkout@v4
+        with:
+          sparse-checkout: installer
 
       - uses: dtolnay/rust-toolchain@stable
         with:
