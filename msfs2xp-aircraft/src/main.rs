@@ -88,6 +88,9 @@ struct Args {
     /// embossed in them; smaller, the cockpit shades flat.
     #[arg(long, default_value_t = 4096)]
     normal_max: u32,
+    /// Keep every normal map at its source size (up to `--normal-max`) instead of shrinking flat ones.
+    #[arg(long)]
+    keep_normals: bool,
     /// Skip tools/optimize/optimize.py on the converted aircraft.
     #[arg(long)]
     no_optimize: bool,
@@ -1959,7 +1962,7 @@ fn write_texture(job: &Job, out: &Path, args: &Args, exterior: bool, cabin: bool
             // Uncompressed PNG: block compression turns normals into 4x4
             // facets that show as squares on smooth paint, and X-Plane warns
             // about compressed material maps.
-            normal_png(&std::fs::read(normal)?, nmax, used, *floor).map_err(|e| anyhow!("{e}"))?.bytes
+            normal_png(&std::fs::read(normal)?, nmax, used, if args.keep_normals { nmax } else { *floor }).map_err(|e| anyhow!("{e}"))?.bytes
         }
         Job::Material { comp, used, floor } => {
             let c = comp.as_ref().map(std::fs::read).transpose()?;
