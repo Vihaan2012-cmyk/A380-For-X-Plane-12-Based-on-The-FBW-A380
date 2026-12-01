@@ -17,6 +17,8 @@ struct Ids {
     tla: [VariableIdentifier; 4],
     vs: VariableIdentifier,
     cruise: VariableIdentifier,
+    descent: [VariableIdentifier; 6],
+    n1: [VariableIdentifier; 4],
 }
 
 #[derive(Default)]
@@ -26,6 +28,7 @@ pub struct FlightWatch {
     low: [bool; 2],
     modes: Option<[f64; 7]>,
     cruise: Option<f64>,
+    descent_log_s: f64,
 }
 
 fn phase_name(v: f64) -> String {
@@ -33,7 +36,7 @@ fn phase_name(v: f64) -> String {
 }
 
 impl FlightWatch {
-    pub fn update(&mut self, vars: &mut Vars) {
+    pub fn update(&mut self, vars: &mut Vars, dt: f64) {
         let ids = self.ids.get_or_insert_with(|| Ids {
             phase: vars.get("FMGC_FLIGHT_PHASE".to_owned()),
             nose: [vars.get("LGCIU_1_NOSE_GEAR_COMPRESSED".to_owned()), vars.get("LGCIU_2_NOSE_GEAR_COMPRESSED".to_owned())],
@@ -46,6 +49,8 @@ impl FlightWatch {
             tla: [1, 2, 3, 4].map(|n| vars.get(format!("AUTOTHRUST_TLA:{n}"))),
             vs: vars.get("VERTICAL SPEED".to_owned()),
             cruise: vars.get("A32NX_AIRLINER_CRUISE_ALTITUDE".to_owned()),
+            descent: ["A32NX_FG_REQUESTED_VERTICAL_MODE", "A32NX_FG_TARGET_VERTICAL_SPEED", "A32NX_AUTOPILOT_VS_SELECTED", "A32NX_SPEEDS_MANAGED_ATHR", "A32NX_AUTOPILOT_SPEED_SELECTED", "A32NX_SPOILERS_HANDLE_POSITION"].map(|n| vars.get(n.to_owned())),
+            n1: [1, 2, 3, 4].map(|n| vars.get(format!("ENGINE_N1:{n}"))),
         });
         let phase = vars.read(&ids.phase);
         if self.phase.is_some_and(|p| p != phase) {
@@ -78,6 +83,17 @@ impl FlightWatch {
             ));
         }
         self.modes = Some(modes);
+        // Every 20 s in descent and approach: what guidance asks for against what the aircraft does.
+        self.descent_log_s += dt;
+        if (4.0..=5.0).contains(&phase.round()) && self.descent_log_s >= 20.0 {
+            self.descent_log_s = 0.0;
+            let d = ids.descent.map(|id| vars.read(&id));
+            let n1 = ids.n1.map(|id| vars.read(&id));
+            crate::log(&format!(
+                "descent: vertical {} (FG wants mode {} VS {:.0}, FCU VS {:.0}) | VS {:.0} fpm at {:.0} ft | IAS {:.0} kt, managed {:.0}, selected {:.0} | A/THR mode {}, TLA {:.0}, N1 {:.1}/{:.1}/{:.1}/{:.1} | speedbrake {:.2}",
+                modes[1], d[0], d[1], d[2], vars.read(&ids.vs), vars.read(&ids.altitude), vars.read(&ids.ias), d[3], d[4], modes[6], vars.read(&ids.tla[0]), n1[0], n1[1], n1[2], n1[3], d[5]
+            ));
+        }
         for i in 0..2 {
             let low = vars.read(&ids.low[i]) != 0.;
             let level = vars.read(&ids.level[i]);

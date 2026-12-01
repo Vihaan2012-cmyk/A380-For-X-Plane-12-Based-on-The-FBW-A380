@@ -2820,7 +2820,7 @@ impl Plugin {
         if !crate::xp_writes_skip("forces") {
             self.drag_match.update(xplm, delta, true, self.engine_forces.applied_thrust_n());
         }
-        self.flight_watch.update(&mut self.vars);
+        self.flight_watch.update(&mut self.vars, delta);
         self.cabin_mood.update(&mut self.vars, xplm, delta);
         self.spill_lights.update(&mut self.vars);
         crate::perf::lap("tick-after-systems: correctness");
