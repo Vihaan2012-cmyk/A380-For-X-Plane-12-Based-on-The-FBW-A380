@@ -1,0 +1,65 @@
+name: Plugin (macOS and Linux)
+
+on:
+  push:
+    branches: [main]
+    paths: ['src/**', 'crates/**', 'fbw/**', 'vendor/**', 'build.rs', 'Cargo.toml', 'Cargo.lock', '.github/workflows/plugin.yml']
+  pull_request:
+    paths: ['src/**', 'crates/**', 'fbw/**', 'vendor/**', 'build.rs', 'Cargo.toml', 'Cargo.lock', '.github/workflows/plugin.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: plugin-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            name: linux-x64
+          - os: macos-15
+            name: macos
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      # Same Rust as tools/beta builds with.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.97.1
+          targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: plugin-${{ matrix.name }}
+
+      - name: Build (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --release --features js --lib
+          mkdir -p out
+          cp target/release/libfbw_a380_systems.so out/lin.xpl
+
+      - name: Build (macOS universal)
+        if: runner.os == 'macOS'
+        run: |
+          cargo build --release --features js --lib --target aarch64-apple-darwin
+          cargo build --release --features js --lib --target x86_64-apple-darwin
+          mkdir -p out
+          lipo -create target/aarch64-apple-darwin/release/libfbw_a380_systems.dylib target/x86_64-apple-darwin/release/libfbw_a380_systems.dylib -output out/mac.xpl
+          lipo -info out/mac.xpl
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plugin-${{ matrix.name }}
+          path: out/*.xpl
+          if-no-files-found: error

@@ -13,7 +13,7 @@ path = "src/main.rs"
 a380x-xp-engine = { path = "../engine" }
 
 [target.'cfg(windows)'.dependencies]
-native-windows-gui = { version = "1.0.13", default-features = false, features = ["high-dpi", "notice", "combobox", "list-view", "textbox", "file-dialog", "progress-bar", "embed-resource", "message-window"] }
+native-windows-gui = { version = "1.0.13", default-features = false, features = ["high-dpi", "notice", "combobox", "list-view", "textbox", "file-dialog", "progress-bar", "embed-resource", "message-window", "image-decoder"] }
 
 [target.'cfg(not(windows))'.dependencies]
 eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }

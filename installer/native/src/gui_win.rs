@@ -1,6 +1,8 @@
 //! The Windows installer window: native Windows controls, laid out like AMDB Bridge.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::io::Read;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -28,6 +30,7 @@ enum Event {
     Status(Status),
     Job(Msg),
     Liveries(Result<Vec<Livery>, String>),
+    Preview(String, Result<Vec<u8>, String>),
 }
 
 #[derive(Default)]
@@ -74,6 +77,8 @@ struct Ui {
     liv_remove: nwg::Button,
     liv_close: nwg::Button,
     liv_note: nwg::Label,
+    liv_preview: nwg::ImageFrame,
+    liv_preview_note: nwg::Label,
 }
 
 #[derive(Default)]
@@ -81,6 +86,9 @@ struct State {
     status: Option<Status>,
     busy: bool,
     liveries: Vec<Livery>,
+    previews: HashMap<String, Vec<u8>>,
+    shown: Option<String>,
+    bitmap: Option<nwg::Bitmap>,
 }
 
 struct App {
@@ -168,7 +176,7 @@ impl App {
 
         nwg::Window::builder()
             .flags(nwg::WindowFlags::WINDOW)
-            .size((640, 520))
+            .size((980, 520))
             .center(true)
             .title("Liveries")
             .icon(Some(&ui.icon))
@@ -191,6 +199,8 @@ impl App {
         nwg::Button::builder().parent(lw).text("Remove").position((246, 432)).size((120, 30)).build(&mut ui.liv_remove)?;
         nwg::Button::builder().parent(lw).text("Close").position((500, 432)).size((120, 30)).build(&mut ui.liv_close)?;
         nwg::Label::builder().parent(lw).text("Loading the livery list…").position((20, 474)).size((600, 20)).build(&mut ui.liv_note)?;
+        nwg::ImageFrame::builder().parent(lw).position((640, 20)).size((320, 180)).background_color(Some([24, 26, 31])).build(&mut ui.liv_preview)?;
+        nwg::Label::builder().parent(lw).text("Pick a livery to see it.").position((640, 210)).size((320, 40)).build(&mut ui.liv_preview_note)?;
 
         let (tx, rx) = channel();
         let app = Rc::new(App { ui, state: RefCell::new(State::default()), tx, rx, handlers: RefCell::new(Vec::new()) });
@@ -225,6 +235,7 @@ impl App {
             E::OnNotice if handle == ui.notice.handle => self.drain(),
             E::OnComboxBoxSelection if handle == ui.sim.handle => self.pick_sim(ui.sim.selection() == Some(1)),
             E::OnTextInput if handle == ui.folder.handle => self.update_buttons(),
+            E::OnListViewItemChanged | E::OnListViewClick if handle == ui.liv_list.handle => self.show_preview(),
             E::OnButtonClick => {
                 if handle == ui.install.handle {
                     self.install();
@@ -391,6 +402,55 @@ impl App {
         });
     }
 
+    fn show_preview(&self) {
+        let Some(row) = self.ui.liv_list.selected_item() else { return };
+        let Some(l) = self.state.borrow().liveries.get(row).cloned() else { return };
+        self.ui.liv_preview_note.set_text(&format!("{} {}
+{} · {}", l.airline, l.name, l.model, l.engines));
+        let Some(url) = l.preview_url.clone() else {
+            self.ui.liv_preview.set_bitmap(None);
+            self.ui.liv_preview_note.set_text(&format!("{} {}: no picture yet", l.airline, l.name));
+            return;
+        };
+        if self.state.borrow().shown.as_deref() == Some(url.as_str()) {
+            return;
+        }
+        self.state.borrow_mut().shown = Some(url.clone());
+        let cached = self.state.borrow().previews.get(&url).cloned();
+        if let Some(bytes) = cached {
+            self.draw_preview(&bytes);
+            return;
+        }
+        let tx = self.tx.clone();
+        let sender = self.ui.notice.sender();
+        std::thread::spawn(move || {
+            let r = install::github_get(&url).and_then(|resp| {
+                let mut bytes = Vec::new();
+                resp.into_reader().take(16 << 20).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+                Ok(bytes)
+            });
+            let _ = tx.send(Event::Preview(url, r));
+            sender.notice();
+        });
+    }
+
+    fn draw_preview(&self, bytes: &[u8]) {
+        let drawn = (|| -> Result<nwg::Bitmap, nwg::NwgError> {
+            let decoder = nwg::ImageDecoder::new()?;
+            let frame = decoder.from_stream(bytes)?.frame(0)?;
+            let scale = nwg::scale_factor();
+            let (w, h) = ((320.0 * scale) as u32, (180.0 * scale) as u32);
+            decoder.resize_image(&frame, [w, h])?.as_bitmap()
+        })();
+        match drawn {
+            Ok(bmp) => {
+                self.ui.liv_preview.set_bitmap(Some(&bmp));
+                self.state.borrow_mut().bitmap = Some(bmp);
+            }
+            Err(e) => self.ui.liv_preview_note.set_text(&format!("Could not show the picture: {e}")),
+        }
+    }
+
     fn fill_liveries(&self, list: Vec<Livery>) {
         let mut list = list;
         if let Some(x) = self.xplane_dir() {
@@ -436,6 +496,18 @@ impl App {
                 }
                 Event::Liveries(Ok(list)) => self.fill_liveries(list),
                 Event::Liveries(Err(e)) => self.ui.liv_note.set_text(&e),
+                Event::Preview(url, Ok(bytes)) => {
+                    self.state.borrow_mut().previews.insert(url.clone(), bytes.clone());
+                    if self.state.borrow().shown.as_deref() == Some(url.as_str()) {
+                        self.draw_preview(&bytes);
+                    }
+                }
+                Event::Preview(url, Err(e)) => {
+                    if self.state.borrow().shown.as_deref() == Some(url.as_str()) {
+                        self.state.borrow_mut().shown = None;
+                        self.ui.liv_preview_note.set_text(&format!("Could not load the picture: {e}"));
+                    }
+                }
                 Event::Job(m) => match m {
                     Msg::Status(s) => self.ui.line.set_text(&s),
                     Msg::Log(s) => self.ui.log.appendln(&s),
