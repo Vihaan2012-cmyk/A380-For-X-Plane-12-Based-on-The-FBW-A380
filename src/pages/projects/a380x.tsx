@@ -200,7 +200,6 @@ const A380X: NextPage<A380XProps> = ({ galleryImages, blurDataURLs }) => (
                             'Fuel Leaks',
                             '32 Liveries',
                             'Weight Variants',
-                            'HUD',
                             'Cabin Mood Lighting',
                             'Live IFE',
                             'X-Plane 11 Version',
