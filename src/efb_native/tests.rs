@@ -9,13 +9,13 @@ use super::hit::{self, Rect};
 use super::scroll::Scrolls;
 use super::text::{key_of, vk, Key, Outcome, TextEdit};
 
-struct FileBackend {
+pub(super) struct FileBackend {
     path: PathBuf,
     captured: bool,
 }
 
 impl FileBackend {
-    fn new(name: &str) -> Self {
+    pub(super) fn new(name: &str) -> Self {
         let path = std::env::temp_dir().join(format!("efb-native-{name}-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&path);
         FileBackend { path, captured: false }

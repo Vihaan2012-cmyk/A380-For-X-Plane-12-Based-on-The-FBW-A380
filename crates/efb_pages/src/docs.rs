@@ -501,7 +501,6 @@ fn doc_page(data: &DocsData, m: &EfbModel, st: &DocsState, leaf: &Leaf) -> Vec<N
     let mut body = Vec::new();
     match &leaf.kind {
         Kind::NormalAll => {
-            body.push(label("qd-crumb", "QRH > BACK COVER > NORMAL CHECKLIST"));
             body.push(doc_title("NORMAL CHECKLIST", None, false));
             body.push(el("div", "qd-tools").child(button("", "RESET ALL").attr("type", "button")));
             for (i, c) in data.normal.iter().enumerate() {
