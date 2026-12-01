@@ -95,6 +95,43 @@ async function download(env: Config, ctx: ExecutionContext, request: Request, ta
 	return out;
 }
 
+// The list is read from B2 at most every 5 minutes per Cloudflare location; when B2 refuses (its free daily cap), the last good copy is served.
+const LIST_FRESH_S = 300;
+async function releaseList(env: Config, ctx: ExecutionContext, request: Request): Promise<Response> {
+	const cache = caches.default;
+	const fresh = new Request(new URL("/releases.json?fresh", request.url).toString(), { method: "GET" });
+	const lastGood = new Request(new URL("/releases.json?last-good", request.url).toString(), { method: "GET" });
+	const hit = await cache.match(fresh);
+	if (hit) {
+		return hit;
+	}
+	let r: Response | null = null;
+	try {
+		r = await fromBucket(env, "releases.json", request);
+	} catch (e) {
+		log("error", { path: "/releases.json", message: e instanceof Error ? e.message : String(e) });
+	}
+	if (r && r.ok) {
+		const body = await r.text();
+		const headers = { "content-type": "application/json", "cache-control": `public, max-age=${LIST_FRESH_S}` };
+		ctx.waitUntil(cache.put(fresh, new Response(body, { headers })));
+		ctx.waitUntil(cache.put(lastGood, new Response(body, { headers: { "content-type": "application/json", "cache-control": "public, max-age=2592000" } })));
+		return new Response(body, { headers: { "content-type": "application/json", "cache-control": "public, max-age=60" } });
+	}
+	const stale = await cache.match(lastGood);
+	if (stale) {
+		log("stale", { path: "/releases.json", status: r?.status });
+		return new Response(stale.body, { headers: { "content-type": "application/json", "cache-control": "public, max-age=60" } });
+	}
+	// mirror_b2.py attaches the same list to the latest GitHub release.
+	const copy = await fetch(`https://github.com/${env.GITHUB_REPO}/releases/latest/download/mirror-releases.json`, { headers: { "user-agent": "a380-mirror" } });
+	if (copy.ok) {
+		log("github-copy", { path: "/releases.json", status: r?.status });
+		return new Response(copy.body, { headers: { "content-type": "application/json", "cache-control": "public, max-age=60" } });
+	}
+	return error(r && r.status === 404 ? 404 : 502, "no release list in the mirror");
+}
+
 export default {
 	async fetch(request, env: Config, ctx): Promise<Response> {
 		const url = new URL(request.url);
@@ -103,11 +140,7 @@ export default {
 		}
 		try {
 			if (url.pathname === "/releases.json") {
-				const r = await fromBucket(env, "releases.json", request);
-				if (!r.ok) {
-					return error(r.status === 404 ? 404 : 502, "no release list in the mirror");
-				}
-				return passThrough(r, "public, max-age=60");
+				return releaseList(env, ctx, request);
 			}
 
 			const parts = url.pathname.split("/").filter((p) => p.length > 0);
