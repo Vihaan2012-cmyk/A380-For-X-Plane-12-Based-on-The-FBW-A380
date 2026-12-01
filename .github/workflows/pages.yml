@@ -25,10 +25,21 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build
-      - run: touch out/.nojekyll
+        env:
+          BASE_PATH: /A380-For-X-Plane-12-Based-on-The-FBW-A380
+      - run: node scripts/prefix-assets.mjs out
+        env:
+          BASE_PATH: /A380-For-X-Plane-12-Based-on-The-FBW-A380
+      - name: Put the site under the A380 path and leave the root empty
+        run: |
+          mkdir site
+          mv out site/A380-For-X-Plane-12-Based-on-The-FBW-A380
+          printf '<!doctype html><html><head><meta charset="utf-8"><title></title></head><body></body></html>' > site/index.html
+          cp site/index.html site/404.html
+          touch site/.nojekyll
       - uses: actions/upload-pages-artifact@v3
         with:
-          path: out
+          path: site
   deploy:
     needs: build
     runs-on: ubuntu-latest

@@ -1,4 +1,5 @@
 import Image from 'next/legacy/image';
+import Link from 'next/link';
 import { ReactNode } from 'react';
 import Container from '../Utils/Container';
 import Section from '../Utils/Section';
@@ -15,9 +16,9 @@ const NavWrapper = (props: { label: string, children: ReactNode }) => (
 
 const NavItem = (props: {label: string, href: string}) => (
     <li>
-        <a href={props.href}>
+        <Link href={props.href}>
             <p className="hover:font-medium hover:underline min-w-24">{props.label}</p>
-        </a>
+        </Link>
     </li>
 );
 
