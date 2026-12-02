@@ -1214,10 +1214,16 @@ fn native_ports() -> Vec<crate::js::msfs::SourcePatch> {
 #[derive(Default)]
 struct FlyPadSettings {
     cache: Option<(std::time::SystemTime, BTreeMap<String, String>)>,
+    /// When the file's mtime was last looked at: screens read these keys many times a frame.
+    checked: Option<std::time::Instant>,
 }
 
 impl FlyPadSettings {
     fn load(&mut self) -> &mut BTreeMap<String, String> {
+        if self.cache.is_some() && self.checked.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(1)) {
+            return &mut self.cache.as_mut().expect("loaded").1;
+        }
+        self.checked = Some(std::time::Instant::now());
         let path = crate::efb::settings_path();
         let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
         let fresh = matches!((&self.cache, modified), (Some((at, _)), Some(m)) if *at == m);
