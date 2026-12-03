@@ -310,6 +310,8 @@ const TRIGGER_REAL_OWNER_VARS: &[&str] = &[
     "AIRFRAME_CG_AT_FWD_LIMIT",
     "AIRFRAME_CG_EXCESS_AFT",
     "AIRFRAME_TO_CG_OUT_OF_RANGE",
+    // The FWS's own flight phase (crates/fws fwc.rs and FlyByWire's JS FWS).
+    "FWC_FLIGHT_PHASE",
 ];
 
 fn vars_of(c: &Cond) -> Vec<String> {
@@ -1307,4 +1309,22 @@ fn starting_one_pair_of_engines_leaves_the_other_pair_quiet() {
     for id in [701_800_159, 701_800_160] {
         assert!(wiring(id).inhibit.contains(&2), "{id} TWO ENG OUT must stay inhibited in phase 2 (first engine started)");
     }
+}
+
+#[test]
+fn a_tyre_cold_soaked_in_cruise_is_not_low_but_a_flat_one_is_in_any_phase() {
+    let trigger = wiring(320_800_063).trigger;
+    let tyres: Vec<String> = published_set().into_iter().filter(|n| n.starts_with("DEEP_TYRE_PRESSURE_SENSED_PA:")).collect();
+    let state = |phase: f64, first_tyre_pa: f64| {
+        let mut m: std::collections::BTreeMap<String, f64> = tyres.iter().map(|n| (n.clone(), 1_550_000.0)).collect();
+        m.insert(tyres[0].clone(), first_tyre_pa);
+        m.insert("FWC_FLIGHT_PHASE".to_owned(), phase);
+        m
+    };
+    let cruise_soak = 1_550_000.0 * 223.15 / 288.15;
+    assert!(!holds(&trigger, &state(8.0, cruise_soak)), "a tyre at -50 C in cruise reads 80 % of normal, above the FCOM's 74 %");
+    assert!(!holds(&trigger, &state(9.0, cruise_soak)), "still cold on approach");
+    assert!(holds(&trigger, &state(1.0, cruise_soak)), "parked, the 11 % band applies");
+    assert!(holds(&trigger, &state(8.0, 900_000.0)), "a tyre losing gas is low in flight too");
+    assert!(!holds(&trigger, &state(1.0, 1_550_000.0)), "serviced tyres on the ground are not low");
 }

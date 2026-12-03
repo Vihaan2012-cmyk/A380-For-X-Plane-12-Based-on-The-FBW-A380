@@ -1728,6 +1728,14 @@ impl Side {
 
     /// Page tree, tap marks, the switching bar, then the cascade.
     pub fn document(&mut self, styler: &Styler) -> bool {
+        match self.page() {
+            Some(page) => self.apply(styler.build(&page)),
+            None => false,
+        }
+    }
+
+    /// The page to style when it differs from the last one styled.
+    pub fn page(&mut self) -> Option<Node> {
         let mut content = oit_pages::build(&self.model);
         act::annotate(&mut content, &act::Marks { folders: &self.folders, texts: &self.texts });
         self.folder_now = act::folder_state(&content);
@@ -1745,13 +1753,17 @@ impl Side {
         if LAST_CONTENT.with(|l| l.borrow()[side].as_deref() == Some(key.as_str())) && !self.html.is_empty() {
             self.dirty = false;
             self.since_build = 0.0;
-            return false;
+            return None;
         }
         LAST_CONTENT.with(|l| l.borrow_mut()[side] = Some(key));
-        let built = styler.build(&style::wrap(content, if self.capt { 1 } else { 2 }));
-        self.nodes = built.nodes;
         self.dirty = false;
         self.since_build = 0.0;
+        Some(style::wrap(content, if self.capt { 1 } else { 2 }))
+    }
+
+    /// A styled page in: the hit list and HTML change together; whether the HTML changed.
+    pub fn apply(&mut self, built: style::Built) -> bool {
+        self.nodes = built.nodes;
         if built.html != self.html {
             self.html = built.html;
             return true;
@@ -2469,11 +2481,52 @@ pub struct Oit {
     pub styler: Styler,
     pub mismatches: [u64; 2],
     seeded: bool,
+    worker: Option<StyleWorker>,
+}
+
+/// Styles OIT pages on their own thread: a page takes ~18 ms to cascade, too long for the flight loop.
+struct StyleWorker {
+    work: std::sync::mpsc::Sender<(usize, Node)>,
+    done: std::sync::mpsc::Receiver<(usize, style::Built)>,
+}
+
+impl StyleWorker {
+    fn spawn() -> Option<StyleWorker> {
+        let (work, rx) = std::sync::mpsc::channel::<(usize, Node)>();
+        let (tx, done) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("fbw-oit-style".into())
+            .spawn(move || {
+                let styler = Styler::default();
+                while let Ok(job) = rx.recv() {
+                    let mut latest: [Option<Node>; 2] = [None, None];
+                    latest[job.0.min(1)] = Some(job.1);
+                    while let Ok((side, page)) = rx.try_recv() {
+                        latest[side.min(1)] = Some(page);
+                    }
+                    for (side, page) in latest.into_iter().enumerate() {
+                        let Some(page) = page else { continue };
+                        if tx.send((side, styler.build(&page))).is_err() {
+                            return;
+                        }
+                    }
+                }
+            })
+            .ok()?;
+        Some(StyleWorker { work, done })
+    }
 }
 
 impl Oit {
+    /// Pages are styled on a worker thread from now on, and arrive a tick or two later.
+    pub fn style_off_thread(&mut self) {
+        if self.worker.is_none() {
+            self.worker = StyleWorker::spawn();
+        }
+    }
+
     pub fn new(cold_and_dark: bool) -> Oit {
-        Oit { sides: [Side::new(true, cold_and_dark), Side::new(false, cold_and_dark)], oooi: Oooi::default(), styler: Styler::default(), mismatches: [0; 2], seeded: false }
+        Oit { sides: [Side::new(true, cold_and_dark), Side::new(false, cold_and_dark)], oooi: Oooi::default(), styler: Styler::default(), mismatches: [0; 2], seeded: false, worker: None }
     }
 
     /// One flight loop: state, models, documents. Returns the sides whose
@@ -2507,8 +2560,28 @@ impl Oit {
                 continue;
             }
             s.tick(b, &live, &self.oooi, dt);
-            if (s.dirty || s.since_build >= REBUILD_S) && s.document(&self.styler) {
-                out.push((i, s.html.clone()));
+            if !(s.dirty || s.since_build >= REBUILD_S) {
+                continue;
+            }
+            match &self.worker {
+                Some(w) => {
+                    if let Some(page) = s.page() {
+                        let _ = w.work.send((i, page));
+                    }
+                }
+                None => {
+                    if s.document(&self.styler) {
+                        out.push((i, s.html.clone()));
+                    }
+                }
+            }
+        }
+        if let Some(w) = &self.worker {
+            while let Ok((i, built)) = w.done.try_recv() {
+                if active[i] && self.sides[i].apply(built) {
+                    out.retain(|(j, _)| *j != i);
+                    out.push((i, self.sides[i].html.clone()));
+                }
             }
         }
         out
@@ -2744,7 +2817,11 @@ mod plugin {
         let _ = GLUE.try_with(|cell| {
             let Ok(mut guard) = cell.try_borrow_mut() else { return };
             let g = guard.get_or_insert_with(|| Glue {
-                oit: Oit::new(false),
+                oit: {
+                    let mut oit = Oit::new(false);
+                    oit.style_off_thread();
+                    oit
+                },
                 state: HostState::default(),
                 env: EnvRefs::new(vars.xplm),
                 resolved: HashMap::new(),
@@ -2944,6 +3021,33 @@ mod tests {
         let a = Act::parse(act).unwrap();
         oit.sides[side].click(b, &a);
         oit.tick(b, [true, true], 0.05);
+    }
+
+    #[test]
+    fn pages_styled_off_thread_match_the_ones_styled_in_the_loop() {
+        let (sync, _) = ready();
+        let mut b = powered();
+        let mut oit = Oit::new(false);
+        oit.style_off_thread();
+        let mut got = [false, false];
+        let started = std::time::Instant::now();
+        while !(got[0] && got[1]) && started.elapsed().as_secs() < 20 {
+            for (i, _) in oit.tick(&mut b, [true, true], 0.05) {
+                got[i] = true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        run(&mut oit, &mut b, 6.0);
+        let deadline = std::time::Instant::now();
+        while deadline.elapsed().as_millis() < 500 {
+            oit.tick(&mut b, [true, true], 0.0);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(got[0] && got[1], "both sides got a styled page");
+        for i in 0..2 {
+            assert_eq!(oit.sides[i].html, sync.sides[i].html, "side {i}");
+            assert_eq!(oit.sides[i].nodes.len(), sync.sides[i].nodes.len(), "side {i} hit list");
+        }
     }
 
     #[test]

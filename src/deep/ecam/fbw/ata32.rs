@@ -135,15 +135,19 @@ fn lever_down() -> Cond {
     var("GEAR_LEVER_SELECTED_DOWN").on()
 }
 
-/// How far below its cold service pressure a tyre has to fall to be called
-/// low. **GENERIC**, 90 % of `physics::tyre::COLD_PRESSURE_PA`
-/// (1 550 000 Pa, itself flagged generic there as the widely-published
-/// ~15.5 bar figure for A380 main-gear tyres): the industry servicing
-/// criterion is that a tyre more than 10 % below its reference has lost gas
-/// and must be attended to. Conservative in the right direction -- brake
-/// heat raises a tyre's pressure, never lowers it, so a hot tyre cannot
-/// reach this by temperature alone.
-const TYRE_LOW_PA: f64 = 0.9 * crate::physics::tyre::COLD_PRESSURE_PA;
+/// FCOM PRO-ABN-ECAM WHEEL TIRE PRESS LO: normal tyre pressure 217.5 psi.
+const TYRE_NORMAL_PA: f64 = 217.5 * 6_894.757;
+/// Phases 1-5 (and 12, on the ground again): 11 % below normal.
+const TYRE_LOW_GROUND_PA: f64 = 0.89 * TYRE_NORMAL_PA;
+/// Phases 6-11: 26 % below normal, so a tyre cold-soaked in cruise is not low.
+const TYRE_LOW_FLIGHT_PA: f64 = 0.74 * TYRE_NORMAL_PA;
+
+fn tyre_low() -> Cond {
+    let below = |pa: f64| any(tyre_pressure_vars().iter().map(|n| var(n).lt(pa)).collect());
+    let phase = || var("FWC_FLIGHT_PHASE");
+    let airborne = || all(vec![phase().ge(6.0), phase().le(11.0)]);
+    any(vec![all(vec![not(airborne()), below(TYRE_LOW_GROUND_PA)]), all(vec![airborne(), below(TYRE_LOW_FLIGHT_PA)])])
+}
 
 /// Every tyre pressure transducer the areas actually publish, by name.
 ///
@@ -273,8 +277,8 @@ pub fn wire(v: &mut Vec<FbwProc>) {
             "WHEEL TIRE PRESS LO",
             Level::Caution,
             sd_page::WHEEL,
-            any(tyre_pressure_vars().iter().map(|n| var(n).lt(TYRE_LOW_PA)).collect()),
-            "any wheel's own pressure transducer reading more than 10 % below the cold service pressure physics::tyre models",
+            tyre_low(),
+            "FCOM PRO-ABN-ECAM: a tyre 11 % below 217.5 psi in phases 1-5, 26 % below in phases 6-11",
         )
         // 10 s: a transducer reading is already filtered by
         // `deep::sensors`, and a tyre cannot lose a tenth of its gas in a
@@ -532,7 +536,7 @@ pub fn wire(v: &mut Vec<FbwProc>) {
             Level::Advisory,
             sd_page::WHEEL,
             all(vec![any(LEGS.iter().map(|n| var(&format!("GEAR_STRUT_GAS_CHARGE_FRACTION:{n}")).lt(0.9)).collect()), network_alive()]),
-            "a leg's own strut gas-charge fraction more than 10% under its reference charge, the same GENERIC industry-servicing-band reasoning TYRE_LOW_PA above already documents; FCOM PRO-ABN-ECAM p.5472",
+            "a leg's own strut gas-charge fraction more than 10% under its reference charge (GENERIC industry servicing band); FCOM PRO-ABN-ECAM p.5472",
         )
         .confirm(10.0)
         .inhibit(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]),

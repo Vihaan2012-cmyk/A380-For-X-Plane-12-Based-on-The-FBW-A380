@@ -140,6 +140,10 @@ pub struct AppSettings {
     pub display_glow: f64,
     pub display_line_weight: f64,
     pub display_sheen: f64,
+    /// Extra brightness added on top of the EFB, 0 (none) to 1 (twice as bright).
+    pub efb_gain: f64,
+    /// The screens' sRGB pixels go into X-Plane's sRGB screen targets unconverted (no second encode).
+    pub display_srgb_passthrough: bool,
     pub roll_steering: bool,
     pub cabin_scene: u8,
     pub cabin_brightness: f64,
@@ -199,6 +203,8 @@ impl Default for AppSettings {
             display_glow: 0.,
             display_line_weight: 0.,
             display_sheen: 0.5,
+            efb_gain: 0.,
+            display_srgb_passthrough: true,
             roll_steering: false,
             cabin_scene: 0,
             cabin_brightness: 1.0,
@@ -281,6 +287,8 @@ fn parse(map: &Map<String, Value>) -> AppSettings {
         display_glow: as_f64(map, "displayGlow", defaults.display_glow).clamp(0.0, 1.0),
         display_line_weight: as_f64(map, "displayLineWeight", defaults.display_line_weight).clamp(0.0, 1.0),
         display_sheen: as_f64(map, "displaySheen", defaults.display_sheen).clamp(0.0, 1.0),
+        efb_gain: as_f64(map, "efbGain", defaults.efb_gain).clamp(0.0, 1.0),
+        display_srgb_passthrough: as_bool(map, "displaySrgbPassthrough", defaults.display_srgb_passthrough),
         roll_steering: as_bool(map, "rollSteering", defaults.roll_steering),
         cabin_scene: as_f64(map, "cabinScene", defaults.cabin_scene as f64).clamp(0.0, 11.0) as u8,
         cabin_brightness: as_f64(map, "cabinBrightness", defaults.cabin_brightness).clamp(0.0, 1.0),

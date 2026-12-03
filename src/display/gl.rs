@@ -86,6 +86,10 @@ const GL_TEXTURE_ENV: c_uint = 0x2300;
 const GL_TEXTURE_ENV_MODE: c_uint = 0x2200;
 const GL_MODULATE: c_int = 0x2100;
 const GL_FRAMEBUFFER: c_uint = 0x8D40;
+const GL_FRAMEBUFFER_SRGB: c_uint = 0x8DB9;
+const GL_BACK_LEFT: c_uint = 0x0402;
+const GL_FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING: c_uint = 0x8210;
+const GL_SRGB: c_int = 0x8C40;
 const GL_READ_FRAMEBUFFER: c_uint = 0x8CA8;
 const GL_DRAW_FRAMEBUFFER: c_uint = 0x8CA9;
 const GL_RENDERBUFFER: c_uint = 0x8D41;
@@ -291,6 +295,7 @@ gl_functions! {
     disable: "glDisable" => fn(c_uint);
     is_enabled: "glIsEnabled" => fn(c_uint) -> u8;
     get_integer: "glGetIntegerv" => fn(c_uint, *mut c_int);
+    get_framebuffer_attachment_parameter_iv: "glGetFramebufferAttachmentParameteriv" => fn(c_uint, c_uint, c_uint, *mut c_int);
     viewport: "glViewport" => fn(c_int, c_int, c_int, c_int);
     scissor: "glScissor" => fn(c_int, c_int, c_int, c_int);
     clear: "glClear" => fn(c_uint);
@@ -404,14 +409,17 @@ void main() {
     vec4 blur = (n + s + e + w) * 0.25;
     vec4 sharp = clamp(c + (c - blur) * (amount * 1.5), lo, hi);
     sharp = max(sharp, hi * weight);
-    vec2 d = texel * 6.0;
     vec3 lw = vec3(0.299, 0.587, 0.114);
-    vec4 wide = texture2D(tex, uv, 4.0);
-    vec4 halo = (texture2D(tex, uv + vec2(d.x, d.y), 2.5) + texture2D(tex, uv + vec2(-d.x, d.y), 2.5)
-        + texture2D(tex, uv + vec2(d.x, -d.y), 2.5) + texture2D(tex, uv + vec2(-d.x, -d.y), 2.5)) * 0.15
-        + (wide + texture2D(tex, uv + vec2(d.x * 2.0, 0.0), 4.0) + texture2D(tex, uv - vec2(d.x * 2.0, 0.0), 4.0)) * 0.1333;
-    halo *= 1.0 - smoothstep(0.2, 0.5, dot(wide.rgb, lw));
-    vec4 outc = sharp + halo * glow * (1.0 - dot(sharp.rgb, lw));
+    vec4 outc = sharp;
+    if (glow > 0.0) {
+        vec2 d = texel * 6.0;
+        vec4 wide = texture2D(tex, uv, 4.0);
+        vec4 halo = (texture2D(tex, uv + vec2(d.x, d.y), 2.5) + texture2D(tex, uv + vec2(-d.x, d.y), 2.5)
+            + texture2D(tex, uv + vec2(d.x, -d.y), 2.5) + texture2D(tex, uv + vec2(-d.x, -d.y), 2.5)) * 0.15
+            + (wide + texture2D(tex, uv + vec2(d.x * 2.0, 0.0), 4.0) + texture2D(tex, uv - vec2(d.x * 2.0, 0.0), 4.0)) * 0.1333;
+        halo *= 1.0 - smoothstep(0.2, 0.5, dot(wide.rgb, lw));
+        outc += halo * glow * (1.0 - dot(sharp.rgb, lw));
+    }
     float lum = dot(outc.rgb, lw);
     float edge = 1.0 - smoothstep(0.0, 0.12, min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y)));
     float dark = 1.0 - smoothstep(0.0, 0.2, lum);
@@ -508,6 +516,11 @@ impl BridgeGpu {
     pub fn texture(&self) -> c_int {
         self.texture
     }
+
+    /// A texture without mips, for a screen drawn at its own size.
+    pub fn single_level() -> BridgeGpu {
+        BridgeGpu { single_level: true, ..BridgeGpu::default() }
+    }
 }
 
 #[derive(Default)]
@@ -515,6 +528,10 @@ pub struct BridgeGpu {
     texture: c_int,
     shared: Option<SharedImport>,
     swizzled: bool,
+    /// Level 0 changed since the mip chain was last built.
+    mips_stale: bool,
+    /// Only level 0: the screen is drawn 1:1, so nothing samples a mip.
+    single_level: bool,
     /// The quad's vertex buffer (rebuilt each draw: the full screen, then
     /// one quad per dimmed region).
     buffer: c_uint,
@@ -578,6 +595,7 @@ pub struct Renderer {
     /// yet" warning for, so a screen stuck that way is reported once, not
     /// every frame.
     bridge_no_texture_warned: std::collections::HashSet<&'static str>,
+    srgb_logged: std::collections::HashSet<&'static str>,
     /// Built on first use; `Some(None)` once building it failed.
     sharpen: Option<Option<Sharpen>>,
     hud_program: Option<Option<HudProgram>>,
@@ -651,6 +669,7 @@ impl Renderer {
             timer_queries: None,
             target_stencil: None,
             bridge_no_texture_warned: std::collections::HashSet::new(),
+            srgb_logged: std::collections::HashSet::new(),
             prefilter_lod: 0.,
             sharpen: None,
             hud_program: None,
@@ -770,7 +789,7 @@ impl Renderer {
                 if b.texture != 0 {
                     textures.push(b.texture as c_uint);
                 }
-                **b = BridgeGpu::default();
+                **b = BridgeGpu { single_level: b.single_level, ..BridgeGpu::default() };
             }
             if !textures.is_empty() {
                 (gl.delete_textures)(textures.len() as c_int, textures.as_ptr());
@@ -783,6 +802,16 @@ impl Renderer {
         let mut id = 0;
         unsafe { (self.xp.generate_textures)(&mut id, 1) };
         id
+    }
+
+    /// A screen texture's filtering and mip chain: one level when nothing samples below it.
+    unsafe fn screen_levels(&self, single_level: bool, width: u32, height: u32) {
+        if single_level {
+            self.texture_parameters(GL_LINEAR, 1);
+        } else {
+            self.texture_parameters(GL_LINEAR_MIPMAP_LINEAR, bridge_mip_levels(width, height));
+            (self.gl.generate_mipmap)(GL_TEXTURE_2D);
+        }
     }
 
     unsafe fn texture_parameters(&self, filter: c_int, levels: c_int) {
@@ -1110,7 +1139,7 @@ impl Renderer {
                 }
                 (self.xp.bind_texture)(gpu.texture, 0);
                 (gl.tex_image)(GL_TEXTURE_2D, 0, GL_RGBA8, width as c_int, height as c_int, 0, GL_BGRA, GL_UNSIGNED_BYTE, std::ptr::null());
-                self.texture_parameters(GL_LINEAR_MIPMAP_LINEAR, bridge_mip_levels(width, height));
+                self.screen_levels(gpu.single_level, width, height);
                 gpu.size = (width, height);
                 gpu.swizzled = false;
             }
@@ -1142,8 +1171,7 @@ impl Renderer {
                 1,
             );
             (interop.release_keyed_mutex)(shared.memory, 0);
-            (self.xp.bind_texture)(gpu.texture, 0);
-            (gl.generate_mipmap)(GL_TEXTURE_2D);
+            gpu.mips_stale = true;
         }
         Ok(true)
     }
@@ -1167,8 +1195,7 @@ impl Renderer {
                 }
                 (self.xp.bind_texture)(gpu.texture, 0);
                 (gl.tex_image)(GL_TEXTURE_2D, 0, GL_RGBA8, width as c_int, height as c_int, 0, GL_RGBA, GL_UNSIGNED_BYTE, std::ptr::null());
-                self.texture_parameters(GL_LINEAR_MIPMAP_LINEAR, bridge_mip_levels(width, height));
-                (gl.generate_mipmap)(GL_TEXTURE_2D);
+                self.screen_levels(gpu.single_level, width, height);
                 gpu.size = (width, height);
             }
             if gpu.swizzled {
@@ -1184,8 +1211,7 @@ impl Renderer {
                     return Err(format!("copying native texture {source} failed with GL error 0x{error:x}"));
                 }
             }
-            (self.xp.bind_texture)(gpu.texture, 0);
-            (gl.generate_mipmap)(GL_TEXTURE_2D);
+            gpu.mips_stale = true;
             Ok((sync.fence_sync)(0x9117, 0) as usize)
         }
     }
@@ -1328,8 +1354,7 @@ impl Renderer {
             if gpu.size != (width, height) {
                 crate::perf::UPLOADED_BYTES.fetch_add(width as u64 * height as u64 * 4, std::sync::atomic::Ordering::Relaxed);
                 (gl.tex_image)(GL_TEXTURE_2D, 0, GL_RGBA8, width as c_int, height as c_int, 0, GL_BGRA, GL_UNSIGNED_BYTE, pixels.as_ptr().cast());
-                self.texture_parameters(GL_LINEAR_MIPMAP_LINEAR, bridge_mip_levels(width, height));
-                (gl.generate_mipmap)(GL_TEXTURE_2D);
+                self.screen_levels(gpu.single_level, width, height);
                 gpu.size = (width, height);
                 return;
             }
@@ -1379,9 +1404,7 @@ impl Renderer {
             // due-but-empty call (all rects clipped away by the bounds check
             // above) doesn't pay for a no-op rebuild.
             if updated {
-                let mips_started = std::time::Instant::now();
-                (gl.generate_mipmap)(GL_TEXTURE_2D);
-                crate::perf::note("of the draw callbacks: mipmaps", mips_started.elapsed());
+                gpu.mips_stale = true;
             }
         }
     }
@@ -1535,6 +1558,24 @@ impl Renderer {
             (gl.use_program)(0);
             (gl.bind_vertex_array)(0);
             (gl.bind_framebuffer)(GL_FRAMEBUFFER, target.framebuffer);
+            let srgb_was_on = (gl.is_enabled)(GL_FRAMEBUFFER_SRGB) != 0;
+            let srgb_off = srgb_was_on && settings.display_srgb_passthrough;
+            if srgb_off {
+                (gl.disable)(GL_FRAMEBUFFER_SRGB);
+            }
+            if self.srgb_logged.insert(screen_id) {
+                let mut encoding = 0;
+                let attachment = if target.framebuffer == 0 { GL_BACK_LEFT } else { GL_COLOR_ATTACHMENT0 };
+                (gl.get_framebuffer_attachment_parameter_iv)(GL_FRAMEBUFFER, attachment, GL_FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING, &mut encoding);
+                for _ in 0..8 { if (gl.get_error)() == GL_NO_ERROR { break } }
+                crate::log(&format!(
+                    "display: {screen_id}: target fb {} encoding {}, GL_FRAMEBUFFER_SRGB {}, {}",
+                    target.framebuffer,
+                    if encoding == GL_SRGB { "sRGB" } else if encoding == 0 { "unknown" } else { "linear" },
+                    if srgb_was_on { "on" } else { "off" },
+                    if srgb_off { "turned off while drawing" } else { "left as is" }
+                ));
+            }
             let [vx, vy, vw, vh] = target.viewport;
             (gl.viewport)(vx, vy, vw, vh);
             (gl.disable)(GL_SCISSOR_TEST);
@@ -1587,6 +1628,12 @@ impl Renderer {
             (self.xp.set_graphics_state)(0, 1, 0, 0, 1, 0, 0);
             (gl.blend_func)(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
             (self.xp.bind_texture)(gpu.texture, 0);
+            if gpu.mips_stale && !gpu.single_level {
+                let mips_started = std::time::Instant::now();
+                (gl.generate_mipmap)(GL_TEXTURE_2D);
+                gpu.mips_stale = false;
+                crate::perf::note("of the draw callbacks: mipmaps", mips_started.elapsed());
+            }
             if let Some(s) = sharpen {
                 (gl.use_program)(s.program);
                 (gl.uniform1i)(s.tex, 0);
@@ -1632,7 +1679,7 @@ impl Renderer {
             }
             self.draw_calls += 1;
             if screen_id == "SCREEN_EFB" {
-                let gain = efb_gain();
+                let gain = settings.efb_gain as f32;
                 if gain > 0. {
                     (gl.disable_client_state)(GL_COLOR_ARRAY);
                     (gl.blend_func)(GL_ONE, GL_ONE);
@@ -1693,6 +1740,9 @@ impl Renderer {
             (gl.disable_client_state)(GL_TEXTURE_COORD_ARRAY);
             (gl.enable_client_state)(GL_VERTEX_ARRAY);
             (gl.bind_buffer)(GL_ARRAY_BUFFER, 0);
+            if srgb_off {
+                (gl.enable)(GL_FRAMEBUFFER_SRGB);
+            }
         }
     }
 
@@ -1895,11 +1945,6 @@ pub fn screens_dim_srgb(b: f32) -> f32 {
 /// and `GL_LINEAR` with a single level samples that straight, aliasing text;
 /// a full chain plus `GL_LINEAR_MIPMAP_LINEAR` lets the driver blend down
 /// instead.
-fn efb_gain() -> f32 {
-    static GAIN: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    *GAIN.get_or_init(|| std::env::var("FBW_EFB_GAIN").ok().and_then(|v| v.parse().ok()).unwrap_or(0.3f32).clamp(0., 1.))
-}
-
 fn bridge_mip_levels(width: u32, height: u32) -> c_int {
     (width.max(height).max(1).ilog2() + 1) as c_int
 }

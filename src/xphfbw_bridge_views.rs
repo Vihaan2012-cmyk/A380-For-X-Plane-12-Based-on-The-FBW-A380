@@ -53,6 +53,13 @@ pub const SCREEN_SUPERSAMPLE: f64 = 1.5;
 
 const NATIVE_SCREENS: &[&str] = &["FCU", "SCREEN_DU_RMP_1", "SCREEN_DU_RMP_2", "SCREEN_DU_RMP_3", "Clock", "BAT", "RTPI", "SCREEN_OIT_LEFT", "SCREEN_OIT_RIGHT", "SCREEN_IFE"];
 
+/// Screens whose layout is far larger than they ever appear in the cockpit: drawn at this fraction of it.
+const SMALL_SCREENS: &[(&str, f64)] = &[("FCU", 0.5), ("SCREEN_DU_RMP_1", 0.5), ("SCREEN_DU_RMP_2", 0.5), ("SCREEN_DU_RMP_3", 0.5)];
+
+fn small_screen_scale(screen_id: &str) -> f64 {
+    SMALL_SCREENS.iter().find(|(s, _)| s.eq_ignore_ascii_case(screen_id)).map_or(1., |(_, f)| *f)
+}
+
 const STANDBY_SCREENS: &[&str] = &["SCREEN_ISIS_1", "SCREEN_ISIS_2"];
 
 /// Texels per CSS pixel for a screen the native displays draw
@@ -81,7 +88,7 @@ pub fn supersample(screen_id: &str) -> f64 {
     } else if screen_id.eq_ignore_ascii_case(EFB_SCREEN) {
         EFB_SUPERSAMPLE as f64
     } else if NATIVE_SCREENS.iter().any(|s| s.eq_ignore_ascii_case(screen_id)) {
-        glass_factor(screen_id)
+        glass_factor(screen_id) * small_screen_scale(screen_id)
     } else if STANDBY_SCREENS.iter().any(|s| s.eq_ignore_ascii_case(screen_id)) {
         1.5 * glass_factor(screen_id)
     } else {

@@ -1,14 +1,8 @@
-mod amdb;
-mod chain;
-mod install;
-mod liveries;
-mod textures;
+use a380x_xp_engine::{amdb, install, liveries, textures, DEFAULT_REPO};
 
 use std::path::PathBuf;
 
 use install::{Answers, Ctx, Remembered};
-
-pub const DEFAULT_REPO: &str = "Vihaan2012-cmyk/A380-For-X-Plane-12-Based-on-The-FBW-A380";
 
 fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
@@ -16,6 +10,21 @@ fn arg(args: &[String], name: &str) -> Option<String> {
 
 fn repo(args: &[String]) -> String {
     arg(args, "--repo").or_else(|| std::env::var("FBW_XP_REPO").ok()).unwrap_or_else(|| DEFAULT_REPO.to_owned())
+}
+
+/// `--normals 1024|4096`, `--cockpit full|decimated`, `--cabin full|decimated`; None when none is given.
+fn build(args: &[String]) -> Option<install::Build> {
+    let normals = arg(args, "--normals").and_then(|n| n.parse().ok());
+    let cockpit = arg(args, "--cockpit").map(|v| v.eq_ignore_ascii_case("full"));
+    let cabin = arg(args, "--cabin").map(|v| v.eq_ignore_ascii_case("full"));
+    if normals.is_none() && cockpit.is_none() && cabin.is_none() {
+        return None;
+    }
+    let mut b = install::Build::default();
+    b.normals = normals.unwrap_or(0);
+    b.cockpit_full = cockpit.unwrap_or(false);
+    b.cabin_full = cabin.unwrap_or(false);
+    Some(b)
 }
 
 fn xplane(args: &[String]) -> Option<PathBuf> {
@@ -27,7 +36,7 @@ fn xplane(args: &[String]) -> Option<PathBuf> {
 
 fn usage() -> ! {
     eprintln!(
-        "usage (any command takes --sim xp11 for the X-Plane 11 aircraft):\n  engine detect\n  engine status [--xplane DIR] [--repo OWNER/NAME]\n  engine install --xplane DIR [--xplane12 DIR] [--clean] [--cockpit-cap PX] [--textures 2048|4096|8192] [--sasl ZIP] [--sound-pack ZIP] [--sounds fbw|ftsim [--sounds-apply]] [--converter DIR] [--repo OWNER/NAME]\n  engine uninstall --xplane DIR\n  engine amdb-status\n  engine liveries [--xplane DIR] [--repo OWNER/NAME]\n  engine livery-install --xplane DIR --id ID --edition 2K|4K [--repo OWNER/NAME]\n  engine livery-remove --xplane DIR --folder NAME\n  engine --takeover DIR\n  engine --cockpit-textures PX DIR
+        "usage (any command takes --sim xp11 for the X-Plane 11 aircraft):\n  engine detect\n  engine status [--xplane DIR] [--repo OWNER/NAME]\n  engine install --xplane DIR [--xplane12 DIR] [--clean] [--cockpit-cap PX] [--textures 2048|4096|8192] [--sasl ZIP] [--sound-pack ZIP] [--sounds fbw|ftsim [--sounds-apply]] [--normals 1024|4096] [--cockpit full|decimated] [--cabin full|decimated] [--converter DIR] [--repo OWNER/NAME]\n  engine uninstall --xplane DIR\n  engine amdb-status\n  engine liveries [--xplane DIR] [--repo OWNER/NAME]\n  engine livery-install --xplane DIR --id ID --edition 2K|4K [--repo OWNER/NAME]\n  engine livery-remove --xplane DIR --folder NAME\n  engine --takeover DIR\n  engine --cockpit-textures PX DIR
   engine --all-textures PX DIR"
     );
     std::process::exit(2);
@@ -35,7 +44,7 @@ fn usage() -> ! {
 
 /// Lines for the installer's window, or plain text for a person (`FBW_XP_PLAIN`).
 fn ctx() -> Ctx {
-    Ctx { json: std::env::var_os("FBW_XP_PLAIN").is_none() }
+    Ctx { json: std::env::var_os("FBW_XP_PLAIN").is_none(), sink: None }
 }
 
 fn finish(result: Result<String, String>) {
@@ -121,6 +130,7 @@ fn main() {
                 xplane12: arg(&args, "--xplane12").map(PathBuf::from),
                 sounds: arg(&args, "--sounds").as_deref().and_then(install::Sounds::parse),
                 sounds_apply: args.iter().any(|a| a == "--sounds-apply"),
+                build: build(&args),
             };
             if !install::run(answers, &ctx()) {
                 std::process::exit(1);

@@ -25,6 +25,8 @@ const DOOR_SHUT_BELOW: f32 = 0.02;
 const DOOR: &str = "fbw/cockpit/COCKPITDOOR_OPEN_ANIM";
 const DECK_DETAIL_RANGE_M: f32 = 20.0;
 const DECK_FAR_RANGE_M: f32 = 60.0;
+/// A free camera or a cockpit view moved outside is still an inside view to X-Plane; beyond this from the pilot's seat the eye is not in the flight deck.
+const IN_DECK_RADIUS_M: f32 = 4.0;
 
 static IN_FLIGHT_DECK: AtomicBool = AtomicBool::new(false);
 static CABIN_HIDDEN: AtomicBool = AtomicBool::new(false);
@@ -181,17 +183,6 @@ impl FlightDeckView {
         if inside && self.default_eye_z.is_none() {
             self.default_eye_z = Some(z);
         }
-        let deck = in_flight_deck(inside, z, self.default_eye_z);
-        if self.door.flatten().is_none() {
-            self.door = Some(xplm.find(DOOR));
-        }
-        let door = self.door.flatten().map(|d| xplm.get_f(d));
-        let cabin = cabin_hidden(deck, door);
-        IN_FLIGHT_DECK.store(deck, Ordering::Relaxed);
-        CABIN_HIDDEN.store(cabin, Ordering::Relaxed);
-        FRAMES.fetch_add(1, Ordering::Relaxed);
-        DECK_FRAMES.fetch_add(deck as u32, Ordering::Relaxed);
-        CABIN_FRAMES.fetch_add(cabin as u32, Ordering::Relaxed);
         let refs = *self.camera.get_or_insert_with(|| {
             [
                 "sim/graphics/view/view_x",
@@ -213,12 +204,24 @@ impl FlightDeckView {
             }
         }
         let read = |i: usize| refs[i].map(|d| xplm.get_f(d));
-        let (unseen, far) = match (self.default_eye, read(0), read(1), read(2), read(3), read(4), read(5), read(6), read(7)) {
-            (Some(eye), Some(cx), Some(cy), Some(cz), Some(px), Some(py), Some(pz), Some(psi), Some(theta)) => {
-                let point = deck_point([px, py, pz], psi, theta, eye);
-                (deck_unseen(deck, [cx, cy, cz], point), deck_beyond(deck, [cx, cy, cz], point, DECK_FAR_RANGE_M))
-            }
-            _ => (false, false),
+        let placed = match (self.default_eye, read(0), read(1), read(2), read(3), read(4), read(5), read(6), read(7)) {
+            (Some(eye), Some(cx), Some(cy), Some(cz), Some(px), Some(py), Some(pz), Some(psi), Some(theta)) => Some(([cx, cy, cz], deck_point([px, py, pz], psi, theta, eye))),
+            _ => None,
+        };
+        let deck = in_flight_deck(inside, z, self.default_eye_z) && placed.is_none_or(|(camera, point)| !deck_beyond(false, camera, point, IN_DECK_RADIUS_M));
+        if self.door.flatten().is_none() {
+            self.door = Some(xplm.find(DOOR));
+        }
+        let door = self.door.flatten().map(|d| xplm.get_f(d));
+        let cabin = cabin_hidden(deck, door);
+        IN_FLIGHT_DECK.store(deck, Ordering::Relaxed);
+        CABIN_HIDDEN.store(cabin, Ordering::Relaxed);
+        FRAMES.fetch_add(1, Ordering::Relaxed);
+        DECK_FRAMES.fetch_add(deck as u32, Ordering::Relaxed);
+        CABIN_FRAMES.fetch_add(cabin as u32, Ordering::Relaxed);
+        let (unseen, far) = match placed {
+            Some((camera, point)) => (deck_unseen(deck, camera, point), deck_beyond(deck, camera, point, DECK_FAR_RANGE_M)),
+            None => (false, false),
         };
         DECK_UNSEEN.store(unseen, Ordering::Relaxed);
         DECK_FAR.store(far, Ordering::Relaxed);
@@ -228,6 +231,15 @@ impl FlightDeckView {
 #[cfg(test)]
 mod tests {
     use super::{cabin_hidden, deck_beyond, deck_point, deck_unseen, in_flight_deck, share_text, DECK_FAR_RANGE_M};
+
+    #[test]
+    fn a_camera_moved_out_of_the_flight_deck_is_not_in_it() {
+        let eye = [-0.5, 3.0, -30.0];
+        let point = deck_point([100.0, 50.0, 200.0], 0.0, 0.0, eye);
+        assert!(!deck_beyond(false, point, point, super::IN_DECK_RADIUS_M));
+        let outside = [point[0] + 25.0, point[1] + 5.0, point[2] + 20.0];
+        assert!(deck_beyond(false, outside, point, super::IN_DECK_RADIUS_M));
+    }
 
     #[test]
     fn the_perf_log_reports_the_share_of_frames_in_the_flight_deck() {

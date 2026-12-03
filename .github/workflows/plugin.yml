@@ -1,0 +1,92 @@
+name: Plugin (macOS and Linux)
+
+on:
+  push:
+    branches: [main]
+    paths: ['src/**', 'crates/**', 'fbw/**', 'vendor/**', 'build.rs', 'Cargo.toml', 'Cargo.lock', '.github/workflows/plugin.yml']
+  pull_request:
+    paths: ['src/**', 'crates/**', 'fbw/**', 'vendor/**', 'build.rs', 'Cargo.toml', 'Cargo.lock', '.github/workflows/plugin.yml']
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release to attach the plugins to (empty = build only)
+        required: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: plugin-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            name: linux-x64
+            lib: liba380_displays-linux-x64.so
+          - os: macos-15
+            name: mac
+            lib: liba380_displays-mac.dylib
+    runs-on: ${{ matrix.os }}
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      # Same Rust as tools/beta builds with.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.97.1
+          targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: plugin-${{ matrix.name }}
+
+      # The native screens library this release carries (or the latest one), so the plugin draws its screens.
+      - name: Native screens library
+        run: |
+          mkdir -p native
+          if [ -n "$TAG" ]; then gh release download "$TAG" -p "${{ matrix.lib }}" -D native; else gh release download -p "${{ matrix.lib }}" -D native; fi
+          echo "A380_DISPLAYS_PREBUILT=$PWD/native/${{ matrix.lib }}" >> "$GITHUB_ENV"
+
+      - name: Build (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --release --features js,native-displays --lib
+          mkdir -p out
+          cp target/release/libfbw_a380_systems.so out/fbw_a380_systems-linux-x64.xpl
+          nm -D --defined-only out/fbw_a380_systems-linux-x64.xpl | grep -q XPluginStart
+
+      - name: Build (macOS universal)
+        if: runner.os == 'macOS'
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: 'false'
+        run: |
+          cargo build --release --features js,native-displays --lib --target aarch64-apple-darwin
+          cargo build --release --features js,native-displays --lib --target x86_64-apple-darwin
+          mkdir -p out
+          lipo -create target/aarch64-apple-darwin/release/libfbw_a380_systems.dylib target/x86_64-apple-darwin/release/libfbw_a380_systems.dylib -output out/fbw_a380_systems-mac.xpl
+          codesign --force --sign - out/fbw_a380_systems-mac.xpl
+          lipo -info out/fbw_a380_systems-mac.xpl
+          nm -gU out/fbw_a380_systems-mac.xpl | grep -q _XPluginStart
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plugin-${{ matrix.name }}
+          path: out/*.xpl
+          if-no-files-found: error
+
+      - name: Attach to the release
+        if: env.TAG != ''
+        run: gh release upload "$TAG" out/*.xpl --clobber

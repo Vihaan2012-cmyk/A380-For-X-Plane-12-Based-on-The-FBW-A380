@@ -25,6 +25,8 @@ use systems::simulation::{
 };
 
 mod afs_events;
+#[cfg(windows)]
+mod main_thread_profile;
 pub mod xp_names;
 mod baro_link;
 mod cockpit_tweaks;
@@ -2820,7 +2822,7 @@ impl Plugin {
         if !crate::xp_writes_skip("forces") {
             self.drag_match.update(xplm, delta, true, self.engine_forces.applied_thrust_n());
         }
-        self.flight_watch.update(&mut self.vars);
+        self.flight_watch.update(&mut self.vars, delta);
         self.cabin_mood.update(&mut self.vars, xplm, delta);
         self.spill_lights.update(&mut self.vars);
         crate::perf::lap("tick-after-systems: correctness");
@@ -3539,6 +3541,8 @@ unsafe extern "C" fn flight_loop(
     _counter: c_int,
     _refcon: *mut c_void,
 ) -> f32 {
+    #[cfg(windows)]
+    main_thread_profile::start();
     if diag::active() {
         let sampler = &raw mut DIAG_SAMPLER;
         let xplm = &raw const XPLM;
@@ -3723,6 +3727,8 @@ pub unsafe extern "C" fn XPluginEnable() -> c_int {
 /// Called by X-Plane on the main thread.
 #[no_mangle]
 pub unsafe extern "C" fn XPluginDisable() {
+    #[cfg(windows)]
+    main_thread_profile::stop();
     diag::finish();
     panel::stop();
     xp::unregister_owned();

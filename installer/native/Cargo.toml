@@ -1,0 +1,30 @@
+[package]
+name = "a380-installer"
+version = "0.3.1"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Installs and updates the A380 for X-Plane: a small native window around the installer engine."
+
+[[bin]]
+name = "A380-for-X-Plane-Installer"
+path = "src/main.rs"
+
+[dependencies]
+a380x-xp-engine = { path = "../engine" }
+
+[target.'cfg(windows)'.dependencies]
+native-windows-gui = { version = "1.0.13", default-features = false, features = ["high-dpi", "notice", "combobox", "list-view", "textbox", "file-dialog", "progress-bar", "embed-resource", "message-window", "image-decoder"] }
+
+[target.'cfg(not(windows))'.dependencies]
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+egui_extras = { version = "0.37", features = ["image", "http"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+rfd = "0.18"
+
+[build-dependencies]
+embed-resource = "3"
+
+[profile.release]
+strip = true
+lto = "thin"
+opt-level = "s"

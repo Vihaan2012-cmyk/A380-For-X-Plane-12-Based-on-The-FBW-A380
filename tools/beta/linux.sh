@@ -74,6 +74,8 @@ case "$(uname -s)" in
   *) stop "this system ($(uname -s)) is not supported." ;;
 esac
 ARCH="$(uname -m)"
+# Cargo strips release builds with llvm-objcopy, whose __LINKEDIT layout macOS 27 refuses to load.
+if [ "$OS" = mac ]; then export CARGO_PROFILE_RELEASE_STRIP=false; fi
 
 line
 say "$AIRCRAFT_NAME: beta install from source"

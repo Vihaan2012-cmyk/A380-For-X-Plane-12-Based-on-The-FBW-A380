@@ -15,4 +15,6 @@ pub mod text;
 #[cfg(feature = "native-displays")]
 pub mod host;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
+#[cfg(test)]
+mod site_renders;

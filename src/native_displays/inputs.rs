@@ -86,9 +86,16 @@ pub fn config_string(name: &str) -> Option<String> {
 
 pub const MFD_DOM_TOPIC: &str = "a380.mfd.dom";
 pub const OIT_DOM_PREFIX: &str = "a380.oit.dom.";
+/// The EFB's page and scroll topics: only the EFB reads them.
+pub const EFB_TOPIC_PREFIX: &str = "a380.efb.";
 
 fn is_dom_topic(topic: &str) -> bool {
-    topic == MFD_DOM_TOPIC || topic.starts_with(OIT_DOM_PREFIX)
+    topic == MFD_DOM_TOPIC || topic.starts_with(OIT_DOM_PREFIX) || topic.starts_with(EFB_TOPIC_PREFIX)
+}
+
+/// Whether `topic` is one of the screen's own DOM topics (`own` ending in a dot owns that prefix).
+fn owns_topic(own: &str, topic: &str) -> bool {
+    !own.is_empty() && (topic == own || (own.ends_with('.') && topic.starts_with(own)))
 }
 
 /// The one DOM snapshot topic a screen reads, by the read-set name its target has.
@@ -96,6 +103,7 @@ fn own_dom_topic(display: &str) -> String {
     match display.strip_prefix("oit-") {
         Some(index) => format!("{OIT_DOM_PREFIX}{index}"),
         None if display == "mfd" => MFD_DOM_TOPIC.to_string(),
+        None if display == "efbx" => EFB_TOPIC_PREFIX.to_string(),
         None => String::new(),
     }
 }
@@ -274,10 +282,19 @@ impl InputLog {
         }
     }
 
+    /// The newest entry a screen owning `own_dom` is handed: other screens' DOM topics don't count.
+    fn relevant_seq(&self, own_dom: &str) -> u64 {
+        let g = lock(&self.inner);
+        let bus = g.bus.iter().filter(|(topic, _)| !(is_dom_topic(topic) && !owns_topic(own_dom, topic))).map(|(_, e)| e.seq).max().unwrap_or(0);
+        let generic = g.generic.values().map(|e| e.seq).max().unwrap_or(0);
+        let fetched = g.fetched.values().map(|b| b.seq).max().unwrap_or(0);
+        bus.max(generic).max(fetched)
+    }
+
     fn push_since(&self, seen: u64, sink: &mut (impl InputSink + ?Sized), changes: &mut Changes, skip_dom: bool, own_dom: &str) -> u64 {
         let g = lock(&self.inner);
         for (topic, e) in &g.bus {
-            if e.seq > seen && !(skip_dom && is_dom_topic(topic) && topic != own_dom) {
+            if e.seq > seen && !(skip_dom && is_dom_topic(topic) && !owns_topic(own_dom, topic)) {
                 if e.text {
                     sink.set_bus_string(topic, &e.json);
                 } else {
@@ -554,11 +571,13 @@ pub struct Snapshot {
     values: Vec<u64>,
     strings: Vec<Option<String>>,
     revs: Vec<u64>,
+    /// Per screen, the newest input log entry it is handed.
+    log_revs: Vec<u64>,
 }
 
 impl Snapshot {
     fn empty(keys: &Keys) -> Self {
-        Self { seq: 0, log_seq: 0, values: vec![UNKNOWN; keys.vars.len()], strings: vec![None; keys.strings.len()], revs: vec![0; keys.screens.len()] }
+        Self { seq: 0, log_seq: 0, values: vec![UNKNOWN; keys.vars.len()], strings: vec![None; keys.strings.len()], revs: vec![0; keys.screens.len()], log_revs: vec![0; keys.screens.len()] }
     }
 }
 
@@ -650,7 +669,8 @@ impl Publisher {
             self.hub.note_ready(&resolved);
             return false;
         }
-        let next = Arc::new(Snapshot { seq: last.seq + 1, log_seq, values, strings, revs });
+        let log_revs = if log_seq == last.log_seq { last.log_revs.clone() } else { keys.screens.iter().map(|s| self.hub.log.relevant_seq(&own_dom_topic(&s.display))).collect() };
+        let next = Arc::new(Snapshot { seq: last.seq + 1, log_seq, values, strings, revs, log_revs });
         self.hub.published.store(next.seq, Ordering::Release);
         *self.hub.current.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
         self.last = next;
@@ -713,7 +733,7 @@ impl LiveFeed {
     fn event_revision_of(&mut self, screen: &str) -> u64 {
         self.refresh();
         let Some(i) = self.hub.keys.screen(screen) else { return 0 };
-        self.snap.revs[i] + self.snap.log_seq
+        self.snap.revs[i] + self.snap.log_revs[i]
     }
 
     /// Moves when an input changed and at least once every redraw period.
@@ -1251,6 +1271,26 @@ mod tests {
 
     fn leaked_log() -> &'static InputLog {
         Box::leak(Box::new(InputLog::new()))
+    }
+
+    #[test]
+    fn another_screens_page_does_not_redraw_a_screen() {
+        let log = leaked_log();
+        let hub = Hub::with_log(&[("SCREEN_DU_PFDL", "pfd-1".to_string()), ("SCREEN_EFB", "efbx".to_string())], log);
+        let mut store = Store::default();
+        let mut publisher = hub.publisher();
+        let mut feed = hub.feed();
+        publisher.publish(&mut store, 0.0);
+        let (pfd, efb) = (feed.event_revision_of("SCREEN_DU_PFDL"), feed.event_revision_of("SCREEN_EFB"));
+        log.set_bus_string("a380.efb.dom", "<body></body>".to_string());
+        publisher.publish(&mut store, 16.0);
+        assert_eq!(feed.event_revision_of("SCREEN_DU_PFDL"), pfd, "the EFB's page left the PFD alone");
+        assert_ne!(feed.event_revision_of("SCREEN_EFB"), efb, "the EFB's page redraws the EFB");
+        let efb = feed.event_revision_of("SCREEN_EFB");
+        log.set_bus("a380.some.topic", "1".to_string());
+        publisher.publish(&mut store, 32.0);
+        assert_ne!(feed.event_revision_of("SCREEN_DU_PFDL"), pfd, "a shared topic still reaches every screen");
+        assert_ne!(feed.event_revision_of("SCREEN_EFB"), efb);
     }
 
     fn live_path(display: &str, label: &str, state: &Value) -> Vec<String> {

@@ -452,7 +452,7 @@ fn native_route() -> Option<NativeRoute> {
 
 #[cfg(feature = "native-displays")]
 fn native_route_for(source: crate::native_displays::screen::Native) -> NativeRoute {
-    let screens = SCREENS.iter().map(|def| source.slot_of(def.id).map(|slot| NativeScreen { slot, gpu: gl::BridgeGpu::default(), size: (0, 0), uploaded: 0, last_upload_at: None, uploads: 0, upload_bytes: 0, reported: (0, 0, 0) })).collect();
+    let screens = SCREENS.iter().map(|def| source.slot_of(def.id).map(|slot| NativeScreen { slot, gpu: if def.id == crate::xphfbw_bridge_views::EFB_SCREEN { gl::BridgeGpu::default() } else { gl::BridgeGpu::single_level() }, size: (0, 0), uploaded: 0, last_upload_at: None, uploads: 0, upload_bytes: 0, reported: (0, 0, 0) })).collect();
     let now = std::time::Instant::now();
     NativeRoute { source, inline: None, screens, reported_at: now, paint_off: 0, black: gl::BridgeGpu::default(), cost_frames: 0, cost_at: now }
 }

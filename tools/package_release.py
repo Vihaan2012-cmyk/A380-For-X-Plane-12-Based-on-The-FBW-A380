@@ -259,6 +259,7 @@ def main() -> None:
     ap.add_argument("--patch-from")
     ap.add_argument("--installer", type=Path, default=DEFAULT_INSTALLER)
     ap.add_argument("--texture-pack", action="append", default=[], metavar="SIZE=DIR")
+    ap.add_argument("--pack", action="append", default=[], metavar="COMPONENT=DIR", help="a build pack: normals-4k, cockpit-full or cabin-full")
     ap.add_argument("--sound-pack", type=Path, default=DEFAULT_SOUND_PACK)
     ap.add_argument("--xp11", action="store_true", help="package the X-Plane 11 aircraft as its own chain in the same release")
     ap.add_argument("--xp12-root", type=Path, default=DEFAULT_AIRCRAFT.parent.parent, help="X-Plane 12 whose A330 the XP11 .acf patch refers to")
@@ -347,8 +348,8 @@ def main() -> None:
     files = list(aircraft_files)
     exe = a.converter / "msfs2xp-aircraft.exe"
     if a.xp11:
-        if a.texture_pack:
-            raise SystemExit("the X-Plane 11 aircraft takes no texture packs")
+        if a.texture_pack or a.pack:
+            raise SystemExit("the X-Plane 11 aircraft takes no texture or build packs")
     elif exe.is_file():
         conv = out_dir / "converter.zip"
         lz.write_zip(conv, [(f, f.name) for f in sorted(a.converter.iterdir()) if f.is_file()])
@@ -356,8 +357,9 @@ def main() -> None:
         print(f"converter: {conv.stat().st_size / 1e6:.1f} MB from {a.converter}")
     else:
         print(f"converter: none ({exe} not found)")
-    for spec in a.texture_pack:
-        label, folder = spec.split("=", 1)
+    specs = [(f"textures-{s.split('=', 1)[0]}", s.split("=", 1)[1]) for s in a.texture_pack]
+    specs += [(s.split("=", 1)[0], s.split("=", 1)[1]) for s in a.pack]
+    for component, folder in specs:
         folder = Path(folder)
         pack_parts: list[Path] = []
         pz, psize = None, 0
@@ -367,14 +369,14 @@ def main() -> None:
             if pz is None or (psize > 0 and psize + packed > PART_LIMIT):
                 if pz is not None:
                     pz.close()
-                pack_parts.append(out_dir / f"fbw-a380x-xp-{a.version}-textures-{label}-part{len(pack_parts) + 1}.zip")
+                pack_parts.append(out_dir / f"fbw-a380x-xp-{a.version}-{component}-part{len(pack_parts) + 1}.zip")
                 pz, psize = zipfile.ZipFile(pack_parts[-1], "w"), 0
             lz.write_entry(pz, path.relative_to(folder).as_posix(), result, path)
             psize += packed
         if pz is not None:
             pz.close()
-        files += [{"name": p.name, "size": p.stat().st_size, "sha256": sha256(p), "component": f"textures-{label}"} for p in pack_parts]
-        print(f"textures-{label}: {len(pack_parts)} parts, {sum(p.stat().st_size for p in pack_parts) / 1e6:.1f} MB from {folder}")
+        files += [{"name": p.name, "size": p.stat().st_size, "sha256": sha256(p), "component": component} for p in pack_parts]
+        print(f"{component}: {len(pack_parts)} parts, {sum(p.stat().st_size for p in pack_parts) / 1e6:.1f} MB from {folder}")
     chain.append({"version": a.version, "kind": kind, "files": aircraft_files, "deleted": deleted})
     manifest = {"version": a.version, "kind": kind, "notes": a.notes, "files": files, "deleted": deleted, "chain": chain}
     if a.patch_from:

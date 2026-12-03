@@ -1,0 +1,95 @@
+name: Installer
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: windows-x64
+          - os: ubuntu-22.04
+            name: linux-x64
+          - os: macos-15
+            name: macos
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: installer/native
+    steps:
+      # Only the installer: FlyByWire's model paths are too long for a Windows checkout.
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: /installer/
+          sparse-checkout-cone-mode: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.os == 'macos-15' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - name: Linux libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev
+
+      - name: Build (Windows, Linux)
+        if: runner.os != 'macOS'
+        run: |
+          cargo build --release
+          mkdir -p ../../dist-installer
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp ../../target/release/A380-for-X-Plane-Installer.exe "../../dist-installer/A380-for-X-Plane-Installer-${{ matrix.name }}.exe"
+            version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+            printf '{"version": "%s"}' "$version" > ../../dist-installer/installer.json
+          else
+            cp ../../target/release/A380-for-X-Plane-Installer "../../dist-installer/A380-for-X-Plane-Installer-${{ matrix.name }}"
+          fi
+        env:
+          CARGO_TARGET_DIR: ../../target
+
+      - name: Build (macOS universal .app)
+        if: runner.os == 'macOS'
+        run: |
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+          app="../../dist-installer/A380 for X-Plane Installer.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          lipo -create ../../target/aarch64-apple-darwin/release/A380-for-X-Plane-Installer ../../target/x86_64-apple-darwin/release/A380-for-X-Plane-Installer -output "$app/Contents/MacOS/A380-for-X-Plane-Installer"
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          cat > "$app/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+          <key>CFBundleName</key><string>A380 for X-Plane Installer</string>
+          <key>CFBundleIdentifier</key><string>io.github.a380-for-xplane.installer</string>
+          <key>CFBundleExecutable</key><string>A380-for-X-Plane-Installer</string>
+          <key>CFBundleShortVersionString</key><string>$version</string>
+          <key>CFBundlePackageType</key><string>APPL</string>
+          <key>LSMinimumSystemVersion</key><string>11.0</string>
+          <key>NSHighResolutionCapable</key><true/>
+          </dict></plist>
+          EOF
+          codesign --force --deep --sign - "$app"
+          cd ../../dist-installer && ditto -c -k --keepParent "A380 for X-Plane Installer.app" "A380-for-X-Plane-Installer-${{ matrix.name }}.zip" && rm -rf "A380 for X-Plane Installer.app"
+        env:
+          CARGO_TARGET_DIR: ../../target
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-${{ matrix.name }}
+          path: dist-installer/*
+
+      - name: Attach to the release
+        if: github.event_name == 'release'
+        working-directory: .
+        run: gh release upload "${{ github.event.release.tag_name }}" dist-installer/* --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}

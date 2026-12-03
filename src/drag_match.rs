@@ -39,6 +39,10 @@ const CAP_OF_WEIGHT: f64 = 0.05;
 /// Below this share of the target the inferred X-Plane drag is not a drag
 /// shortfall but a bad sample (an A380 never flies on a tenth of its drag).
 const PLAUSIBLE_OF_TARGET: f64 = 0.1;
+/// X-Plane's clean cruise drag reads 10-20% above the polar (tester logs, L/D 15-16 against 17.4-18.7); at most this share of it is taken off.
+const MAX_REDUCTION_OF_MEASURED: f64 = 0.25;
+/// Excess drag is only removed clean and fast, where the polar comes from ADS-B cruise data.
+const REDUCE_ABOVE_MACH: f64 = 0.5;
 
 pub fn target_cd(cl: f64, mach: f64, flap: f64, gear: f64) -> f64 {
     let flap_deg = flap.clamp(0.0, 1.0) * FLAP_FULL_DEG;
@@ -83,10 +87,12 @@ impl Controller {
             let cl = s.nz * weight / (s.q_pa * WING_AREA_M2);
             let target = s.q_pa * WING_AREA_M2 * target_cd(cl, s.mach, s.flap, s.gear);
             self.last = Some((s.nz * weight, measured, target));
+            let clean = s.flap < 0.01 && s.slat < 0.01 && s.gear < 0.01 && s.mach > REDUCE_ABOVE_MACH;
+            let floor = if clean { -(MAX_REDUCTION_OF_MEASURED * measured).min(CAP_OF_WEIGHT * weight) } else { 0.0 };
             if measured < PLAUSIBLE_OF_TARGET * target {
                 0.0
             } else {
-                (target - measured).clamp(0.0, CAP_OF_WEIGHT * weight)
+                (target - measured).clamp(floor, CAP_OF_WEIGHT * weight)
             }
         } else {
             0.0
@@ -174,7 +180,7 @@ impl DragMatch {
             self.log_s = 0.0;
             if let (true, Some((lift, measured, target))) = (s.airborne, self.controller.last.take()) {
                 crate::log(&format!(
-                    "drag match: L/D X-Plane {:.1}, flown {:.1}, target {:.1} (alpha {:.1}, flap {:.2} slat {:.2} gear {:.2} M{:.2}), adding {:.0} kN",
+                    "drag match: L/D X-Plane {:.1}, flown {:.1}, target {:.1} (alpha {:.1}, flap {:.2} slat {:.2} gear {:.2} M{:.2}), adding {:+.0} kN",
                     lift / measured.max(1.0),
                     lift / (measured + drag).max(1.0),
                     lift / target.max(1.0),
@@ -187,7 +193,7 @@ impl DragMatch {
                 ));
             }
         }
-        if drag > 0.0 {
+        if drag != 0.0 {
             if let Some(d) = self.refs.faxil {
                 xplm.set_f(d, (r(Some(d)) + drag) as f32);
             }
@@ -255,6 +261,30 @@ mod tests {
         let (s, target) = cruise();
         let applied = fly_at(&mut Controller::default(), s, target - 40_000.0, 0.0, 600);
         assert!((applied - 40_000.0).abs() < 2_000.0, "{:.1} kN added for a 40 kN shortfall", applied / 1000.0);
+    }
+
+    #[test]
+    fn excess_clean_cruise_drag_is_taken_off_down_to_the_polar() {
+        let (s, target) = cruise();
+        let applied = fly_at(&mut Controller::default(), s, target * 1.15, 0.0, 600);
+        assert!((applied + target * 0.15).abs() < 2_000.0, "{:.1} kN for a {:.1} kN excess", applied / 1000.0, target * 0.15 / 1000.0);
+    }
+
+    #[test]
+    fn at_most_a_quarter_of_xplanes_drag_is_taken_off() {
+        let (s, target) = cruise();
+        let measured = target * 2.0;
+        let applied = fly_at(&mut Controller::default(), s, measured, 0.0, 600);
+        assert!((applied + MAX_REDUCTION_OF_MEASURED * measured).abs() < 2_000.0, "{:.1} kN off a {:.1} kN drag", applied / 1000.0, measured / 1000.0);
+    }
+
+    #[test]
+    fn excess_drag_with_flaps_gear_or_slow_is_left_alone() {
+        let (s, target) = cruise();
+        for base in [Sample { flap: 0.4, slat: 0.2, ..s }, Sample { gear: 1.0, ..s }, Sample { mach: 0.33, ..s }] {
+            let applied = fly_at(&mut Controller::default(), base, target * 1.3, 0.0, 600);
+            assert!(applied > -1.0, "{:.1} kN taken off at flap {} gear {} M{}", applied / 1000.0, base.flap, base.gear, base.mach);
+        }
     }
 
     #[test]

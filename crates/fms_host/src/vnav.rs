@@ -409,11 +409,12 @@ impl VnavHost {
                 sink.set("A32NX_PFD_UPPER_SPEED_MARGIN", o.pfd_upper_speed_margin);
                 sink.set_bool("A32NX_PFD_MSG_TD_REACHED", o.pfd_msg_td_reached);
                 if descending {
-                    if let Some(v) = o.speeds_managed_athr {
+                    // A NaN speed reaches the autothrust as 0 kt and the autopilot pitches up to slow down (#78).
+                    if let Some(v) = o.speeds_managed_athr.filter(|v| v.is_finite()) {
                         sink.set("A32NX_SPEEDS_MANAGED_ATHR", v);
                         self.athr_speed_published = true;
                     }
-                    if let Some(v) = self.driver.out.speeds_managed_pfd.or(o.speeds_managed_pfd) {
+                    if let Some(v) = self.driver.out.speeds_managed_pfd.or(o.speeds_managed_pfd).filter(|v| v.is_finite()) {
                         sink.set("A32NX_SPEEDS_MANAGED_PFD", v);
                     }
                 }
