@@ -1,4 +1,5 @@
 """Restore full-detail geometry into reduced OBJs by position, keeping every other line: restore_full.py <installed> <full> <out> [--tol M] [--report F]."""
+import collections
 import json
 import os
 import re
@@ -99,6 +100,56 @@ def assign(full_tris, targets, tol, k=12):
     return best, best_d
 
 
+def parent_blocks(full_tris, full_block, targets, target_block):
+    """The full block each reduced block was cut from, as {reduced block id: full block id}.
+
+    objdecimate keeps every vertex it does not drop exactly as it was, and region_split.py, unshare.py and
+    decalbake's glow split move none either, so the corners of a reduced block are corners of the full block
+    it came from. A position two touching parts share counts for both: the block most corners come from wins."""
+    pos = np.round(np.concatenate([full_tris, targets]).reshape(-1, 3) * 1e5).astype(np.int64)
+    _, at = np.unique(pos, axis=0, return_inverse=True)
+    at = at.reshape(-1)
+    n = len(full_tris) * 3
+    blocks_at = collections.defaultdict(list)
+    for p, b in np.unique(np.stack([at[:n], np.repeat(full_block, 3)], 1), axis=0):
+        blocks_at[p].append(b)
+    votes = collections.defaultdict(collections.Counter)
+    for p, b in np.unique(np.stack([at[n:], np.repeat(target_block, 3)], 1), axis=0):
+        for f in blocks_at.get(p, ()):
+            votes[b][f] += 1
+    return {b: c.most_common(1)[0][0] for b, c in votes.items()}
+
+
+def assign_by_parent(full_tris, full_block, targets, target_block, tol):
+    """assign(), but a full triangle may only go to a reduced block cut from its own full block.
+
+    By position alone, a triangle went to whichever reduced block lay nearest, animated or not: on the
+    keyboard (a380_cockpit_033) the sides of a key went to the frame or to the next key and moved with
+    them. Full blocks no reduced block came from keep the old unrestricted match; they are counted."""
+    parent = parent_blocks(full_tris, full_block, targets, target_block)
+    target_parent = np.array([parent.get(b, -1) for b in target_block])
+    order = np.argsort(target_parent, kind='stable')
+    ids, starts, counts = np.unique(target_parent[order], return_index=True, return_counts=True)
+    children = {f: order[s:s + c] for f, s, c in zip(ids, starts, counts) if f >= 0}
+    owner = np.full(len(full_tris), -1)
+    dist = np.full(len(full_tris), np.inf)
+    orphan = np.ones(len(full_tris), dtype=bool)
+    f_order = np.argsort(full_block, kind='stable')
+    f_ids, f_starts, f_counts = np.unique(full_block[f_order], return_index=True, return_counts=True)
+    for f, s, c in zip(f_ids, f_starts, f_counts):
+        cand = children.get(f)
+        if cand is None:
+            continue
+        mine = f_order[s:s + c]
+        o, d = assign(full_tris[mine], targets[cand], tol)
+        owner[mine] = np.where(o >= 0, cand[np.maximum(o, 0)], -1)
+        dist[mine] = d
+        orphan[mine] = False
+    if orphan.any():
+        owner[orphan], dist[orphan] = assign(full_tris[orphan], targets, tol)
+    return owner, dist, int(orphan.sum())
+
+
 def write(obj, out_path, new_vt, new_idx, new_tris):
     with open(out_path, 'w', encoding='utf-8', newline='\n') as f:
         for h in obj.head:
@@ -126,15 +177,19 @@ def restore(installed, full, sinks, tol):
     if not tgt_pos:
         return {}, None
     targets = np.concatenate(tgt_pos)
-    f_tris, f_vts = [], []
+    f_tris, f_block = [], []
     for o in full:
         for _, off, cnt in o.blocks():
             tri = o.idx[off:off + cnt].reshape(-1, 3)
+            f_block.extend([len(f_tris)] * len(tri))
             f_tris.append(o.vt[tri])
     if not f_tris:
         return {}, None
     full_tris = np.concatenate(f_tris)
-    owner, dist = assign(full_tris[:, :, :3], targets, tol)
+    # Each full triangle stays with the reduced blocks cut from its own full block (see assign_by_parent).
+    tgt_id = {b: i for i, b in enumerate(dict.fromkeys(tgt_block))}
+    owner, dist, orphans = assign_by_parent(full_tris[:, :, :3], np.array(f_block), targets,
+                                            np.array([tgt_id[b] for b in tgt_block]), tol)
     per_block = {}
     for t, own in enumerate(owner):
         if own >= 0:
@@ -160,8 +215,8 @@ def restore(installed, full, sinks, tol):
         out[o.path] = (np.array(vts), idx, tris)
     sink_count = sum(1 for t, own in enumerate(owner) if own >= 0 and tgt_block[own][0] >= len(installed))
     stats = dict(texture=installed[0].texture, full=len(full_tris), matched=int((owner >= 0).sum()), sinked=sink_count,
-                 unmatched=int((owner < 0).sum()), before=before, after=after, restored_blocks=restored_blocks, kept_blocks=kept_blocks,
-                 median_mm=float(np.median(dist[owner >= 0]) * 1000) if (owner >= 0).any() else None)
+                 unmatched=int((owner < 0).sum()), orphans=orphans, before=before, after=after, restored_blocks=restored_blocks,
+                 kept_blocks=kept_blocks, median_mm=float(np.median(dist[owner >= 0]) * 1000) if (owner >= 0).any() else None)
     return out, stats
 
 
