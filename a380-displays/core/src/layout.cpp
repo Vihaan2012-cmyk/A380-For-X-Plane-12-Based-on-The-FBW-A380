@@ -14,7 +14,8 @@
 namespace a380::layout {
 
 namespace {
-float g_zoom = 1.5f;
+// Per thread, like the font caches below: the plugin lays pages out on several render threads at once.
+thread_local float g_zoom = 1.5f;
 constexpr int kHuge = 64 * 200000;
 constexpr int kNA = INT_MIN;
 
@@ -376,7 +377,19 @@ struct AbsEntry {
     int sx, sy;
 };
 
-std::vector<AbsEntry>* g_abs = nullptr;
+// The absolutely positioned boxes found by the layout running on this thread. Per thread: when it was
+// shared, two render threads laying pages out at once pushed into the same list. Both grew it and freed
+// the same buffer (AddressSanitizer: double free in layout_flex), and each could place boxes of the
+// other thread's tree.
+thread_local std::vector<AbsEntry>* g_abs = nullptr;
+
+// Points g_abs at one layout's list and clears it however that layout ends.
+struct AbsScope {
+    explicit AbsScope(std::vector<AbsEntry>& list) { g_abs = &list; }
+    ~AbsScope() { g_abs = nullptr; }
+    AbsScope(const AbsScope&) = delete;
+    AbsScope& operator=(const AbsScope&) = delete;
+};
 
 void layout_node(Node& n, const Cons& c);
 int max_content(Node& n);
@@ -1956,7 +1969,7 @@ void run_layout(Tree& t, float vw, float vh) {
     Node& root = *t.root;
     prepare(root);
     std::vector<AbsEntry> abs;
-    g_abs = &abs;
+    AbsScope abs_scope(abs);
     Cons c;
     c.fw = to_lu(vw);
     c.fh = to_lu(vh);
