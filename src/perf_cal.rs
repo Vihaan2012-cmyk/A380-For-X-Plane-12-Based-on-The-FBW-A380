@@ -210,7 +210,10 @@ impl PerfCal {
                 right_brake: f("sim/cockpit2/controls/right_brake_ratio"),
             },
             tla: [1, 2, 3, 4].map(|n| vars.get(format!("AUTOTHRUST_TLA:{n}"))),
-            flex: vars.get_unprefixed("AIRLINER_TO_FLEX_TEMP".into()),
+            // The FMS writes `A32NX_AIRLINER_TO_FLEX_TEMP` (native_fms_shadow.rs);
+            // FADEC and PRIM read that same named variable. The unprefixed
+            // simulator variable read here before was written by no one.
+            flex: vars.get("AIRLINER_TO_FLEX_TEMP".into()),
             rating: vars.get("A380X_ENGINE_RATING_TO_KN".into()),
             flaps: vars.get("FLAPS_HANDLE_INDEX".into()),
             takeoff: Takeoff::default(),
@@ -350,5 +353,16 @@ mod tests {
         let roll = model_roll_m(500_000.0, 0.081, &a, 356.81, 15.0, 1.0, 165.0 * KT, 0.0);
         assert!((1800.0..3200.0).contains(&roll), "TOGA roll at 500 t {roll:.0} m");
         assert!(model_brake_decel(400_000.0, 1.225, 0.0) > 3.6);
+    }
+
+    #[test]
+    fn the_flex_temperature_is_read_where_the_fms_writes_it() {
+        let xplm: &'static Xplm = Box::leak(Box::new(Xplm::dummy()));
+        let mut vars = Vars::new(xplm);
+        let cal = PerfCal::new(&mut vars, xplm);
+        // As native_fms_shadow.rs writes the FMS outputs.
+        let written = vars.add("A32NX_AIRLINER_TO_FLEX_TEMP".to_string(), crate::NAMED);
+        vars.write(&written, 50.);
+        assert_eq!(vars.read(&cal.flex), 50.);
     }
 }
