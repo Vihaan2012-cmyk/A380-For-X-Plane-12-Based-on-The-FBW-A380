@@ -529,7 +529,7 @@ pub fn throttle_content(m: &ThrottleModel) -> Node {
             continue;
         }
         let det = d.detents.get(i).cloned().unwrap_or_default();
-        let numi = |v: f64, min: &str, max: &str, act: String| Node::new("input").attr("type", "number").attr("step", "0.01").attr("min", min).attr("max", max).value(&js_fixed(v, 3)).act(&act);
+        let numi = |v: f64, min: &str, max: &str, act: String| Node::new("input").attr("type", "number").attr("step", "0.01").attr("min", min).attr("max", max).value(&js_fixed(v, 3)).act(&format!("focus:{act}"));
         rows = rows.child(
             el("div", "ef-row ef-detent")
                 .child(span("label", name))
@@ -543,8 +543,8 @@ pub fn throttle_content(m: &ThrottleModel) -> Node {
         el("div", "box ef-box")
             .child(label("section-title", "Throttle calibration"))
             .child(label("label dim", "Move the lever to each detent and press Set from throttle, then Save and apply. Values are the axis position from -1 to 1 and the width of the detent either side."))
-            .child(el("label", "row").child(checkbox(None, d.enabled, "thr:enabled")).child(span("label", "Use this calibration")))
-            .child(el("label", "row").child(checkbox(None, d.reverse_on_axis, "thr:reverse")).child(span("label", "Reverser on axis")))
+            .child(el("label", "row").act("thr:enabled").child(checkbox(None, d.enabled, "thr:enabled")).child(span("label", "Use this calibration")))
+            .child(el("label", "row").act("thr:reverse").child(checkbox(None, d.reverse_on_axis, "thr:reverse")).child(span("label", "Reverser on axis")))
             .child(label("ef-live", &live))
             .child(el("div", "ef-axis").child(el("div", "ef-axis-mark").style(&left)))
             .child(rows)

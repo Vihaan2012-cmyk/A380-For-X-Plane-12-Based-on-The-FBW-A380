@@ -9,6 +9,7 @@ pub mod engine;
 pub mod ground_eng;
 pub mod hit;
 pub mod pdf;
+pub mod chart;
 pub mod scroll;
 pub mod style;
 pub mod text;

@@ -135,6 +135,17 @@ pub enum Field {
     FailSearch,
     /// A Performance page input, `to:icao`.
     Perf(String),
+    /// A throttle detent number, `center:2`.
+    Throttle(String),
+    AtcSearch,
+    DiagNote,
+    FsPick,
+    FsValue,
+    MaintFilter,
+    /// The MEL search box of one defect.
+    MelQuery(String),
+    DocsQuery,
+    ChartsIcao,
 }
 
 impl Field {
@@ -145,8 +156,17 @@ impl Field {
             "saves-name" => Field::SavesName,
             "modal" => Field::Modal,
             "fail-search" => Field::FailSearch,
+            "atc-search" => Field::AtcSearch,
+            "diag-note" => Field::DiagNote,
+            "fs-pick" => Field::FsPick,
+            "fs-value" => Field::FsValue,
+            "maint-filter" => Field::MaintFilter,
+            "docs-q" => Field::DocsQuery,
+            "charts-icao" => Field::ChartsIcao,
+            _ if s.starts_with("mel-q:") => Field::MelQuery(s[6..].to_string()),
             _ if s.starts_with("payload/") || s.starts_with("refuel/") => Field::Efb(s.to_string()),
             _ if s.starts_with("pc:") => Field::Perf(s[3..].to_string()),
+            _ if s.starts_with("thr:") => Field::Throttle(s[4..].to_string()),
             _ => Field::Setting(s.strip_prefix("set:")?.to_string()),
         })
     }
@@ -172,8 +192,13 @@ enum Gesture {
     Scroll(String),
     Range(String, usize),
     Pad(usize),
+    Pan(f64, f64),
 }
 
+/// What FROM AIRCRAFT reads on the Performance page.
+pub const PERF_VARS: &[&str] = &["A32NX_AIRFRAME_GW", "A32NX_AIRFRAME_GW_CG_PERCENT_MAC", "AMBIENT TEMPERATURE", "SEA LEVEL PRESSURE", "AMBIENT WIND DIRECTION", "AMBIENT WIND VELOCITY"];
+/// What the ATC page reads: the aircraft position and COM 1.
+pub const ATC_VARS: &[&str] = &["PLANE LATITUDE", "PLANE LONGITUDE", "COM ACTIVE FREQUENCY:1", "COM STANDBY FREQUENCY:1"];
 pub const PB_VARS: &[&str] = &["PLANE HEADING DEGREES TRUE", "PLANE LATITUDE", "PLANE LONGITUDE", "GROUND VELOCITY", "PUSHBACK ATTACHED", "A32NX_PARK_BRAKE_LEVER_POS"];
 
 #[derive(Clone, Debug)]
@@ -248,6 +273,26 @@ pub struct Efb<B: Backend> {
     fp_state: String,
     ofp: Option<Value>,
     fp_pending: Option<String>,
+    /// FROM METAR: the side (`to`/`ldg`), the airport and the METAR url being fetched.
+    metar_pending: Option<(String, String, String)>,
+    pub perf_vars: HashMap<String, f64>,
+    /// The Throttle page: the draft calibration and the levers as the plugin last read them.
+    thr: Option<efb_pages::misc::ThrottleModel>,
+    thr_at: f64,
+    /// The Cargo page: special loads picked and what they last added to each hold's target.
+    cargo: efb_pages::ops::CargoView,
+    cargo_added: BTreeMap<String, f64>,
+    /// The ATC page: the station list, the request in flight and the vars the host feeds it.
+    atc: efb_pages::ops::AtcView,
+    atc_rx: Option<std::sync::mpsc::Receiver<(u16, String)>>,
+    pub atc_vars: HashMap<String, f64>,
+    atc_tried_ms: f64,
+    /// The Status page's update line and the GitHub release list being fetched.
+    update: String,
+    update_pending: Option<String>,
+    /// The Diagnostics page as the plugin's capture last reported it.
+    diag: efb_pages::misc::DiagStatus,
+    diag_at: f64,
     saves: Option<Value>,
     saves_name: String,
     modal: Option<Modal>,
@@ -273,6 +318,23 @@ pub struct Efb<B: Backend> {
     fail_view: efb_pages::failures::FailuresView,
     pub(super) perf: efb_pages::perf::PerfView,
     cb_view: efb_pages::maint::ListView,
+    /// MEL & Maintenance: the section and filter, the MEL chapters fetched so far and each defect's MEL search.
+    maint_view: efb_pages::maint::ListView,
+    mel_items: BTreeMap<String, Vec<Value>>,
+    mel_search: BTreeMap<String, efb_pages::maint::DefectSearch>,
+    /// Checklists the first officer is reading (challenge or response) and the ones he runs himself.
+    fo_lists: HashMap<String, (std::collections::BTreeSet<usize>, Option<usize>)>,
+    fo_solo: HashMap<String, f64>,
+    /// The Charts page and the chart list being fetched off the flight loop.
+    pub charts: efb_pages::misc::ChartsModel,
+    charts_rx: Option<std::sync::mpsc::Receiver<Value>>,
+    /// The chart sheet on show and the one being drawn, each by its key, and the viewer's page, zoom, pan and stage size.
+    chart_sheet: Option<(String, Result<super::chart::Sheet, String>)>,
+    chart_job: Option<(String, std::sync::mpsc::Receiver<Result<super::chart::Sheet, String>>)>,
+    chart_page: usize,
+    chart_zoom: f64,
+    chart_pan: (f64, f64),
+    chart_stage_seen: (f64, f64),
     comp_view: efb_pages::maint::ListView,
     study_view: efb_pages::study::StudyView,
     pub study_vars: efb_pages::jv::Vars,
@@ -334,6 +396,33 @@ impl<B: Backend> Efb<B> {
             fp_state: String::new(),
             ofp: None,
             fp_pending: None,
+            metar_pending: None,
+            perf_vars: HashMap::new(),
+            thr: None,
+            thr_at: f64::NEG_INFINITY,
+            cargo: Default::default(),
+            cargo_added: BTreeMap::new(),
+            atc: Default::default(),
+            atc_rx: None,
+            atc_vars: HashMap::new(),
+            atc_tried_ms: f64::NEG_INFINITY,
+            update: String::new(),
+            update_pending: None,
+            diag: Default::default(),
+            diag_at: f64::NEG_INFINITY,
+            maint_view: Default::default(),
+            mel_items: BTreeMap::new(),
+            mel_search: BTreeMap::new(),
+            fo_lists: HashMap::new(),
+            fo_solo: HashMap::new(),
+            charts: Default::default(),
+            charts_rx: None,
+            chart_sheet: None,
+            chart_job: None,
+            chart_page: 0,
+            chart_zoom: 1.0,
+            chart_pan: (0.0, 0.0),
+            chart_stage_seen: (0.0, 0.0),
             saves: None,
             saves_name: String::new(),
             modal: None,
@@ -462,6 +551,39 @@ impl<B: Backend> Efb<B> {
                 self.fp_loaded(status, &body);
             }
         }
+        if self.tab == "atc" {
+            self.atc_tick();
+        }
+        self.fo_solo_tick(now_ms);
+        if let Some(rx) = &self.charts_rx {
+            if let Ok(v) = rx.try_recv() {
+                self.charts_rx = None;
+                self.charts_loaded(v);
+            }
+        }
+        if self.tab == "charts" {
+            self.chart_tick();
+        }
+        if self.tab == "diagnostics" && now_ms - self.diag_at >= 2000.0 {
+            self.diag_at = now_ms;
+            self.diag_refresh();
+        }
+        if let Some(url) = self.update_pending.clone() {
+            if let Some((status, body)) = self.backend.fetch(&url) {
+                self.update_pending = None;
+                self.update_done(status, &body);
+            }
+        }
+        if self.tab == "throttle" && now_ms - self.thr_at >= 200.0 {
+            self.thr_at = now_ms;
+            self.thr_poll();
+        }
+        if let Some((kind, icao, url)) = self.metar_pending.clone() {
+            if let Some((status, body)) = self.backend.fetch(&url) {
+                self.metar_pending = None;
+                self.perf_metar_loaded(&kind, &icao, status, &body);
+            }
+        }
         if self.chrono.0 {
             self.dirty = true;
         }
@@ -561,6 +683,15 @@ impl<B: Backend> Efb<B> {
     /// The display's laid-out boxes for the current document, element order.
     pub fn set_boxes(&mut self, boxes: Vec<Rect>) {
         self.boxes = boxes;
+        if self.tab == "charts" {
+            if let Some(r) = self.anchor_of("chart:pan") {
+                if (r.w, r.h) != self.chart_stage_seen {
+                    self.chart_stage_seen = (r.w, r.h);
+                    self.chart_clamp();
+                    self.dirty = true;
+                }
+            }
+        }
         let nodes = self.nodes().to_vec();
         for (i, n) in nodes.iter().enumerate() {
             if let Some(id) = &n.scroller {
@@ -601,6 +732,7 @@ impl<B: Backend> Efb<B> {
                 let gesture = match &act {
                     Some((i, a)) if a.starts_with("range:") => Gesture::Range(a["range:".len()..].to_string(), *i),
                     Some((i, a)) if a == "pb:pad" => Gesture::Pad(*i),
+                    Some((_, a)) if a == "chart:pan" => Gesture::Pan(x, y),
                     _ => Gesture::Press,
                 };
                 let mut track = Tracker::default();
@@ -619,6 +751,12 @@ impl<B: Backend> Efb<B> {
                 match p.gesture.clone() {
                     Gesture::Range(key, i) => self.range_to(&key, i, x, false),
                     Gesture::Pad(i) => self.pad_to(i, x, y),
+                    Gesture::Pan(lx, ly) => {
+                        self.chart_pan = (self.chart_pan.0 + x - lx, self.chart_pan.1 + y - ly);
+                        self.chart_clamp();
+                        self.dirty = true;
+                        p.gesture = Gesture::Pan(x, y);
+                    }
                     Gesture::Scroll(id) => {
                         if self.scrolls.by(&id, p.last_y - y) {
                             self.scrolled_away(&id);
@@ -648,6 +786,7 @@ impl<B: Backend> Efb<B> {
                         self.pb_send(0.0, 0.0);
                         self.dirty = true;
                     }
+                    Gesture::Pan(..) => {}
                     Gesture::Scroll(id) => self.scrolls.fling(&id, p.track.velocity()),
                     Gesture::Press => match p.act {
                         Some(a) => self.activate(&a),
@@ -655,6 +794,10 @@ impl<B: Backend> Efb<B> {
                         None => self.tap_nothing(),
                     },
                 }
+                true
+            }
+            4 if self.hit_at(x, y).and_then(|h| h.act).is_some_and(|a| a.1 == "chart:pan") => {
+                self.chart_zoom_to(if button > 0 { self.chart_zoom * 1.1 } else { self.chart_zoom / 1.1 });
                 true
             }
             4 => match self.hit_at(x, y).and_then(|h| h.scroller) {
@@ -1047,6 +1190,15 @@ impl<B: Backend> Efb<B> {
                 if self.focus == Some(Field::Search) {
                     self.search = self.edit.text.clone();
                 }
+                if self.focus == Some(Field::AtcSearch) {
+                    self.atc.search = self.edit.text.clone();
+                }
+                if self.focus == Some(Field::MaintFilter) {
+                    self.maint_view.filter = self.edit.text.clone();
+                }
+                if self.focus == Some(Field::DocsQuery) {
+                    self.docs_state.query = self.edit.text.clone();
+                }
                 self.dirty = true;
             }
             Outcome::Moved => self.dirty = true,
@@ -1073,6 +1225,15 @@ impl<B: Backend> Efb<B> {
             Field::SavesName => self.saves_name.clone(),
             Field::Modal => String::new(),
             Field::FailSearch => self.fail_view.query.clone(),
+            Field::AtcSearch => self.atc.search.clone(),
+            Field::DiagNote => self.diag.note.clone(),
+            Field::FsPick => self.fail_view.schedule.pick.clone(),
+            Field::FsValue => self.fail_view.schedule.value.clone(),
+            Field::MaintFilter => self.maint_view.filter.clone(),
+            Field::DocsQuery => self.docs_state.query.clone(),
+            Field::ChartsIcao => self.charts.icao.clone(),
+            Field::MelQuery(id) => self.mel_search.get(id).map(|d| d.query.clone()).unwrap_or_default(),
+            Field::Throttle(k) => self.thr_detent(k).map(|v| format!("{}", (v * 1000.0).round() / 1000.0)).unwrap_or_default(),
             Field::Perf(k) => k.split_once(':').and_then(|(kind, key)| if kind == "to" { &self.perf.to } else { &self.perf.ldg }.get(key).cloned()).unwrap_or_default(),
             Field::Efb(k) => efb_value(k).filter(|v| v.is_finite()).map(|v| format!("{}", v.round() as i64)).unwrap_or_default(),
         }
@@ -1118,6 +1279,36 @@ impl<B: Backend> Efb<B> {
             Field::SavesName => self.saves_name = t,
             Field::Modal => {}
             Field::FailSearch => self.fail_view.query = t,
+            Field::AtcSearch => self.atc.search = t,
+            Field::DiagNote => self.diag.note = t,
+            Field::FsPick => self.fail_view.schedule.pick = t,
+            Field::FsValue => self.fail_view.schedule.value = t,
+            Field::DocsQuery => self.docs_state.query = t,
+            Field::ChartsIcao => {
+                self.charts.icao = t.trim().to_ascii_uppercase();
+                self.charts_load();
+            }
+            Field::MaintFilter => {
+                self.maint_view.filter = t.clone();
+                if !t.trim().is_empty() && !self.maint_view.section.starts_with("mel:") {
+                    let found = parse_json(&crate::study::web::mel_search_json(&format!("q={}", t.trim().replace('&', " ").replace(' ', "+"))))["items"].as_array().cloned().unwrap_or_default();
+                    self.mel_items.insert("search".into(), found);
+                    self.maint_view.section = "mel-search".into();
+                    self.maint_view.filter.clear();
+                }
+            }
+            Field::MelQuery(id) => {
+                let found = parse_json(&crate::study::web::mel_search_json(&format!("q={}", t.trim().replace('&', " ").replace(' ', "+"))))["items"].as_array().cloned().unwrap_or_default();
+                let d = self.mel_search.entry(id).or_default();
+                d.query = t;
+                d.selected = found.first().and_then(|x| x["id"].as_str()).map(str::to_string);
+                d.results = found;
+            }
+            Field::Throttle(k) => {
+                if let Ok(v) = t.trim().parse::<f64>() {
+                    self.thr_set_detent(&k, v);
+                }
+            }
             Field::Perf(k) => self.perf_set(&k, t.trim().to_uppercase()),
             Field::Efb(k) => {
                 if let Ok(v) = t.trim().parse::<f64>() {
@@ -1227,6 +1418,17 @@ impl<B: Backend> Efb<B> {
                     self.saves_setting(f, json!(v.parse::<f64>().unwrap_or(0.0)));
                 } else if let Some(k) = target.strip_prefix("pc:") {
                     self.perf_set(k, v.to_string());
+                } else if target == "fs:when" {
+                    let s = &mut self.fail_view.schedule;
+                    s.when = v.to_string();
+                    s.value = if v == "phase" { "Cruise".into() } else { String::new() };
+                } else if target == "fs:value" {
+                    self.fail_view.schedule.value = v.to_string();
+                } else if target == "charts:source" {
+                    self.charts.source = v.to_string();
+                    self.charts_load();
+                } else if let Some(id) = target.strip_prefix("mel:pick:") {
+                    self.mel_search.entry(id.to_string()).or_default().selected = Some(v.to_string());
                 }
             }
             "focus" => {
@@ -1253,7 +1455,7 @@ impl<B: Backend> Efb<B> {
                     self.backend.clipboard_set(k);
                 }
             }
-            "app" => {
+            "app" | "action" => {
                 if let Some(m) = self.backend.app_action(arg) {
                     self.show(&m);
                 }
@@ -1277,6 +1479,17 @@ impl<B: Backend> Efb<B> {
             "gs" => self.ground_act(arg),
             "fap" => self.fap_act(arg),
             "fail" => self.fail_act(arg),
+            "fs" => self.fs_act(arg, was_open.as_deref()),
+            "maint" => self.maint_act(arg),
+            "docs" => self.docs_act(arg),
+            "charts" => self.charts_act(arg, was_open.as_deref()),
+            "chart" => self.chart_act(arg),
+            "mel" => self.mel_act(arg, was_open.as_deref()),
+            "thr" => self.thr_act(arg),
+            "cargo" => self.cargo_act(arg),
+            "atc" => self.atc_act(arg),
+            "update" => self.update_check(),
+            "diag" => self.diag_act(arg),
             "cb" => self.cb_act(arg),
             "comp" => self.comp_act(arg),
             "study" => self.study_act(arg),
@@ -1558,6 +1771,16 @@ impl<B: Backend> Efb<B> {
         if tab == "flightplan" && self.fp_user.is_empty() {
             self.fp_user = self.setting("CONFIG_OVERRIDE_SIMBRIEF_USERID");
         }
+        if tab == "status" && self.update.is_empty() {
+            self.update_check();
+        }
+        if tab == "throttle" {
+            self.thr = None;
+            self.thr_at = f64::NEG_INFINITY;
+        }
+        if tab == "performance" && self.perf.to.get("icao").is_none_or(|i| i.is_empty()) && self.ofp.is_some() {
+            self.perf_from_ofp();
+        }
     }
 
     /// How far the scroller holding the failures list is scrolled.
@@ -1596,9 +1819,14 @@ impl<B: Backend> Efb<B> {
             } else {
                 self.perf.calc_ldg = true;
             }
-        } else if arg == "ofp" || arg.starts_with("aircraft:") || arg.starts_with("metar:") {
-            // shortcut: OFP / aircraft / METAR fill not ported yet, type the values in.
-            self.show("Not available yet: type the values in");
+        } else if arg == "ofp" {
+            if !self.perf_from_ofp() {
+                self.show("Load a SimBrief flight plan first");
+            }
+        } else if let Some(kind) = arg.strip_prefix("aircraft:") {
+            self.perf_from_aircraft(kind);
+        } else if let Some(kind) = arg.strip_prefix("metar:") {
+            self.perf_from_metar(kind);
         } else if let Some((k, v)) = arg.split_once('=') {
             self.perf_set(k, v.to_string());
         } else {
@@ -1609,11 +1837,1009 @@ impl<B: Backend> Efb<B> {
         }
     }
 
+    /// `pcFromOfp`: airports, planned runways, weights and the METARs of the loaded OFP.
+    fn perf_from_ofp(&mut self) -> bool {
+        let Some(o) = self.ofp.clone() else { return false };
+        let kg = !o["params"]["units"].as_str().is_some_and(|u| u.eq_ignore_ascii_case("lbs"));
+        let tonnes = |v: &Value| {
+            let n = v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))?;
+            Some(format!("{}", ((if kg { n } else { n * 0.453_592 }) / 100.0).round() / 10.0))
+        };
+        for (kind, side, rwy, weight, metar, wkey) in [("to", "origin", "plan_rwy", "est_tow", "orig_metar", "tow"), ("ldg", "destination", "plan_rwy", "est_ldw", "dest_metar", "lw")] {
+            let icao = o[side]["icao_code"].as_str().unwrap_or("").to_string();
+            if !icao.is_empty() {
+                self.perf_set(&format!("{kind}:icao"), icao);
+            }
+            if let Some(r) = o[side][rwy].as_str().filter(|r| !r.is_empty()) {
+                self.perf_set(&format!("{kind}:rwy"), r.to_string());
+            }
+            if let Some(t) = tonnes(&o["weights"][weight]) {
+                self.perf_set(&format!("{kind}:{wkey}"), t);
+            }
+            let raw = match &o["weather"][metar] {
+                Value::Array(a) => a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "),
+                v => v.as_str().unwrap_or("").to_string(),
+            };
+            for (k, v) in metar_fields(&raw) {
+                self.perf_set(&format!("{kind}:{k}"), v);
+            }
+        }
+        self.show("Filled from the SimBrief OFP");
+        true
+    }
+
+    /// `pcFromAircraft`: gross weight, CG, OAT, QNH and wind as the aircraft has them now.
+    fn perf_from_aircraft(&mut self, kind: &str) {
+        let v = self.perf_vars.clone();
+        let get = |k: &str| v.get(k).copied().filter(|x| x.is_finite());
+        if let Some(gw) = get("A32NX_AIRFRAME_GW").filter(|g| *g > 1000.0) {
+            self.perf_set(&format!("{kind}:{}", if kind == "to" { "tow" } else { "lw" }), format!("{}", (gw / 100.0).round() / 10.0));
+        }
+        if let Some(cg) = get("A32NX_AIRFRAME_GW_CG_PERCENT_MAC").filter(|c| *c > 0.0) {
+            self.perf_set(&format!("{kind}:cg"), format!("{}", (cg * 10.0).round() / 10.0));
+        }
+        if let Some(t) = get("AMBIENT TEMPERATURE") {
+            self.perf_set(&format!("{kind}:oat"), format!("{}", t.round()));
+        }
+        if let Some(q) = get("SEA LEVEL PRESSURE").filter(|q| *q > 800.0) {
+            self.perf_set(&format!("{kind}:qnh"), format!("{}", q.round()));
+        }
+        if let Some(w) = get("AMBIENT WIND VELOCITY") {
+            self.perf_set(&format!("{kind}:wspd"), format!("{}", w.round()));
+            self.perf_set(&format!("{kind}:wdir"), format!("{}", get("AMBIENT WIND DIRECTION").unwrap_or(0.0).round()));
+        }
+        if v.is_empty() {
+            self.show("Aircraft data not available yet");
+        }
+    }
+
+    /// `pcFromMetar`: asks VATSIM for the airport's METAR; [`Self::perf_metar_loaded`] fills it in.
+    fn perf_from_metar(&mut self, kind: &str) {
+        let side = if kind == "to" { &self.perf.to } else { &self.perf.ldg };
+        let icao = side.get("icao").map(|s| s.trim().to_ascii_uppercase()).unwrap_or_default();
+        if icao.len() != 4 {
+            self.show("Enter the airport first");
+            return;
+        }
+        self.show(&format!("Asking for the {icao} METAR\u{2026}"));
+        self.metar_pending = Some((kind.to_string(), icao.clone(), format!("https://metar.vatsim.net/{icao}")));
+    }
+
+    fn perf_metar_loaded(&mut self, kind: &str, icao: &str, status: u16, body: &str) {
+        self.dirty = true;
+        let metar = body.lines().map(str::trim).find(|l| l.starts_with(icao)).unwrap_or("").to_string();
+        if status != 200 || metar.is_empty() {
+            self.show(&format!("No METAR for {icao}"));
+            return;
+        }
+        for (k, v) in metar_fields(&metar) {
+            self.perf_set(&format!("{kind}:{k}"), v);
+        }
+        let wet = metar_wet(&metar);
+        let cond = if kind == "to" { ("cond", "DRY", "WET") } else { ("cond", "6 DRY", "5 GOOD") };
+        let side = if kind == "to" { &self.perf.to } else { &self.perf.ldg };
+        if wet && side.get(cond.0).map(String::as_str) == Some(cond.1) {
+            self.perf_set(&format!("{kind}:{}", cond.0), cond.2.to_string());
+        }
+        let words: Vec<&str> = metar.split_whitespace().skip(1).take(2).collect();
+        self.show(&format!("{icao} {}: wind, OAT and QNH set{}", words.join(" "), if wet { ", runway wet" } else { "" }));
+    }
+
+    /// `loadCharts`: the AMDB Bridge's charts, the pilot's own files or the FAA's d-TPP, off the flight loop.
+    fn charts_load(&mut self) {
+        let icao = self.charts.icao.trim().to_ascii_uppercase();
+        if icao.len() != 4 {
+            self.charts.state = "Enter a four-letter ICAO code".into();
+            return;
+        }
+        let source = self.charts.source.clone();
+        self.charts.state = match source.as_str() {
+            "faa" => format!("Loading FAA charts for {icao}\u{2026}"),
+            "local" => format!("Reading Documents/Charts/{icao}\u{2026}"),
+            _ => format!("Asking the AMDB Bridge for {icao}\u{2026}"),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let job = move || {
+            let v = if source == "amdb" {
+                let (status, body) = crate::oans::plugin::charts_index(&icao);
+                let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                if status == 200 { v } else { json!({ "error": v["error"].as_str().map(str::to_string).unwrap_or_else(|| format!("the plugin replied {status}")) }) }
+            } else {
+                let (_, body) = crate::oit_files::route("GET", "/oit/charts", &format!("source={source}&icao={icao}"), "").unwrap_or((404, "{}".into()));
+                serde_json::from_str(&body).unwrap_or(Value::Null)
+            };
+            let _ = tx.send(json!({ "icao": icao, "data": v }));
+        };
+        if std::thread::Builder::new().name("fbw-efb-charts".into()).spawn(job).is_ok() {
+            self.charts_rx = Some(rx);
+        }
+    }
+
+    /// The sheet the Charts page wants: its key, url, page and whether to darken it.
+    fn chart_wanted(&self) -> Option<(String, String, usize, bool)> {
+        let c = self.charts.current.and_then(|i| self.charts.list.get(i))?;
+        let ne = |v: &Option<String>| v.clone().filter(|s| !s.is_empty());
+        let night_url = if self.charts.night && ne(&c.url).is_none() { ne(&c.image_night_url) } else { None };
+        let dark = self.charts.night && night_url.is_none();
+        let url = ne(&c.url).or(night_url).or_else(|| ne(&c.image_day_url))?;
+        Some((format!("{url}#{}#{dark}", self.chart_page), url, self.chart_page, dark))
+    }
+
+    /// Draws the wanted sheet off the flight loop and takes it in when it is done.
+    fn chart_tick(&mut self) {
+        if let Some((key, rx)) = &self.chart_job {
+            if let Ok(r) = rx.try_recv() {
+                self.chart_sheet = Some((key.clone(), r));
+                self.chart_job = None;
+                self.chart_clamp();
+                self.dirty = true;
+            }
+        }
+        let Some((key, url, page, dark)) = self.chart_wanted() else { return };
+        if self.chart_sheet.as_ref().is_some_and(|s| s.0 == key) || self.chart_job.as_ref().is_some_and(|j| j.0 == key) {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let job = move || {
+            let (dir, _) = super::chart::cache();
+            let _ = tx.send(super::chart::fetch_cached(&url).and_then(|b| super::chart::sheet(&b, page, dark, &dir)));
+        };
+        if std::thread::Builder::new().name("fbw-efb-chart".into()).spawn(job).is_ok() {
+            self.chart_job = Some((key, rx));
+            self.dirty = true;
+        }
+    }
+
+    fn chart_shown(&self) -> Option<&super::chart::Sheet> {
+        let key = self.chart_wanted()?.0;
+        self.chart_sheet.as_ref().filter(|s| s.0 == key).and_then(|s| s.1.as_ref().ok())
+    }
+
+    fn chart_stage(&self) -> Rect {
+        self.anchor_of("chart:pan").filter(|r| r.w > 0.0 && r.h > 0.0).unwrap_or(Rect { x: 0.0, y: 0.0, w: 1000.0, h: 700.0 })
+    }
+
+    /// Where the sheet sits on the stage: as wide as the stage at 100 %, centred when narrower, panned within its edges.
+    fn chart_place(&self, stage: &Rect, s: &super::chart::Sheet) -> (f64, f64, f64, f64) {
+        let w = stage.w * self.chart_zoom;
+        let h = w * s.height as f64 / s.width.max(1) as f64;
+        let x = if w <= stage.w { (stage.w - w) / 2.0 } else { self.chart_pan.0.clamp(stage.w - w, 0.0) };
+        let y = if h <= stage.h { 0.0 } else { self.chart_pan.1.clamp(stage.h - h, 0.0) };
+        (x, y, w, h)
+    }
+
+    fn chart_clamp(&mut self) {
+        if let Some(s) = self.chart_shown().cloned() {
+            let (x, y, _, _) = self.chart_place(&self.chart_stage(), &s);
+            self.chart_pan = (x, y);
+        }
+    }
+
+    /// Zooms about the middle of the stage.
+    fn chart_zoom_to(&mut self, z: f64) {
+        let z = z.clamp(0.5, 4.0);
+        let st = self.chart_stage();
+        let k = z / self.chart_zoom;
+        let (cx, cy) = (st.w / 2.0, st.h / 2.0);
+        self.chart_pan = (cx - (cx - self.chart_pan.0) * k, cy - (cy - self.chart_pan.1) * k);
+        self.chart_zoom = z;
+        self.chart_clamp();
+        self.dirty = true;
+    }
+
+    /// The chart viewer: page and zoom tools over a stage the sheet is dragged around on.
+    fn chart_view(&self, name: &str) -> Node {
+        let wanted = self.chart_wanted().map(|w| w.0);
+        let shown = self.chart_sheet.as_ref().filter(|s| Some(&s.0) == wanted.as_ref()).map(|s| &s.1);
+        let btn = |t: &str, act: &str| Node::el("button", "small").attr("type", "button").act(act).text(t);
+        let mut tools = Node::el("div", "row").style("gap:6px;align-items:center");
+        if let Some(Ok(s)) = shown {
+            if s.pages > 1 {
+                tools = tools.child(btn("\u{2039}", "chart:prev")).child(Node::el("span", "label").text(&format!("{} / {}", s.page + 1, s.pages))).child(btn("\u{203a}", "chart:next"));
+            }
+        }
+        tools = tools
+            .child(btn("\u{2212}", "chart:zoom-out"))
+            .child(Node::el("span", "label").style("min-width:52px;text-align:center").text(&format!("{}%", (self.chart_zoom * 100.0).round())))
+            .child(btn("+", "chart:zoom-in"))
+            .child(btn("Fit", "chart:fit"))
+            .child(btn("Open", "chart:open"));
+        let head = Node::el("div", "row")
+            .style("justify-content:space-between;align-items:center;gap:8px;margin:0 0 8px")
+            .child(Node::el("div", "label").style("flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis").text(name))
+            .child(tools);
+        let bg = if self.charts.night { "#111" } else { "#fff" };
+        let mut stage = Node::new("div").style(&format!("position:relative;overflow:hidden;height:{CHART_STAGE_H}px;border-radius:6px;background:{bg}")).act("chart:pan");
+        stage = match shown {
+            Some(Ok(s)) => {
+                let (x, y, w, h) = self.chart_place(&self.chart_stage(), s);
+                let (_, prefix) = super::chart::cache();
+                let file = s.file.file_name().and_then(|f| f.to_str()).unwrap_or_default();
+                stage.child(Node::new("div").style(&format!("position:absolute;left:{x:.1}px;top:{y:.1}px;width:{w:.1}px;height:{h:.1}px;background-image:url(\"{prefix}{file}\");background-size:contain;background-repeat:no-repeat")))
+            }
+            Some(Err(e)) => stage.child(Node::el("div", "label").style("padding:20px;color:#e06060").text(e)),
+            None => stage.child(Node::el("div", "label").style("padding:20px;color:#888").text("Drawing the chart\u{2026}")),
+        };
+        Node::new("div").id("charts-view").style("flex:1;min-width:0").child(head).child(stage)
+    }
+
+    fn charts_loaded(&mut self, v: Value) {
+        self.dirty = true;
+        let data = &v["data"];
+        if let Some(e) = data["error"].as_str() {
+            self.charts.state = e.to_string();
+            self.charts.list.clear();
+            self.charts.current = None;
+            return;
+        }
+        let list = if data.is_array() { data.clone() } else { data["charts"].clone() };
+        self.charts.list = serde_json::from_value(list).unwrap_or_default();
+        self.charts.current = (!self.charts.list.is_empty()).then_some(0);
+        self.charts.state = format!("{} charts for {}", self.charts.list.len(), v["icao"].as_str().unwrap_or(""));
+    }
+
+    fn charts_act(&mut self, arg: &str, was_open: Option<&str>) {
+        self.dirty = true;
+        match arg {
+            "load" => self.charts_load(),
+            "night" => self.charts.night = !self.charts.night,
+            "source" => {
+                if was_open != Some("charts:source") {
+                    self.open_dropdown("charts:source");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A chart picked from the list, or opened beside X-Plane: a local file in its own viewer, a web chart in the browser.
+    fn chart_act(&mut self, arg: &str) {
+        self.dirty = true;
+        if let Ok(i) = arg.parse::<usize>() {
+            self.charts.current = Some(i).filter(|i| *i < self.charts.list.len());
+            self.chart_page = 0;
+            self.chart_zoom = 1.0;
+            self.chart_pan = (0.0, 0.0);
+            return;
+        }
+        match arg {
+            "prev" | "next" => {
+                let pages = self.chart_shown().map_or(1, |s| s.pages).max(1);
+                let p = if arg == "prev" { self.chart_page.saturating_sub(1) } else { (self.chart_page + 1).min(pages - 1) };
+                if p != self.chart_page {
+                    self.chart_page = p;
+                    self.chart_pan = (0.0, 0.0);
+                }
+                return;
+            }
+            "zoom-in" => return self.chart_zoom_to(self.chart_zoom * 1.25),
+            "zoom-out" => return self.chart_zoom_to(self.chart_zoom / 1.25),
+            "fit" => {
+                self.chart_zoom = 1.0;
+                self.chart_pan = (0.0, 0.0);
+                return;
+            }
+            "open" => {}
+            _ => return,
+        }
+        let Some(c) = self.charts.current.and_then(|i| self.charts.list.get(i)) else { return };
+        let url = c.url.clone().or_else(|| if self.charts.night { c.image_night_url.clone() } else { None }).or_else(|| c.image_day_url.clone()).unwrap_or_default();
+        let target = match url.strip_prefix("/oit/file?path=") {
+            Some(rel) => crate::js_bridge::plugin_dir()
+                .and_then(|p| Some(p.parent()?.parent()?.join("Documents").join(crate::oit_files::percent_decode(rel))))
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            None => url,
+        };
+        if target.is_empty() {
+            self.show("This chart has no file to open");
+            return;
+        }
+        let opener = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+        match std::process::Command::new(opener).arg(&target).spawn() {
+            Ok(_) => self.show("Opened beside X-Plane"),
+            Err(e) => self.show(&format!("Could not open it: {e}")),
+        }
+    }
+
+    /// The old Documents page: the tree, checklist ticks and folds, pins, search and zoom.
+    fn docs_act(&mut self, arg: &str) {
+        self.dirty = true;
+        let (what, rest) = arg.split_once(':').unwrap_or((arg, ""));
+        let st = &mut self.docs_state;
+        let toggle = |set: &mut std::collections::BTreeSet<String>, k: &str| {
+            if !set.remove(k) {
+                set.insert(k.to_string());
+            }
+        };
+        match what {
+            "fold" => {
+                if rest.starts_with("card:") || rest.contains('#') {
+                    toggle(&mut st.folds, rest);
+                } else {
+                    toggle(&mut st.open, rest);
+                }
+            }
+            "sel" => st.sel = rest.to_string(),
+            "clear" => st.query.clear(),
+            "pin" => match st.pins.iter().position(|p| p == rest) {
+                Some(i) => {
+                    st.pins.remove(i);
+                }
+                None => st.pins.push(rest.to_string()),
+            },
+            "zoom" => {
+                let z = if rest == "in" { st.zoom + 0.1 } else { st.zoom - 0.1 };
+                st.zoom = ((z * 10.0).round() / 10.0).clamp(0.7, 1.6);
+            }
+            "reset-all" => st.ticks.clear(),
+            "reset-normal" => st.ticks.retain(|k, _| !k.starts_with("n:")),
+            "tick" => {
+                let Some((id, j)) = rest.rsplit_once(':') else { return };
+                let Ok(j) = j.parse::<usize>() else { return };
+                let t = st.ticks.entry(id.to_string()).or_default();
+                if !t.remove(&j) {
+                    t.insert(j);
+                }
+                self.fo_after(id);
+            }
+            "complete" => {
+                let Some(lines) = self.doc_lines_of(rest) else { return };
+                let all = efb_pages::docs::plain_lines(&lines).into_iter().map(|(j, _, _)| j).collect();
+                self.docs_state.ticks.insert(rest.to_string(), all);
+                self.docs_state.folds.remove(&format!("card:{rest}"));
+                self.fo_after(rest);
+            }
+            "fo" => self.fo_start(rest),
+            _ => {}
+        }
+    }
+
+    fn doc_lines_of(&self, id: &str) -> Option<Vec<efb_pages::docs::DocLine>> {
+        let (kind, i) = id.split_once(':')?;
+        let i = i.parse::<usize>().ok()?;
+        match kind {
+            "n" => self.docs.normal.get(i).map(|c| c.i.clone()),
+            "d" => self.docs.deferred.get(i).map(|c| c.i.clone()),
+            _ => None,
+        }
+    }
+
+    /// `foMode`: Co-Pilot Mode runs every checklist; otherwise the Checklist reading setting.
+    fn fo_mode(&self) -> &'static str {
+        if self.setting("xphfbw.copilotMode") == "true" {
+            return "solo";
+        }
+        match self.setting("xphfbw.copilotChecklist").as_str() {
+            "response" => "response",
+            "off" => "off",
+            "solo" => "solo",
+            _ => "challenge",
+        }
+    }
+
+    fn fo_say(&mut self, keys: Vec<String>, interrupt: bool) {
+        if !keys.is_empty() {
+            self.study_action(json!({ "kind": "copilotSay", "keys": keys, "interrupt": interrupt }));
+        }
+    }
+
+    /// `foStart`: the first officer starts reading this checklist, or runs it himself.
+    fn fo_start(&mut self, id: &str) {
+        let Some(title) = id.strip_prefix("n:").and_then(|i| i.parse::<usize>().ok()).and_then(|i| self.docs.normal.get(i)).map(|c| c.t.clone()) else { return };
+        let mode = self.fo_mode();
+        if mode == "off" {
+            return;
+        }
+        if mode == "solo" {
+            self.fo_say(vec![format!("title_{}", fo_slug(&title))], true);
+            self.fo_solo.insert(id.to_string(), self.now_ms + 1800.0);
+            return;
+        }
+        let ticks = self.docs_state.ticks.get(id).cloned().unwrap_or_default();
+        let lines = self.doc_lines_of(id).unwrap_or_default();
+        let next = efb_pages::docs::plain_lines(&lines).into_iter().find(|(j, _, _)| !ticks.contains(j));
+        let mut keys = vec![format!("title_{}", fo_slug(&title))];
+        match &next {
+            Some((j, name, _)) => {
+                if mode == "challenge" {
+                    keys.push(format!("c_{}", fo_slug(name)));
+                }
+                self.fo_lists.insert(id.to_string(), (ticks, Some(*j)));
+            }
+            None => keys.push("checklist_complete".into()),
+        }
+        self.fo_say(keys, true);
+    }
+
+    /// `foAfterLines`: after a tick the first officer answers or reads the next challenge.
+    fn fo_after(&mut self, id: &str) {
+        let mode = self.fo_mode();
+        let Some((before, current)) = self.fo_lists.get(id).cloned() else { return };
+        if mode == "off" || mode == "solo" {
+            return;
+        }
+        let ticks = self.docs_state.ticks.get(id).cloned().unwrap_or_default();
+        let plain = efb_pages::docs::plain_lines(&self.doc_lines_of(id).unwrap_or_default());
+        let next = plain.iter().find(|(j, _, _)| !ticks.contains(j)).map(|p| p.0);
+        let mut keys = Vec::new();
+        if mode == "response" {
+            for (j, _, value) in &plain {
+                if ticks.contains(j) && !before.contains(j) {
+                    keys.push(fo_response(value));
+                }
+            }
+        } else if next.is_some() && next != current {
+            if let Some((_, name, _)) = plain.iter().find(|p| Some(p.0) == next) {
+                keys.push(format!("c_{}", fo_slug(name)));
+            }
+        }
+        if !plain.is_empty() && next.is_none() {
+            keys.push("checklist_complete".into());
+            self.fo_lists.remove(id);
+        } else {
+            self.fo_lists.insert(id.to_string(), (ticks, next));
+        }
+        self.fo_say(keys, false);
+    }
+
+    /// `foSoloStep`: in Co-Pilot Mode the first officer reads, answers and ticks a line every 3.4 s.
+    fn fo_solo_tick(&mut self, now_ms: f64) {
+        let due: Vec<String> = self.fo_solo.iter().filter(|(_, at)| now_ms >= **at).map(|(id, _)| id.clone()).collect();
+        for id in due {
+            if self.fo_mode() != "solo" {
+                self.fo_solo.remove(&id);
+                continue;
+            }
+            let ticks = self.docs_state.ticks.get(&id).cloned().unwrap_or_default();
+            let lines = self.doc_lines_of(&id).unwrap_or_default();
+            match efb_pages::docs::plain_lines(&lines).into_iter().find(|(j, _, _)| !ticks.contains(j)) {
+                Some((j, name, value)) => {
+                    self.fo_say(vec![format!("c_{}", fo_slug(&name)), fo_response(&value)], false);
+                    self.docs_state.ticks.entry(id.clone()).or_default().insert(j);
+                    self.fo_solo.insert(id, now_ms + 3400.0);
+                    self.dirty = true;
+                }
+                None => {
+                    self.fo_solo.remove(&id);
+                    self.fo_say(vec!["checklist_complete".into()], false);
+                    let title = id.strip_prefix("n:").and_then(|i| i.parse::<usize>().ok()).and_then(|i| self.docs.normal.get(i)).map(|c| c.t.clone()).unwrap_or_default();
+                    self.show(&format!("F/O: {title} checklist complete"));
+                }
+            }
+        }
+    }
+
+    /// The MEL items a defect can be deferred under: its own search results, then the candidates the plugin found.
+    fn mel_options(&self, id: &str) -> Vec<(String, String)> {
+        let d = parse_json(&crate::study::web::maintenance_json());
+        let fl = d["defects"].as_array().and_then(|l| l.iter().find(|x| x["id"].to_string().trim_matches('"') == id).cloned()).unwrap_or(Value::Null);
+        let results = self.mel_search.get(id).map(|s| s.results.clone()).unwrap_or_default();
+        results
+            .iter()
+            .chain(fl["candidates"].as_array().into_iter().flatten())
+            .map(|o| {
+                let oid = o["id"].as_str().unwrap_or("").to_string();
+                (oid.clone(), format!("{oid} / {} / {}", o["title"].as_str().unwrap_or(""), o["category"].as_str().unwrap_or("?")))
+            })
+            .collect()
+    }
+
+    fn maint_action(&mut self, body: Value) {
+        if self.study_action(body) {
+            self.show("Done");
+        }
+    }
+
+    /// The old MEL & Maintenance page: sections, deferral, repair, component replacement, MEL chapters.
+    fn maint_act(&mut self, arg: &str) {
+        self.dirty = true;
+        let (what, rest) = arg.split_once(':').unwrap_or((arg, ""));
+        match what {
+            "section" => {
+                self.maint_view.section = rest.to_string();
+                if let Some(ata) = rest.strip_prefix("mel:") {
+                    if !self.mel_items.contains_key(ata) {
+                        let items = parse_json(&crate::study::web::mel_search_json(&format!("ata={ata}")))["items"].as_array().cloned().unwrap_or_default();
+                        self.mel_items.insert(ata.to_string(), items);
+                    }
+                }
+            }
+            "refresh" => self.mel_items.clear(),
+            "repair" => {
+                if let Ok(id) = rest.parse::<u64>() {
+                    self.maint_action(json!({ "kind": "repairFailure", "id": id }));
+                }
+            }
+            "replace" => self.maint_action(json!({ "kind": "replaceComponent", "component": rest })),
+            "defer" => {
+                let Ok(id) = rest.parse::<u64>() else { return };
+                let options = self.mel_options(rest);
+                let chosen = self.mel_search.get(rest).and_then(|s| s.selected.clone()).filter(|x| options.iter().any(|(k, _)| k == x));
+                let mel_ref = chosen.or_else(|| options.first().map(|o| o.0.clone())).filter(|x| !x.is_empty());
+                let mut body = json!({ "kind": "deferFailure", "id": id });
+                if let Some(r) = mel_ref {
+                    body["melRef"] = json!(r);
+                }
+                self.maint_action(body);
+            }
+            _ => {}
+        }
+    }
+
+    fn mel_act(&mut self, arg: &str, was_open: Option<&str>) {
+        self.dirty = true;
+        let (what, rest) = arg.split_once(':').unwrap_or((arg, ""));
+        match what {
+            "pick" => {
+                let target = format!("mel:pick:{rest}");
+                if was_open != Some(target.as_str()) {
+                    self.open_dropdown(&target);
+                }
+            }
+            "info" => {
+                let open = &mut self.maint_view.open;
+                match open.iter().position(|x| x == rest) {
+                    Some(i) => {
+                        open.remove(i);
+                    }
+                    None => open.push(rest.to_string()),
+                }
+            }
+            "unit" => {
+                let Some((item, fid)) = rest.rsplit_once(':') else { return };
+                let Ok(fid) = fid.parse::<u64>() else { return };
+                let d = parse_json(&crate::study::web::maintenance_json());
+                let deferral = d["deferrals"].as_array().and_then(|l| l.iter().find(|x| x["id"].as_u64() == Some(fid)).cloned());
+                match deferral {
+                    Some(x) if x["melRef"].as_str() == Some(item) => self.maint_action(json!({ "kind": "repairFailure", "id": fid })),
+                    Some(x) => self.show(&format!("Already deferred under {}", x["melRef"].as_str().unwrap_or("another item"))),
+                    None => self.maint_action(json!({ "kind": "placardMelItem", "melRef": item, "failureId": fid })),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `fsSchedule`: one failure armed for a trigger; minutes from now become airframe hours.
+    fn fs_schedule(&mut self, id: u64, when: &str, value: &str) -> bool {
+        let (when, v) = match when {
+            "phase" => ("phase", json!(value)),
+            "minutes" => {
+                let Ok(m) = value.trim().parse::<f64>() else {
+                    self.show("Enter a number");
+                    return false;
+                };
+                let hours = parse_json(&crate::study::web::maintenance_json())["airframeHours"].as_f64().unwrap_or(0.0);
+                ("airframeHours", json!(hours + m / 60.0))
+            }
+            w => {
+                let Ok(n) = value.trim().parse::<f64>() else {
+                    self.show("Enter a number");
+                    return false;
+                };
+                (w, json!(n))
+            }
+        };
+        self.study_action(json!({ "kind": "scheduleFailure", "id": id, "when": when, "value": v }))
+    }
+
+    /// The Failures page's schedule panel and training scenarios.
+    fn fs_act(&mut self, arg: &str, was_open: Option<&str>) {
+        self.dirty = true;
+        let (what, rest) = arg.split_once(':').unwrap_or((arg, ""));
+        match what {
+            "toggle" => self.fail_view.schedule.open = !self.fail_view.schedule.open,
+            "cancel" => {
+                if let Ok(id) = rest.parse::<u64>() {
+                    self.study_action(json!({ "kind": "cancelScheduledFailure", "id": id }));
+                }
+            }
+            "pick" => self.focus_on(Field::FsPick),
+            "when" => {
+                if was_open != Some("fs:when") {
+                    self.open_dropdown("fs:when");
+                }
+            }
+            "value" => {
+                if self.fail_view.schedule.when == "phase" {
+                    if was_open != Some("fs:value") {
+                        self.open_dropdown("fs:value");
+                    }
+                } else {
+                    self.focus_on(Field::FsValue);
+                }
+            }
+            "go" => {
+                let s = self.fail_view.schedule.clone();
+                let fm = failures_model();
+                let pick = s.pick.trim().to_lowercase();
+                let by_tag = s.pick.trim().strip_suffix(']').and_then(|p| p.rsplit_once('[')).and_then(|(_, id)| id.trim().parse::<u64>().ok());
+                let matches: Vec<&efb_pages::failures::Failure> =
+                    if pick.is_empty() { Vec::new() } else { fm.list.iter().filter(|f| f.name.to_lowercase() == pick || f.name.to_lowercase().contains(&pick)).collect() };
+                let exact = matches.iter().find(|f| f.name.to_lowercase() == pick).map(|f| f.id);
+                let id = by_tag.or(exact).or_else(|| (matches.len() == 1).then(|| matches[0].id));
+                let Some(id) = id else {
+                    self.show(if matches.len() > 1 { "Several failures match: type more of the name" } else { "Pick a failure from the list" });
+                    return;
+                };
+                if self.fs_schedule(id, &s.when, &s.value) {
+                    self.show("Failure scheduled");
+                    self.fail_view.schedule.pick.clear();
+                }
+            }
+            "scenario" => {
+                let Some((title, items)) = efb_pages::failures::FS_SCENARIOS.iter().find(|(t, _)| *t == rest) else { return };
+                let fm = failures_model();
+                let ids: Vec<Option<u64>> = items.iter().map(|(n, _, _)| fm.list.iter().find(|f| f.name == *n).map(|f| f.id)).collect();
+                if ids.iter().any(Option::is_none) {
+                    return;
+                }
+                for ((_, w, v), id) in items.iter().zip(ids) {
+                    if !self.fs_schedule(id.unwrap_or_default(), w, v) {
+                        return;
+                    }
+                }
+                self.show(&format!("{title}: scheduled"));
+            }
+            _ => {}
+        }
+    }
+
+    /// `diagShow(status)`: the capture's state from the plugin.
+    fn diag_refresh(&mut self) {
+        let v = parse_json(&crate::diag::status_json());
+        let d = &mut self.diag;
+        let before = (d.active, d.elapsed.round(), d.marks, d.enabled_next_launch, d.tour.clone());
+        d.answered = true;
+        d.active = v["active"].as_bool().unwrap_or(false);
+        d.dir = v["dir"].as_str().unwrap_or("").to_string();
+        d.elapsed = v["elapsed"].as_f64().unwrap_or(0.0);
+        d.marks = v["marks"].as_f64().unwrap_or(0.0);
+        d.tour = v["tour"].clone();
+        d.enabled_next_launch = v["enabledNextLaunch"].as_bool().unwrap_or(false);
+        if d.steps.is_empty() {
+            d.steps = crate::diag::STEPS.iter().map(|(t, x)| (t.to_string(), x.to_string())).collect();
+        }
+        if before != (d.active, d.elapsed.round(), d.marks, d.enabled_next_launch, d.tour.clone()) {
+            self.dirty = true;
+        }
+    }
+
+    fn diag_act(&mut self, arg: &str) {
+        self.dirty = true;
+        match arg {
+            "tour" => crate::diag::request_photo_tour(),
+            "screens" => crate::diag::request_screens(),
+            "save" => crate::diag::request_save(),
+            "health" => self.diag.health = Some(crate::diag::health_text()),
+            "mark" => {
+                crate::diag::mark(self.diag.note.trim());
+                self.diag.note.clear();
+            }
+            "enable" => {
+                let on = !self.diag.enabled_next_launch;
+                if let Err(e) = crate::diag::set_enabled_for_next_launch(on) {
+                    self.show(&format!("Could not change it: {e}"));
+                }
+            }
+            a => {
+                let Some(i) = a.strip_prefix("step:").and_then(|i| i.parse::<usize>().ok()) else { return };
+                let Some((title, _)) = crate::diag::STEPS.get(i) else { return };
+                crate::diag::set_step(&format!("{}. {title}", i + 1));
+                crate::diag::mark(self.diag.note.trim());
+                self.diag.note.clear();
+                if !self.diag.captured.contains(&i) {
+                    self.diag.captured.push(i);
+                }
+                self.diag.current = Some(i);
+            }
+        }
+        self.diag_refresh();
+    }
+
+    /// What the old app's `/api/status` reported, from the plugin itself.
+    fn app_status(&self) -> efb_pages::misc::AppStatus {
+        let variables = crate::snapshot().lock().map(|s| s.names.len()).unwrap_or(0) as f64;
+        let ms = f64::from_bits(crate::perf::PLUGIN_MS_BITS.load(std::sync::atomic::Ordering::Relaxed));
+        let screens = crate::display::NATIVE_SCREENS.load(std::sync::atomic::Ordering::Relaxed);
+        efb_pages::misc::AppStatus {
+            known: true,
+            xplane: true,
+            systems: (variables > 0.0).then_some(efb_pages::misc::SystemsStatus { variables, last_tick_micros: ms * 1000.0 }),
+            displays: (screens > 0).then(|| efb_pages::misc::DisplaysStatus { screens: json!(screens), fps: json!(self.setting("xphfbw.displayFps")) }),
+            update: if self.update_pending.is_some() { String::new() } else { self.update.clone() },
+        }
+    }
+
+    fn installed_version(&self) -> Option<String> {
+        let dir = crate::js_bridge::plugin_dir()?.parent()?.parent()?.to_path_buf();
+        std::fs::read_to_string(dir.join("fbw_xp_installed_version.txt")).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+    }
+
+    /// The old Updates box: the newest GitHub release that carries a manifest against the installed version.
+    fn update_check(&mut self) {
+        self.dirty = true;
+        self.update_pending = Some("https://api.github.com/repos/Vihaan2012-cmyk/A380-For-X-Plane-12-Based-on-The-FBW-A380/releases?per_page=30".into());
+    }
+
+    fn update_done(&mut self, status: u16, body: &str) {
+        self.dirty = true;
+        let latest = (status == 200)
+            .then(|| parse_json(body))
+            .and_then(|v| {
+                v.as_array()?
+                    .iter()
+                    .find(|r| r["draft"] != Value::Bool(true) && r["assets"].as_array().is_some_and(|a| a.iter().any(|x| x["name"] == "manifest.json")))
+                    .and_then(|r| r["tag_name"].as_str().map(|t| t.trim_start_matches('v').to_string()))
+            });
+        self.update = efb_pages::misc::update_text(false, self.installed_version().as_deref(), latest.as_deref());
+    }
+
+    fn atc_network(&self) -> &'static str {
+        if self.setting("xphfbw.atcNetwork") == "IVAO" {
+            "IVAO"
+        } else {
+            "VATSIM"
+        }
+    }
+
+    /// `atcPollRadio` and `atcLoad`: COM 1 from the host's vars, the list from the online ATC service off the flight loop.
+    fn atc_tick(&mut self) {
+        let bcd = |k: &str| self.atc_vars.get(k).map(|v| efb_pages::ops::atc_bcd(*v)).unwrap_or_default();
+        let (active, standby) = (bcd("COM ACTIVE FREQUENCY:1"), bcd("COM STANDBY FREQUENCY:1"));
+        if active != self.atc.active || standby != self.atc.standby {
+            self.atc.active = active;
+            self.atc.standby = standby;
+            self.dirty = true;
+        }
+        if let Some(rx) = &self.atc_rx {
+            if let Ok((status, body)) = rx.try_recv() {
+                self.atc_rx = None;
+                let j = parse_json(&body);
+                if status == 200 {
+                    self.atc.list = Some(j["stations"].as_array().cloned().unwrap_or_default());
+                    self.atc.error.clear();
+                    self.atc.loaded_at_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as f64).unwrap_or(0.0);
+                } else {
+                    self.atc.error = j["error"].as_str().map(str::to_string).unwrap_or_else(|| format!("ATC list unavailable ({status})"));
+                }
+                self.dirty = true;
+            }
+            return;
+        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as f64).unwrap_or(0.0);
+        let wait = if self.atc.list.is_some() { 60_000.0 } else { 10_000.0 };
+        if now - self.atc_tried_ms < wait {
+            return;
+        }
+        self.atc_tried_ms = now;
+        self.atc_load();
+    }
+
+    fn atc_load(&mut self) {
+        if self.atc_rx.is_some() {
+            return;
+        }
+        let (Some(lat), Some(lon)) = (self.atc_vars.get("PLANE LATITUDE").copied(), self.atc_vars.get("PLANE LONGITUDE").copied()) else {
+            self.atc.error = "Aircraft position not available yet.".into();
+            return;
+        };
+        let query = format!("lat={lat}&lon={lon}&source={}", self.atc_network().to_ascii_lowercase());
+        let (tx, rx) = std::sync::mpsc::channel();
+        if std::thread::Builder::new().name("fbw-efb-atc".into()).spawn(move || drop(tx.send(crate::atc_online::answer(&query)))).is_ok() {
+            self.atc_rx = Some(rx);
+            self.dirty = true;
+        }
+    }
+
+    fn atc_act(&mut self, arg: &str) {
+        self.dirty = true;
+        let (what, rest) = arg.split_once(':').unwrap_or((arg, ""));
+        match what {
+            "net" => {
+                if rest != self.atc_network() && self.save(&[("xphfbw.atcNetwork".into(), Value::String(rest.to_string()))]) {
+                    self.atc.list = None;
+                    self.atc.selected.clear();
+                    self.atc.error.clear();
+                    self.atc_load();
+                }
+            }
+            "refresh" => {
+                self.atc.error.clear();
+                self.atc_load();
+            }
+            "filter" => self.atc.filter = rest.to_string(),
+            "select" => self.atc.selected = rest.to_string(),
+            "tune" => {
+                let Some((which, freq)) = rest.split_once(':') else { return };
+                let Ok(mhz) = freq.parse::<f64>() else { return };
+                if self.study_action(json!({ "kind": "tuneCom", "which": which, "hz": (mhz * 1e6).round() })) {
+                    self.show(&format!("COM 1 {which} {freq}"));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The old flyPad Cargo page: special loads on top of the hold targets, SimBrief freight, the NOTOC.
+    fn cargo_act(&mut self, arg: &str) {
+        self.dirty = true;
+        if let Some(id) = arg.strip_prefix("plus:").filter(|id| efb_pages::ops::cargo_item_exists(id)) {
+            *self.cargo.qty.entry(id.to_string()).or_insert(0.0) += 1.0;
+            self.cargo.msg.clear();
+            return;
+        }
+        if let Some(id) = arg.strip_prefix("minus:") {
+            if let Some(q) = self.cargo.qty.get_mut(id) {
+                *q = (*q - 1.0).max(0.0);
+            }
+            self.cargo.msg.clear();
+            return;
+        }
+        match arg {
+            "apply" => self.cargo_apply(false),
+            "remove" => self.cargo_apply(true),
+            "simbrief" => {
+                let Some(ofp) = self.ofp.clone() else {
+                    self.cargo.msg = "Load your SimBrief flight plan on the Flight Plan page first.".into();
+                    return;
+                };
+                let f = |v: &Value| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())).unwrap_or(0.0);
+                let to_kg = if ofp["params"]["units"].as_str() == Some("lbs") { 0.453_592_37 } else { 1.0 };
+                let freight = (f(&ofp["weights"]["freight_added"]) * to_kg).round();
+                if !self.study_action(json!({ "kind": "efbSet", "name": "payload/cargo_target_kg", "value": freight })) {
+                    self.cargo.msg = "Not accepted".into();
+                    return;
+                }
+                self.cargo_added.clear();
+                let special = self.cargo.qty.values().any(|q| *q > 0.0);
+                if special {
+                    self.cargo_apply(false);
+                }
+                self.cargo.msg = format!(
+                    "SimBrief freight {} kg set as the cargo target{}. Press Board on Payload & Fuel to load it.",
+                    efb_pages::js::locale_int(freight),
+                    if special { ", special loads on top" } else { "" }
+                );
+            }
+            "notoc" => {
+                let plan = efb_pages::ops::cargo_plan(&self.cargo.qty);
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+                let issued: String = utc_date(now).replace('T', " ").chars().take(16).collect();
+                let text = efb_pages::ops::cargo_notoc(&plan, &issued);
+                let ok = self.backend.route("POST", "/oit/export", &json!({ "name": "NOTOC", "text": text }).to_string()).is_some_and(|(s, _)| s == 200);
+                self.cargo.msg = if ok { "NOTOC saved to Documents/Exports.".into() } else { "Could not save the NOTOC.".into() };
+            }
+            _ => {}
+        }
+    }
+
+    fn cargo_apply(&mut self, remove: bool) {
+        let plan = efb_pages::ops::cargo_plan(&self.cargo.qty);
+        if !plan.error.is_empty() && !remove {
+            self.cargo.msg = plan.error;
+            return;
+        }
+        for (key, name, max_kg) in efb_pages::ops::cargo_holds() {
+            let Some(now) = efb_value(&format!("payload/cargo/{key}/kg_desired")) else {
+                self.cargo.msg = "The aircraft is not connected.".into();
+                return;
+            };
+            let base = (now - self.cargo_added.get(key).copied().unwrap_or(0.0)).max(0.0);
+            let add = if remove { 0.0 } else { plan.load.get(key).copied().unwrap_or(0.0) };
+            if base + add > max_kg {
+                self.cargo.msg = format!("{name}: {} kg is over its {} kg limit.", (base + add).round(), max_kg);
+                return;
+            }
+            if !self.study_action(json!({ "kind": "efbSet", "name": format!("payload/cargo/{key}/kg_desired"), "value": base + add })) {
+                self.cargo.msg = "Not accepted".into();
+                return;
+            }
+            self.cargo_added.insert(key.to_string(), add);
+        }
+        self.cargo.msg = if remove { "Special cargo removed from the holds.".into() } else { "Special cargo added to the hold targets. Press Board on Payload & Fuel to load it.".into() };
+    }
+
+    /// The plugin's throttle state: the levers every poll, the draft calibration the first time.
+    fn thr_poll(&mut self) {
+        let Ok(state) = serde_json::from_str::<Value>(&crate::throttle::state_json()) else { return };
+        let raw: Option<Vec<Option<f64>>> = serde_json::from_value(state["raw"].clone()).ok();
+        let angle: Vec<f64> = serde_json::from_value(state["angle"].clone()).unwrap_or_default();
+        match self.thr.as_mut() {
+            Some(m) => {
+                if m.raw != raw || m.angle != angle {
+                    m.raw = raw;
+                    m.angle = angle;
+                    self.dirty = true;
+                }
+            }
+            None => {
+                self.thr = Some(efb_pages::misc::ThrottleModel {
+                    answered: true,
+                    names: serde_json::from_value(state["names"].clone()).unwrap_or_default(),
+                    draft: serde_json::from_value(state["calibration"].clone()).unwrap_or_default(),
+                    raw,
+                    angle,
+                    said: String::new(),
+                });
+                self.dirty = true;
+            }
+        }
+    }
+
+    fn thr_detent(&self, k: &str) -> Option<f64> {
+        let (what, i) = k.split_once(':')?;
+        let d = self.thr.as_ref()?.draft.detents.get(i.parse::<usize>().ok()?)?;
+        Some(if what == "band" { d.band } else { d.center })
+    }
+
+    fn thr_set_detent(&mut self, k: &str, v: f64) {
+        let Some((what, i)) = k.split_once(':') else { return };
+        let Some(d) = i.parse::<usize>().ok().and_then(|i| self.thr.as_mut()?.draft.detents.get_mut(i)) else { return };
+        if what == "band" {
+            d.band = v;
+        } else {
+            d.center = v;
+        }
+        self.dirty = true;
+    }
+
+    /// The old flyPad page's buttons: toggles, Set from throttle, Save and apply, Reset to defaults.
+    fn thr_act(&mut self, arg: &str) {
+        if self.thr.is_none() {
+            self.thr_poll();
+        }
+        let Some(m) = self.thr.as_mut() else { return };
+        self.dirty = true;
+        match arg {
+            "enabled" => m.draft.enabled = !m.draft.enabled,
+            "reverse" => m.draft.reverse_on_axis = !m.draft.reverse_on_axis,
+            "save" => {
+                let d = &m.draft;
+                let v = json!({
+                    "enabled": d.enabled,
+                    "reverseOnAxis": d.reverse_on_axis,
+                    "detents": d.detents.iter().map(|x| json!({ "center": x.center, "band": x.band })).collect::<Vec<_>>(),
+                });
+                m.said = match crate::throttle::save_calibration(&v) {
+                    Ok(()) => "Saved. The levers now follow this calibration.".into(),
+                    Err(e) => format!("Not saved: {e}"),
+                };
+            }
+            "defaults" => {
+                let state: Value = serde_json::from_str(&crate::throttle::state_json()).unwrap_or(Value::Null);
+                let enabled = m.draft.enabled;
+                m.draft = serde_json::from_value(state["defaults"].clone()).unwrap_or_default();
+                m.draft.enabled = enabled;
+                m.said = "Defaults loaded. Save to use them.".into();
+            }
+            a => {
+                let Some(i) = a.strip_prefix("set:").and_then(|i| i.parse::<usize>().ok()) else { return };
+                let axis = m.raw.as_ref().and_then(|r| r.iter().flatten().next().map(|r| r * 2.0 - 1.0));
+                let name = m.names.get(i).cloned().unwrap_or_default();
+                match (axis, m.draft.detents.get_mut(i)) {
+                    (None, _) => m.said = "No throttle axis is assigned in X-Plane.".into(),
+                    (Some(a), Some(d)) => {
+                        d.center = a;
+                        m.said = format!("{name} set to {a:.3}. Save to use it.");
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     /// One Performance input (`to:oat`); a change drops that side's last result.
     fn perf_set(&mut self, k: &str, v: String) {
         let Some((kind, key)) = k.split_once(':') else { return };
         if key == "icao" {
             let ap = crate::native_fms_shadow::navdb().map(|db| perf_airport(&*db as &dyn fms::navdb::NavDatabase, &v)).unwrap_or_else(|| json!({ "error": "Navigation data still loading" }));
+            let side = if kind == "to" { &mut self.perf.to } else { &mut self.perf.ldg };
+            let ids: Vec<String> = ap["runways"].as_array().map(|r| r.iter().filter_map(|x| x["id"].as_str().map(str::to_string)).collect()).unwrap_or_default();
+            if !ids.is_empty() && !side.get("rwy").is_some_and(|r| ids.contains(r)) {
+                side.insert("rwy".into(), ids[0].clone());
+            }
             if kind == "to" {
                 self.perf.airport_to = Some(ap);
             } else {
@@ -1634,6 +2860,10 @@ impl<B: Backend> Efb<B> {
             "zoom" => ZOOMS.iter().map(|(v, t)| (v.to_string(), t.to_string())).collect(),
             "saves:interval_min" => INTERVALS.iter().map(|(v, t)| (v.to_string(), t.to_string())).collect(),
             "saves:rolling_slots" => (1..=10).map(|i| (i.to_string(), i.to_string())).collect(),
+            t if t.starts_with("mel:pick:") => self.mel_options(&t[9..]),
+            "charts:source" => vec![("amdb".into(), "AMDB Bridge".into()), ("local".into(), "My Charts (Documents/Charts)".into()), ("faa".into(), "FAA d-TPP (US)".into())],
+            "fs:when" => efb_pages::failures::FS_WHEN.iter().map(|(v, t)| (v.to_string(), t.to_string())).collect(),
+            "fs:value" => efb_pages::failures::FS_PHASES.iter().map(|(v, t)| (v.to_string(), t.to_string())).collect(),
             t if t.starts_with("pc:") => {
                 let mut parts = t[3..].splitn(2, ':');
                 let (kind, key) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
@@ -1644,7 +2874,7 @@ impl<B: Backend> Efb<B> {
                 self.select_options(k)
             }
         };
-        let anchor = self.anchor_of(&if target.starts_with("pc:") { target.to_string() } else { format!("select:{target}") });
+        let anchor = self.anchor_of(&if target.starts_with("pc:") || target.starts_with("fs:") || target.starts_with("mel:") || target.starts_with("charts:") { target.to_string() } else { format!("select:{target}") });
         self.scrolls.reset(DROPDOWN_ID);
         self.dropdown = Some(Dropdown { target: target.to_string(), options, anchor });
     }
@@ -2009,7 +3239,7 @@ impl<B: Backend> Efb<B> {
                     .child(Node::new("input").attr("type", "text").id("failures-search").attr("placeholder", "Search by ATA number or name\u{2026}").act("focus:fail-search").value(&search))
                     .child(Node::el("label", "row").style("margin:0").act("fail:armed").child(armed).child(Node::el("span", "label").text("Armed only")))
                     .child(Node::el("button", "small grey").attr("type", "button").id("failures-clear").act("fail:clear").text("Disarm all"));
-                Node::el("div", "study-layout").child(efb_pages::failures::failures_nav(&fm, &self.fail_view)).child(
+                let node = Node::el("div", "study-layout").child(efb_pages::failures::failures_nav(&fm, &self.fail_view)).child(
                     Node::el("div", "study-main").child(toolbar).child(Node::new("div").id("failures-content").child(efb_pages::failures::failures_content_with(
                         &fm,
                         &{
@@ -2020,7 +3250,17 @@ impl<B: Backend> Efb<B> {
                         },
                         &efb_pages::diagrams::fail_diagram,
                     ))),
-                )
+                );
+                let mut node = node;
+                let (pick, value) = (self.fail_view.schedule.pick.clone(), self.fail_view.schedule.value.clone());
+                let typing = self.edit.display(self.caret_on());
+                let focus = self.focus.clone();
+                visit(&mut node, &mut |n| match n.data.get("act").map(String::as_str) {
+                    Some("fs:pick") => n.value = Some(if focus == Some(Field::FsPick) { typing.clone() } else { pick.clone() }),
+                    Some("fs:value") if n.tag == "input" => n.value = Some(if focus == Some(Field::FsValue) { typing.clone() } else { value.clone() }),
+                    _ => {}
+                });
+                node
             }
             "breakers" => {
                 let v = cached(Source::Breakers);
@@ -2041,7 +3281,15 @@ impl<B: Backend> Efb<B> {
             }
             "maintenance" => {
                 let v = parse_json(&web::maintenance_json());
-                maint::maintenance_tab(Some(&v), &Default::default(), &Default::default(), &maint::ListView::default(), true)
+                let mut search = self.mel_search.clone();
+                let mut view = self.maint_view.clone();
+                let typing = self.edit.display(self.caret_on());
+                match &self.focus {
+                    Some(Field::MaintFilter) => view.filter = typing.clone(),
+                    Some(Field::MelQuery(id)) => search.entry(id.clone()).or_default().query = typing.clone(),
+                    _ => {}
+                }
+                maint::maintenance_tab(Some(&v), &self.mel_items, &search, &view, true)
             }
             "wear" => {
                 let v = efb_pages::jv::parse_ordered(&web::wear_json());
@@ -2073,8 +3321,21 @@ impl<B: Backend> Efb<B> {
                 v.utc = self.clock.0.trim_end_matches('Z').to_string() + " UTC";
                 efb_pages::fap::fap_content(&v, m, &table)
             }
-            "atc" => efb_pages::ops::atc_content(&Default::default()),
-            "cargo" => efb_pages::ops::cargo_content(&Default::default()),
+            "atc" => {
+                let mut v = self.atc.clone();
+                v.network = self.atc_network().into();
+                v.busy = self.atc_rx.is_some();
+                if self.focus == Some(Field::AtcSearch) {
+                    v.search = self.edit.display(self.caret_on());
+                }
+                efb_pages::ops::atc_content(&v)
+            }
+            "cargo" => {
+                let mut v = self.cargo.clone();
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+                v.issued = utc_date(now).replace('T', " ").chars().take(16).collect();
+                efb_pages::ops::cargo_content(&v)
+            }
             "performance" => {
                 let mut v = self.perf.clone();
                 let mut to = efb_pages::perf::initial("to");
@@ -2112,11 +3373,50 @@ impl<B: Backend> Efb<B> {
                 }
                 node
             }
-            "checklists" => efb_pages::docs::docs_page(&efb_pages::docs::DocsData::bundled(), m, &Default::default()),
-            "charts" => efb_pages::misc::charts_tab(&Default::default(), true),
-            "throttle" => efb_pages::misc::throttle_content(&Default::default()),
-            "status" => efb_pages::misc::status_tab(&Default::default(), true),
-            "diagnostics" => efb_pages::misc::diagnostics_tab(&Default::default(), true),
+            "checklists" => {
+                let mut st = self.docs_state.clone();
+                if self.focus == Some(Field::DocsQuery) {
+                    st.query = self.edit.display(self.caret_on());
+                }
+                efb_pages::docs::docs_page(&self.docs, m, &st)
+            }
+            "charts" => {
+                let mut c = self.charts.clone();
+                if self.focus == Some(Field::ChartsIcao) {
+                    c.icao = self.edit.display(self.caret_on());
+                }
+                let mut node = efb_pages::misc::charts_tab(&c, true);
+                if let Some(chart) = c.current.and_then(|i| c.list.get(i)) {
+                    let view = self.chart_view(chart.name.as_deref().filter(|n| !n.is_empty()).unwrap_or(&chart.id));
+                    visit(&mut node, &mut |n| {
+                        if n.id.as_deref() == Some("charts-view") {
+                            *n = view.clone();
+                        }
+                    });
+                }
+                node
+            }
+            "throttle" => {
+                let mut node = efb_pages::misc::throttle_content(&self.thr.clone().unwrap_or_default());
+                if let Some(Field::Throttle(k)) = &self.focus {
+                    let text = self.edit.display(self.caret_on());
+                    let act = format!("focus:thr:{k}");
+                    visit(&mut node, &mut |n| {
+                        if n.data.get("act") == Some(&act) {
+                            n.value = Some(text.clone());
+                        }
+                    });
+                }
+                node
+            }
+            "status" => efb_pages::misc::status_tab(&self.app_status(), true),
+            "diagnostics" => {
+                let mut d = self.diag.clone();
+                if self.focus == Some(Field::DiagNote) {
+                    d.note = self.edit.display(self.caret_on());
+                }
+                efb_pages::misc::diagnostics_tab(&d, true)
+            }
             "support" => efb_pages::misc::support_tab(true),
             _ => return None,
         })
@@ -2535,6 +3835,70 @@ fn find_cls<'a>(n: &'a mut Node, c: &str) -> Option<&'a mut Node> {
 }
 
 /// The Performance page's airport (`elevation_ft`, `runways[id, heading, tora_m, ...]`) from the FMS navdb.
+/// `pcMetar`: wind, OAT and QNH out of a METAR.
+pub(super) fn metar_fields(raw: &str) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    let words: Vec<&str> = raw.split_whitespace().collect();
+    if let Some(w) = words.iter().find_map(|w| {
+        let body = w.strip_suffix("KT")?;
+        let body = body.split('G').next()?;
+        let (dir, spd) = body.split_at(3.min(body.len()));
+        ((dir == "VRB" || dir.chars().all(|c| c.is_ascii_digit())) && (2..=3).contains(&spd.len()) && spd.chars().all(|c| c.is_ascii_digit())).then(|| (dir.to_string(), spd.to_string()))
+    }) {
+        out.push(("wdir", if w.0 == "VRB" { String::new() } else { w.0.parse::<u32>().unwrap_or(0).to_string() }));
+        out.push(("wspd", w.1.parse::<u32>().unwrap_or(0).to_string()));
+    }
+    let temp = |t: &str| -> Option<i32> {
+        let (neg, n) = t.strip_prefix('M').map_or((false, t), |n| (true, n));
+        (n.len() == 2 && n.chars().all(|c| c.is_ascii_digit())).then(|| n.parse::<i32>().ok().map(|v| if neg { -v } else { v }))?
+    };
+    if let Some(t) = words.iter().find_map(|w| w.split_once('/').filter(|(_, b)| b.is_empty() || temp(b).is_some()).and_then(|(a, _)| temp(a))) {
+        out.push(("oat", t.to_string()));
+    }
+    let digits4 = |w: &str, p: char| w.strip_prefix(p).filter(|d| d.len() == 4 && d.chars().all(|c| c.is_ascii_digit())).and_then(|d| d.parse::<f64>().ok());
+    if let Some(q) = words.iter().find_map(|w| digits4(w, 'Q')) {
+        out.push(("qnh", format!("{}", q)));
+    } else if let Some(a) = words.iter().find_map(|w| digits4(w, 'A')) {
+        out.push(("qnh", format!("{}", (a / 100.0 * 33.8639).round())));
+    }
+    out
+}
+
+/// Rain or drizzle in the METAR's weather groups.
+fn metar_wet(raw: &str) -> bool {
+    raw.split_whitespace().any(|w| {
+        let w = w.trim_start_matches(['-', '+']).trim_start_matches("VC");
+        let w = w.strip_prefix("SH").or_else(|| w.strip_prefix("TS")).unwrap_or(w);
+        w.starts_with("RA") || w.starts_with("DZ")
+    })
+}
+
+/// The chart stage's height in CSS pixels, below the source bar and the viewer's tools.
+const CHART_STAGE_H: f64 = 700.0;
+
+/// `foSlug`: the phrase key a checklist line is recorded under.
+fn fo_slug(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+        } else if !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    out.trim_matches('_').chars().take(60).collect()
+}
+
+/// `foResponse`: the recorded answer to a line, or "checked" for one without a set value.
+fn fo_response(value: &str) -> String {
+    let slug = fo_slug(value);
+    if value.is_empty() || value.contains("__") || slug.is_empty() {
+        "checked".into()
+    } else {
+        format!("r_{slug}")
+    }
+}
+
 pub(super) fn perf_airport(db: &dyn fms::navdb::NavDatabase, icao: &str) -> Value {
     let Some(ap) = db.airport(icao) else { return json!({ "error": "Unknown airport" }) };
     let runways: Vec<Value> = db

@@ -378,3 +378,213 @@ fn performance_airport_comes_from_the_navdb() {
     assert!(ap["runways"][0]["tora_m"].as_f64().unwrap() > 3000.);
     assert_eq!(super::engine::perf_airport(&db, "ZZZZ")["error"], "Unknown airport");
 }
+
+#[test]
+fn a_settings_slider_drags_and_saves() {
+    let mut efb = Efb::new(FileBackend::new("slider"));
+    efb.locked = false;
+    efb.activate("tab:settings");
+    efb.activate("st-cat:1");
+    let html = page(&mut efb);
+    let act = "range:SOUND_LEVEL_MASTER";
+    assert!(html.contains(&format!("data-act=\"{act}\"")), "no slider act in the page");
+    let nodes = efb.nodes().to_vec();
+    let idx = hit::find_act(&nodes, act).unwrap_or_else(|| panic!("no element with act {act}"));
+    let mut boxes = vec![Rect::default(); nodes.len()];
+    boxes[0] = Rect::new(0., 0., 1430., 1000.);
+    let mut p = Some(idx);
+    while let Some(i) = p {
+        boxes[i] = Rect::new(100., 100., 200., 20.);
+        p = nodes[i].parent.filter(|&q| q != 0);
+    }
+    efb.set_boxes(boxes);
+    assert!(efb.pointer(150., 110., 0, 0));
+    assert!(efb.pointer(200., 110., 1, 0));
+    assert!(efb.pointer(200., 110., 2, 0));
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&efb.backend.path).unwrap()).unwrap();
+    assert_eq!(saved["SOUND_LEVEL_MASTER"], "50");
+}
+
+#[test]
+fn metar_gives_wind_oat_and_qnh() {
+    let f = |m: &str| super::engine::metar_fields(m).into_iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ");
+    assert_eq!(f("EGLL 031020Z 24012G22KT 9999 -RA BKN012 08/M02 Q1003"), "wdir=240 wspd=12 oat=8 qnh=1003");
+    assert_eq!(f("KJFK 031051Z VRB03KT 10SM M05/M10 A3012"), "wdir= wspd=3 oat=-5 qnh=1020");
+    assert_eq!(f(""), "");
+}
+
+#[test]
+fn from_aircraft_fills_the_performance_inputs() {
+    let mut efb = Efb::new(FileBackend::new("perf-ac"));
+    efb.locked = false;
+    efb.activate("tab:performance");
+    efb.perf_vars = [("A32NX_AIRFRAME_GW", 512_340.0), ("A32NX_AIRFRAME_GW_CG_PERCENT_MAC", 31.27), ("AMBIENT TEMPERATURE", 21.4), ("SEA LEVEL PRESSURE", 1008.6), ("AMBIENT WIND DIRECTION", 271.0), ("AMBIENT WIND VELOCITY", 9.6)]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+    efb.activate("pc:aircraft:to");
+    let g = |k: &str| efb.perf.to.get(k).cloned().unwrap_or_default();
+    assert_eq!((g("tow"), g("cg"), g("oat"), g("qnh"), g("wdir"), g("wspd")), ("512.3".into(), "31.3".into(), "21".into(), "1009".into(), "271".into(), "10".into()));
+}
+
+#[test]
+fn throttle_calibration_page_loads_edits_and_sets_detents() {
+    let mut efb = Efb::new(FileBackend::new("throttle"));
+    efb.locked = false;
+    efb.activate("tab:throttle");
+    let html = page(&mut efb);
+    assert!(html.contains("Throttle calibration"), "the page still says to start X-Plane");
+    assert!(html.contains("data-act=\"thr:set:2\""));
+    let before = html.matches(" checked=\"\"").count();
+    efb.activate("thr:enabled");
+    assert_eq!(page(&mut efb).matches(" checked=\"\"").count(), before + 1);
+    efb.activate("focus:thr:band:3");
+    page(&mut efb);
+    for _ in 0..8 {
+        efb.activate("kb:bksp");
+    }
+    for c in ['0', '.', '1'] {
+        efb.activate(&format!("kb:char:{}", c as u32));
+    }
+    assert!(efb.key(27, vk::ESCAPE, vk::DOWN_FLAG));
+    let html = page(&mut efb);
+    let start = html[..html.find("focus:thr:band:3").unwrap()].rfind("<input").unwrap();
+    let tag = &html[start..start + html[start..].find('>').unwrap()];
+    assert!(tag.contains("value=\"0.100\""), "band edited: {}", tag.split(" data-cs").next().unwrap_or(tag));
+    efb.activate("thr:set:2");
+    assert!(page(&mut efb).contains("No throttle axis is assigned in X-Plane."));
+}
+
+#[test]
+fn cargo_page_counts_special_loads_and_builds_the_notoc() {
+    let mut efb = Efb::new(FileBackend::new("cargo"));
+    efb.locked = false;
+    efb.activate("tab:cargo");
+    efb.activate("cargo:plus:gen");
+    efb.activate("cargo:plus:gen");
+    efb.activate("cargo:minus:gen");
+    let html = page(&mut efb);
+    assert!(html.contains("3,000 kg") || html.contains("3000 kg"), "one PMC pallet in the FWD hold");
+    assert!(html.contains("NOTOC"));
+}
+
+#[test]
+fn documents_page_ticks_folds_pins_and_zooms() {
+    let mut efb = Efb::new(FileBackend::new("docs"));
+    efb.locked = false;
+    efb.activate("tab:checklists");
+    let html = page(&mut efb);
+    assert!(html.contains("data-act=\"docs:fold:card:n:0\""), "checklist cards are pressable");
+    efb.activate("docs:fold:card:n:0");
+    let html = page(&mut efb);
+    let tick = html.split("data-act=\"docs:tick:n:0:").nth(1).and_then(|r| r.split('"').next()).expect("a tickable line").to_string();
+    efb.activate(&format!("docs:tick:n:0:{tick}"));
+    assert!(efb.docs_state.ticks.get("n:0").is_some_and(|t| t.contains(&tick.parse::<usize>().unwrap())));
+    efb.activate("docs:complete:n:0");
+    assert!(!efb.docs_state.folds.contains("card:n:0"), "COMPLETE closes the card");
+    efb.activate("docs:sel:n:0");
+    efb.activate("docs:pin:n:0");
+    assert_eq!(efb.docs_state.pins, vec!["n:0".to_string()]);
+    efb.activate("docs:zoom:in");
+    assert!((efb.docs_state.zoom - 1.1).abs() < 1e-9);
+    efb.activate("docs:reset-all");
+    assert!(efb.docs_state.ticks.is_empty());
+}
+
+#[test]
+fn status_diagnostics_and_support_pages_render_from_the_plugin() {
+    let mut efb = Efb::new(FileBackend::new("status"));
+    efb.locked = false;
+    efb.activate("tab:status");
+    assert!(page(&mut efb).contains("X-Plane: connected"));
+    efb.activate("tab:diagnostics");
+    efb.tick(5000.0);
+    let html = efb.document().map(str::to_string).unwrap_or_default();
+    assert!(html.contains("Not capturing this session") || html.contains("Capturing to"), "diagnostics state shown");
+    efb.activate("tab:support");
+    assert!(page(&mut efb).contains("data-act=\"action:open-logs\""));
+}
+
+#[test]
+fn failures_schedule_panel_opens_and_takes_a_trigger() {
+    let _g = crate::failures::tests::serial();
+    let mut efb = Efb::new(FileBackend::new("fs"));
+    efb.locked = false;
+    efb.activate("tab:failures");
+    efb.activate("fs:toggle");
+    let html = page(&mut efb);
+    assert!(html.contains("data-act=\"fs:go\""), "the schedule form is open");
+    efb.activate("opt:fs:when=aboveSpeed");
+    page(&mut efb);
+    efb.activate("fs:value");
+    for c in ['1', '2', '0'] {
+        efb.activate(&format!("kb:char:{}", c as u32));
+    }
+    assert!(efb.key(27, vk::ESCAPE, vk::DOWN_FLAG));
+    assert!(page(&mut efb).contains("value=\"120\""));
+}
+
+/// The Charts page with an FAA chart drawn by PDFium on the efbx display, fitted, then zoomed and dragged: `A380_PDFIUM_DIR`, `A380_HTML_UI`, `A380_CHART_OUT`.
+#[cfg(feature = "native-displays")]
+#[test]
+#[ignore]
+fn charts_page_draws_a_pdf_chart_on_the_display() {
+    use crate::native_displays::{Display, Inputs};
+    let out = PathBuf::from(std::env::var("A380_CHART_OUT").unwrap());
+    let cache = out.join("cache");
+    std::env::set_var("A380_CHART_CACHE", &cache);
+    std::env::set_var("A380_IMAGE_DIR", &cache);
+    crate::native_displays::load().unwrap();
+    let _ = crate::native_displays::gpu_init();
+    let mut display = Display::new("efbx", "").expect("efbx display");
+    let (w, h) = display.size();
+    let mut draw = |html: &str, name: &str| -> Vec<Rect> {
+        let mut inputs = Inputs::try_new().unwrap();
+        inputs.set_bus(super::host::DOM_TOPIC, &serde_json::to_string(html).unwrap());
+        inputs.set_dpr(1.5);
+        let (pw, ph) = ((w as f64 * 1.5) as u32, (h as f64 * 1.5) as u32);
+        let mut px = vec![0u8; pw as usize * ph as usize * 4];
+        display.draw(&inputs, &mut px, pw, ph, pw as usize * 4).unwrap();
+        std::fs::write(out.join(name), super::pdf::encode_png(pw, ph, &px)).unwrap();
+        display.boxes().iter().map(|b| Rect::new(b[0] as f64, b[1] as f64, b[2] as f64, b[3] as f64)).collect()
+    };
+    let mut efb = Efb::new(FileBackend::new("chart-draw"));
+    efb.locked = false;
+    efb.activate("tab:charts");
+    efb.charts.list = serde_json::from_value(serde_json::json!([{ "id": "APD", "name": "AIRPORT DIAGRAM", "category": "Airport", "kind": "pdf", "url": "https://aeronav.faa.gov/d-tpp/2613/00375AD.PDF" }])).unwrap();
+    efb.charts.current = Some(0);
+    let mut html = String::new();
+    for _ in 0..600 {
+        efb.tick(1.0);
+        if let Some(d) = efb.document() {
+            html = d.to_string();
+        }
+        if html.contains("-0-d.png") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(html.contains("chart:pan"), "the viewer is on the page");
+    let boxes = draw(&html, "1-first.png");
+    efb.set_boxes(boxes);
+    let html = page(&mut efb);
+    let boxes = draw(&html, "2-fit.png");
+    efb.set_boxes(boxes);
+    efb.activate("chart:zoom-in");
+    efb.activate("chart:zoom-in");
+    efb.pointer(900.0, 600.0, 0, 0);
+    efb.pointer(700.0, 400.0, 1, 0);
+    efb.pointer(700.0, 400.0, 2, 0);
+    let html = page(&mut efb);
+    draw(&html, "3-zoomed.png");
+    efb.charts.night = true;
+    for _ in 0..200 {
+        let html = page(&mut efb);
+        if html.contains("-n.png") {
+            draw(&html, "4-night.png");
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("no night sheet");
+}

@@ -117,12 +117,23 @@ impl Backend for PluginBackend {
                 Ok(()) => (200, "{\"ok\":true}".into()),
                 Err(m) => (400, json!({ "ok": false, "message": m }).to_string()),
             }),
-            _ => None,
+            _ => {
+                let (p, q) = path.split_once('?').unwrap_or((path, ""));
+                crate::oit_files::route(method, p, q, body)
+            }
         }
     }
 
     fn app_action(&mut self, name: &str) -> Option<String> {
-        Some(format!("{name}: needs the A380 for X-Plane 12 app"))
+        match name {
+            "restart-displays" | "restart-all" | "restart-systems" => return Some("Reload the aircraft to restart the screens and the systems".into()),
+            _ => {}
+        }
+        let root = self.root.clone()?;
+        let aircraft_dir = crate::js_bridge::plugin_dir().and_then(|p| Some(p.parent()?.parent()?.to_path_buf())).unwrap_or_default();
+        let paths = crate::efb_web::Paths { xplane_root: root, aircraft_dir, ui_dir: Default::default() };
+        let r = crate::efb_web::action(&paths, name, &|| {});
+        r["message"].as_str().map(str::to_string).or_else(|| (r["ok"] == serde_json::Value::Bool(true)).then(|| "Opened".to_string()))
     }
 
     fn fetch(&mut self, url: &str) -> Option<(u16, String)> {
@@ -157,6 +168,7 @@ struct Host {
     gc_at: f64,
     ground_at: f64,
     fap_at: f64,
+    perf_at: f64,
 }
 
 thread_local! {
@@ -168,7 +180,7 @@ fn with<R>(f: impl FnOnce(&mut Host) -> R) -> Option<R> {
         let mut g = cell.try_borrow_mut().ok()?;
         if g.is_none() {
             let backend = PluginBackend { root: crate::xp::system_path(), clipboard: String::new() };
-            *g = Some(Host { efb: Efb::new(backend), started: Instant::now(), published_scroll: String::new(), var_names: Vec::new(), vars_at: f64::NEG_INFINITY, pb_at: f64::NEG_INFINITY, gc_at: f64::NEG_INFINITY, ground_at: f64::NEG_INFINITY, fap_at: f64::NEG_INFINITY });
+            *g = Some(Host { efb: Efb::new(backend), started: Instant::now(), published_scroll: String::new(), var_names: Vec::new(), vars_at: f64::NEG_INFINITY, pb_at: f64::NEG_INFINITY, gc_at: f64::NEG_INFINITY, ground_at: f64::NEG_INFINITY, fap_at: f64::NEG_INFINITY, perf_at: f64::NEG_INFINITY });
         }
         g.as_mut().map(f)
     })
@@ -198,6 +210,14 @@ pub fn tick(get: &dyn Fn(&str) -> Option<f64>) {
                 h.var_names = h.efb.study_var_names();
             }
             h.efb.study_vars = h.var_names.iter().filter_map(|n| Some((n.clone(), Value::from(get(n)?)))).collect();
+        }
+        if h.efb.tab == "atc" && now - h.perf_at >= 1000.0 {
+            h.perf_at = now;
+            h.efb.atc_vars = super::engine::ATC_VARS.iter().filter_map(|n| Some((n.to_string(), get(n)?))).collect();
+        }
+        if h.efb.tab == "performance" && now - h.perf_at >= 1000.0 {
+            h.perf_at = now;
+            h.efb.perf_vars = super::engine::PERF_VARS.iter().filter_map(|n| Some((n.to_string(), get(n)?))).collect();
         }
         if now - h.gc_at >= 1000.0 {
             h.gc_at = now;

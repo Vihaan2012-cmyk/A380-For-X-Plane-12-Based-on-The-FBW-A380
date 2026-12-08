@@ -426,6 +426,14 @@ fn plain_count(lines: &[DocLine]) -> usize {
     lines.iter().filter(|l| l.plain()).count()
 }
 
+/// The tickable lines of a checklist in reading order: index, challenge and response.
+pub fn plain_lines(lines: &[DocLine]) -> Vec<(usize, String, String)> {
+    let blocks = doc_blocks(lines);
+    let mut order = Vec::new();
+    collect_plain(&blocks, &mut order);
+    order.into_iter().map(|j| (j, lines[j].0.clone(), lines[j].1.clone())).collect()
+}
+
 pub fn doc_lines(id: &str, lines: &[DocLine], st: &DocsState) -> Vec<Node> {
     let empty = BTreeSet::new();
     let ticks = st.ticks.get(id).unwrap_or(&empty);
@@ -447,7 +455,7 @@ pub fn doc_lines(id: &str, lines: &[DocLine], st: &DocsState) -> Vec<Node> {
                 collect_plain(&b.kids, &mut actions);
                 let complete = !actions.is_empty() && actions.iter().all(|a| ticks.contains(a));
                 let dot = el("span", "qd-dot").class_if("open", !closed).class_if("done", complete);
-                into.push(el("button", "qd-cond").attr("type", "button").child(dot).child(Node::new("span").text(&ln.0)));
+                into.push(el("button", "qd-cond").attr("type", "button").act(&format!("docs:fold:{id}#{}", b.j)).child(dot).child(Node::new("span").text(&ln.0)));
                 let mut block = el("div", "qd-block").class_if("closed", closed);
                 if !closed {
                     let mut kids = Vec::new();
@@ -464,6 +472,7 @@ pub fn doc_lines(id: &str, lines: &[DocLine], st: &DocsState) -> Vec<Node> {
                 .class_if("amber", ln.has('a'))
                 .class_if("red", ln.has('r'))
                 .child(span("qd-n", &ln.0));
+            let row = if ln.has('b') { row } else { row.act(&format!("docs:tick:{id}:{}", b.j)) };
             let row = if ln.1.is_empty() { row } else { row.child(el("span", "qd-dots")).child(span("qd-v", &ln.1)) };
             into.push(row);
             draw(&b.kids, id, ticks, current, st, into);
@@ -474,7 +483,7 @@ pub fn doc_lines(id: &str, lines: &[DocLine], st: &DocsState) -> Vec<Node> {
     out
 }
 
-fn fo_button(m: &EfbModel, st: &DocsState) -> Node {
+fn fo_button(m: &EfbModel, st: &DocsState, id: &str) -> Node {
     let copilot = st.copilot || m.settings.get("xphfbw.copilotMode").is_some_and(|v| v == "true");
     let mode = if copilot { "solo" } else { m.settings.get("xphfbw.copilotChecklist").map(String::as_str).unwrap_or("") };
     let text = match mode {
@@ -482,7 +491,7 @@ fn fo_button(m: &EfbModel, st: &DocsState) -> Node {
         "solo" => "F/O RUNS IT",
         _ => "F/O READS",
     };
-    button("", text).attr("type", "button")
+    button("", text).attr("type", "button").attr_if("disabled", mode == "off").act(&format!("docs:fo:{id}"))
 }
 
 fn doc_title(text: &str, tone: Option<&str>, band: bool) -> Node {
@@ -502,7 +511,7 @@ fn doc_page(data: &DocsData, m: &EfbModel, st: &DocsState, leaf: &Leaf) -> Vec<N
     match &leaf.kind {
         Kind::NormalAll => {
             body.push(doc_title("NORMAL CHECKLIST", None, false));
-            body.push(el("div", "qd-tools").child(button("", "RESET ALL").attr("type", "button")));
+            body.push(el("div", "qd-tools").child(button("", "RESET ALL").attr("type", "button").act("docs:reset-normal")));
             for (i, c) in data.normal.iter().enumerate() {
                 let id = format!("n:{i}");
                 let open = st.folds.contains(&format!("card:{id}"));
@@ -510,6 +519,7 @@ fn doc_page(data: &DocsData, m: &EfbModel, st: &DocsState, leaf: &Leaf) -> Vec<N
                 body.push(
                     el("button", "qd-card")
                         .attr("type", "button")
+                        .act(&format!("docs:fold:card:{id}"))
                         .class_if("open", open)
                         .class_if("done", done)
                         .child(Node::new("span").text(&format!("{} CHECKLIST", c.t)))
@@ -518,9 +528,9 @@ fn doc_page(data: &DocsData, m: &EfbModel, st: &DocsState, leaf: &Leaf) -> Vec<N
                 if open {
                     body.push(
                         el("div", "qd-cardbody")
-                            .child(el("div", "qd-tools").child(fo_button(m, st)))
+                            .child(el("div", "qd-tools").child(fo_button(m, st, &id)))
                             .children(doc_lines(&id, &c.i, st))
-                            .child(button("qd-complete", "COMPLETE").attr("type", "button")),
+                            .child(button("qd-complete", "COMPLETE").attr("type", "button").act(&format!("docs:complete:{id}"))),
                     );
                 }
             }
@@ -528,7 +538,7 @@ fn doc_page(data: &DocsData, m: &EfbModel, st: &DocsState, leaf: &Leaf) -> Vec<N
         Kind::Normal(i) => {
             let c = &data.normal[*i];
             body.push(doc_title(&format!("{} CHECKLIST", leaf.t), None, false));
-            body.push(el("div", "qd-tools").child(fo_button(m, st)));
+            body.push(el("div", "qd-tools").child(fo_button(m, st, &leaf.id)));
             body.extend(doc_lines(&leaf.id, &c.i, st));
         }
         Kind::Deferred(i) => {
@@ -562,6 +572,7 @@ pub fn docs_page(data: &DocsData, m: &EfbModel, st: &DocsState) -> Node {
                 .class_if("open", open)
                 .class_if("top", depth == 0)
                 .style(&format!("padding-left:{}px", 10 + depth * 12))
+                .act(&format!("docs:fold:{}", n.key))
                 .child(Node::new("span").text(&n.t))
                 .child(span("qd-chev", if open { "\u{2304}" } else { "\u{203a}" })),
         );
@@ -575,6 +586,7 @@ pub fn docs_page(data: &DocsData, m: &EfbModel, st: &DocsState) -> Node {
             out.push(
                 Node::el("button", &tone_cls("qd-leaf", l.id == st.sel, &l.tone))
                     .attr("type", "button")
+                    .act(&format!("docs:sel:{}", l.id))
                     .style(&format!("padding-left:{}px", 22 + depth * 12))
                     .text(&l.t),
             );
@@ -585,7 +597,7 @@ pub fn docs_page(data: &DocsData, m: &EfbModel, st: &DocsState) -> Node {
     if !pins.is_empty() && q.is_empty() {
         tree.push(label("qd-pinhead", "PINNED"));
         for l in &pins {
-            tree.push(Node::el("button", &tone_cls("qd-leaf", l.id == st.sel, &l.tone)).attr("type", "button").style("padding-left:12px").text(&l.t));
+            tree.push(Node::el("button", &tone_cls("qd-leaf", l.id == st.sel, &l.tone)).attr("type", "button").act(&format!("docs:sel:{}", l.id)).style("padding-left:12px").text(&l.t));
         }
         tree.push(el("div", "qd-sep"));
     }
@@ -596,8 +608,8 @@ pub fn docs_page(data: &DocsData, m: &EfbModel, st: &DocsState) -> Node {
         .child(label("qd-h1", "Documents"))
         .child(
             el("div", "qd-search")
-                .child(Node::new("input").attr("type", "text").attr("placeholder", "Search documents").value(&st.query))
-                .child(button("qd-x", "\u{00d7}").attr("type", "button")),
+                .child(Node::new("input").attr("type", "text").attr("placeholder", "Search documents").value(&st.query).act("focus:docs-q"))
+                .child(button("qd-x", "\u{00d7}").attr("type", "button").act("docs:clear")),
         )
         .child(el("div", "qd-tree").children(tree));
     let mut main = el("div", "qd-main");
@@ -608,18 +620,18 @@ pub fn docs_page(data: &DocsData, m: &EfbModel, st: &DocsState) -> Node {
         main = main.child(
             el("div", "qd-crumbrow")
                 .child(label("qd-crumb", &crumb.join("  >  ")))
-                .child(button("qd-pin", if pinned { "PINNED" } else { "PIN" }).class_if("on", pinned).attr("type", "button")),
+                .child(button("qd-pin", if pinned { "PINNED" } else { "PIN" }).class_if("on", pinned).attr("type", "button").act(&format!("docs:pin:{}", leaf.id))),
         );
         body = body.children(doc_page(data, m, st, leaf));
     }
     let zoom_pct = format!("{}%", (st.zoom * 100.0).round() as i64);
     main = main.child(body).child(
         el("div", "qd-foot").child(span("qd-sim", "FOR FLIGHT SIMULATOR USE ONLY")).child(
-            el("div", "qd-tools").child(button("qd-btn", "RESET ALL").attr("type", "button")).child(
+            el("div", "qd-tools").child(button("qd-btn", "RESET ALL").attr("type", "button").act("docs:reset-all")).child(
                 el("div", "qd-zoom")
-                    .child(button("qd-btn qd-z", "\u{2212}").attr("type", "button"))
+                    .child(button("qd-btn qd-z", "\u{2212}").attr("type", "button").act("docs:zoom:out"))
                     .child(Node::new("span").text(&zoom_pct))
-                    .child(button("qd-btn qd-z", "+").attr("type", "button")),
+                    .child(button("qd-btn qd-z", "+").attr("type", "button").act("docs:zoom:in")),
             ),
         ),
     );

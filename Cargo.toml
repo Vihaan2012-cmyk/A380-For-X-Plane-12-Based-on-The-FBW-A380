@@ -28,6 +28,7 @@ oxc = { version = "0.150", features = ["transformer", "codegen", "semantic"], op
 lyon_tessellation = { version = "1.0", optional = true }
 ab_glyph = { version = "0.2", optional = true }
 png = { version = "0.17", optional = true }
+zune-jpeg = { version = "0.5", optional = true }
 # The map data (src/mapdata): X-Plane's 7z-compressed DSF scenery for the
 # terrain map, gzip for its tile cache, and JSON for FlyByWire's SimBridge
 # and AMDB messages.
@@ -85,7 +86,7 @@ deep_electrical = { path = "crates/deep_electrical" }
 default = []
 # QuickJS with an Oxc TypeScript/JSX loader, for FlyByWire's TypeScript, and
 # the screens FlyByWire's instruments draw on.
-js = ["dep:rquickjs", "dep:oxc", "dep:lyon_tessellation", "dep:ab_glyph", "dep:png"]
+js = ["dep:rquickjs", "dep:oxc", "dep:lyon_tessellation", "dep:ab_glyph", "dep:png", "dep:zune-jpeg"]
 # No new dependencies: only widens some already-crate-private items (Vars,
 # Xplm::dummy) to `pub` and re-exports otherwise-private modules that are
 # already written to run offline (breakers/circuits/failures/wear/

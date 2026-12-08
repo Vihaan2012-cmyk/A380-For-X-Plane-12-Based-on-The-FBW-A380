@@ -90,7 +90,6 @@ struct Api {
 }
 
 const FPDF_ANNOT: c_int = 0x01;
-const FPDF_LCD_TEXT: c_int = 0x02;
 
 /// PDFium loaded at run time from the plugin folder, with rendered pages cached as PNG files.
 pub struct Pdfium {
@@ -217,7 +216,7 @@ impl PdfRenderer for Pdfium {
         }
         let rgba = unsafe {
             (a.FPDFBitmap_FillRect)(bmp, 0, 0, w as c_int, h as c_int, 0xFFFF_FFFF);
-            (a.FPDF_RenderPageBitmap)(bmp, page, 0, 0, w as c_int, h as c_int, 0, FPDF_ANNOT | FPDF_LCD_TEXT);
+            (a.FPDF_RenderPageBitmap)(bmp, page, 0, 0, w as c_int, h as c_int, 0, FPDF_ANNOT);
             let stride = (a.FPDFBitmap_GetStride)(bmp).max(0) as usize;
             let buf = (a.FPDFBitmap_GetBuffer)(bmp) as *const u8;
             let bgra = std::slice::from_raw_parts(buf, stride * h as usize);
@@ -251,7 +250,7 @@ pub fn bgra_rows_to_rgba(bgra: &[u8], stride: usize, w: usize, h: usize) -> Vec<
     out
 }
 
-fn fnv64(b: &[u8]) -> u64 {
+pub(crate) fn fnv64(b: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for x in b {
         h ^= *x as u64;

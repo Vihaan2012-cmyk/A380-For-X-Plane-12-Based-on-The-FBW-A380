@@ -114,6 +114,16 @@ struct Hold {
 
 const HOLDS: [Hold; 3] = [Hold { key: "fwd", name: "FWD hold", max_kg: 28577.0 }, Hold { key: "aft", name: "AFT hold", max_kg: 20310.0 }, Hold { key: "bulk", name: "Bulk hold", max_kg: 2513.0 }];
 
+/// The three lower-deck holds: key, name and structural limit in kg.
+pub fn cargo_holds() -> [(&'static str, &'static str, f64); 3] {
+    HOLDS.map(|h| (h.key, h.name, h.max_kg))
+}
+
+/// Whether the special-loads list has an item with this id.
+pub fn cargo_item_exists(id: &str) -> bool {
+    ITEMS.iter().any(|it| it.id == id)
+}
+
 fn hold(k: &str) -> &'static Hold {
     HOLDS.iter().find(|h| h.key == k).unwrap()
 }

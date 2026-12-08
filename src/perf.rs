@@ -10,6 +10,8 @@ const REPORT_EVERY: Duration = Duration::from_secs(10);
 /// Screen pixels copied into X-Plane's textures since the last report.
 pub static UPLOADED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// X-Plane's reads of our datarefs (object animations, other plugins), each a call into this plugin.
+/// The plugin's last reported ms per frame, as f64 bits, for the EFB's Status page.
+pub static PLUGIN_MS_BITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static DATAREF_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 thread_local! {
@@ -181,6 +183,7 @@ pub fn end_frame() {
             let sum: f64 = totals.iter().filter(|(label, _)| !label.starts_with("of the ")).map(|(_, d)| d.as_secs_f64()).sum::<f64>() * 1000. / frames;
             let top: Vec<String> =
                 totals.iter().filter(|(_, d)| d.as_secs_f64() * 1000. / frames >= 0.02).map(|(label, d)| format!("{label} {:.2}", d.as_secs_f64() * 1000. / frames)).collect();
+            PLUGIN_MS_BITS.store(sum.to_bits(), std::sync::atomic::Ordering::Relaxed);
             let fps = frames / l.since.elapsed().as_secs_f64();
             let mb = UPLOADED_BYTES.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames / 1_048_576.;
             let mut screens = SCREEN_BYTES.with(|s| std::mem::take(&mut *s.borrow_mut()));

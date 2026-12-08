@@ -127,7 +127,15 @@ supported by FlyByWire Simulations, Microsoft, Laminar Research or Airbus.
    The texture and model conversion library: MIT License, see
    Converter/LICENSE.
 
-18. Trademarks
+18. PDFium (plugins/fbw_a380_systems/64/pdfium.dll)
+   The EFB and OIT render charts with PDFium, a Chromium project,
+   https://pdfium.googlesource.com/pdfium/
+   BSD 3-Clause License. PDFium's own notice and those of the libraries it
+   carries (FreeType, HarfBuzz, ICU, libjpeg-turbo, libpng, OpenJPEG, zlib,
+   lcms, Abseil, AGG, Highway and others) ship beside it in
+   plugins/fbw_a380_systems/64/pdfium-licenses/.
+
+19. Trademarks
    Airbus and A380 are Airbus trademarks, used only to identify the aircraft.
    Airline and ground handling company names and logos are their owners'
    trademarks, used only to identify them.
