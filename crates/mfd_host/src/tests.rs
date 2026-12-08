@@ -546,3 +546,25 @@ fn cpny_wind_request_shows_pending_then_offers_insert_and_clear() {
     assert!(matches!(m.act(&src, "c|item:CAPT_MFD_cpnywind_0")[..], [Out::Fms(HostCommand::Plan(Plan::InsertWindUplink { plan: PlanRef::Active }))]));
     assert!(matches!(m.act(&src, "c|item:mfd-fms-wind-cpny-wind-request_1")[..], [Out::Fms(HostCommand::WindUplinkDelete { plan: 0 })]));
 }
+
+#[test]
+fn display_pos_sensors_shows_the_sensor_block_and_freeze_stamps_the_time() {
+    // Tester, 8 Dec: the button highlighted under the pointer and did nothing.
+    let snap = snapshot();
+    let vars = |n: &str| if n == "E:ZULU TIME" { 3600. + 23. * 60. } else { 0. };
+    let src = Sources::from_snapshot(&snap, &vars, &[]);
+    let mut m = Mfd::default();
+    m.capt.navigate("fms/position/monitor");
+    assert!(!model::position_monitor(&m.capt, &src).sensors_visible);
+    m.act(&src, "c|btn:DISPLAY POS SENSORS");
+    assert!(model::position_monitor(&m.capt, &src).sensors_visible, "DISPLAY shows them");
+    m.act(&src, "c|btn:HIDE POS SENSORS");
+    assert!(!model::position_monitor(&m.capt, &src).sensors_visible, "HIDE puts them away again");
+
+    m.act(&src, "c|btn:FREEZE POS DATA");
+    let frozen = model::position_monitor(&m.capt, &src);
+    assert!(frozen.frozen);
+    assert_eq!(frozen.frozen_time, "01:23");
+    m.act(&src, "c|btn:UNFREEZE POS DATA");
+    assert!(!model::position_monitor(&m.capt, &src).frozen);
+}

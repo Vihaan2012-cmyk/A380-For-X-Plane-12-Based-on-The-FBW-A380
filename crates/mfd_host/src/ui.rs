@@ -43,6 +43,10 @@ pub struct UiState {
     pub step_new: (Option<usize>, Option<f64>),
     /// STEP NOT ALLOWED AT <wpt> after a refused step.
     pub step_refused: Option<String>,
+    /// POSITION/MONITOR: the DISPLAY POS SENSORS button shows the sensor block.
+    pub pos_sensors: bool,
+    /// POSITION/MONITOR: FREEZE POS DATA, and the UTC it was pressed at.
+    pub pos_frozen: Option<String>,
 }
 
 impl Ord for Page {
@@ -90,6 +94,8 @@ impl UiState {
             cleared_messages: Vec::new(),
             step_new: (None, None),
             step_refused: None,
+            pos_sensors: false,
+            pos_frozen: None,
         }
     }
 

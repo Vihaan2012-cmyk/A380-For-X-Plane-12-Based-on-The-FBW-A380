@@ -568,6 +568,17 @@ fn button(ui: &mut UiState, src: &Sources, label: &str) -> Vec<Out> {
         };
     }
     match label {
+        // POSITION/MONITOR, FBW `PositionMonitorPage`: the sensor block and the frozen snapshot.
+        "DISPLAY POS SENSORS" | "HIDE POS SENSORS" => ui.pos_sensors = !ui.pos_sensors,
+        "FREEZE POS DATA" | "UNFREEZE POS DATA" => {
+            ui.pos_frozen = match ui.pos_frozen {
+                Some(_) => None,
+                None => {
+                    let day = src.var("E:ZULU TIME").max(0.) as u64 % 86_400;
+                    Some(format!("{:02}:{:02}", day / 3600, (day % 3600) / 60))
+                }
+            }
+        }
         "RETURN" => ui.navigate("back"),
         "CLOSE" => ui.message_list_open = false,
         "MSG LIST" => ui.message_list_open = true,
