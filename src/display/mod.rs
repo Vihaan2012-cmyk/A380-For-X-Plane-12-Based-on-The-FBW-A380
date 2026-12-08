@@ -437,6 +437,7 @@ fn native_route() -> Option<NativeRoute> {
         let mut route = native_route_for(screen::Native::idle(selection)?);
         route.inline = screen::Inline::new(selection, Box::new(crate::native_displays::inputs::live_feed()));
         log(&format!("native displays: {} screens from {}", selection.targets.len(), screen::ENV));
+        NATIVE_SCREENS.store(selection.targets.len(), Ordering::Relaxed);
         return Some(route);
     }
     if !selection.is_empty() && std::env::var("FBW_NATIVE_SHARE").as_deref() != Ok("0") {
@@ -447,8 +448,12 @@ fn native_route() -> Option<NativeRoute> {
     }
     let route = native_route_for(screen::Native::start_with(selection, (0..crate::native_displays::screen::render_threads()).map(|_| Box::new(crate::native_displays::inputs::live_feed()) as Box<dyn screen::Feed>).collect())?);
     log(&format!("native displays: {} screens from {}", selection.targets.len(), screen::ENV));
+    NATIVE_SCREENS.store(selection.targets.len(), Ordering::Relaxed);
     Some(route)
 }
+
+/// How many screens the native renderer draws, for the EFB's Status page.
+pub static NATIVE_SCREENS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(feature = "native-displays")]
 fn native_route_for(source: crate::native_displays::screen::Native) -> NativeRoute {
@@ -1619,7 +1624,9 @@ impl Displays {
             _ if self.screens[screen].pressed => (Pointer::Drag, button),
             _ => (Pointer::Move, button),
         };
-        if id == "SCREEN_EFB" && crate::efb_native::host::pointer(cx, cy, kind as i32, button) {
+        // The EFB counts wheel clicks; the screens carry a DOM-style delta.
+        let efb_button = if matches!(kind, Pointer::Wheel) { bridge_wheel_clicks(delta).round() as i32 } else { button };
+        if id == "SCREEN_EFB" && crate::efb_native::host::pointer(cx, cy, kind as i32, efb_button) {
             return true;
         }
         if id == MFD_SCREEN && matches!(kind, Pointer::Move) && crate::native_displays::input::is_native(MFD_SCREEN) {
@@ -1778,6 +1785,10 @@ impl Displays {
         if status == xp::MOUSE_DOWN && self.screens[screen].pressed && self.screens[screen].hover == Some((x, y)) {
             return;
         }
+        // A touch drag repeats the press position; the cursor callback is what moves.
+        if status == xp::MOUSE_DRAG && self.screens[screen].hover == Some((x, y)) {
+            return;
+        }
         let (kind, input_kind) = match status {
             xp::MOUSE_DOWN => {
                 self.screens[screen].pressed = true;
@@ -1806,10 +1817,18 @@ impl Displays {
         self.redraw_now(screen);
         let s = &mut self.screens[screen];
         s.track_pointer(x, y);
-        if !s.pressed && s.hover != Some((x, y)) {
-            s.hover = Some((x, y));
-            self.dispatch_pointer(screen, "move", InputKind::Move, x, y, 0, 0.);
+        if s.hover == Some((x, y)) {
+            return;
         }
+        let pressed = s.pressed;
+        s.hover = Some((x, y));
+        if pressed {
+            static DRAGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if DRAGS.fetch_add(1, Ordering::Relaxed) < 10 {
+                log(&format!("input callback: cursor drag on {} at ({x},{y})", SCREENS.get(screen).map_or("?", |d| d.id)));
+            }
+        }
+        self.dispatch_pointer(screen, "move", InputKind::Move, x, y, 0, 0.);
     }
 
     /// `FBW_SCREEN_STATS=1`: every 10 s, one line per bridged screen giving
@@ -2808,6 +2827,11 @@ unsafe extern "C" fn scroll_callback(x: c_int, y: c_int, wheel: c_int, clicks: c
     // event's deltaY is positive scrolling down, towards the user, about
     // 100 CSS pixels a notch; X-Plane counts clicks positive away from the
     // user.
+    static WHEELS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if WHEELS.fetch_add(1, Ordering::Relaxed) < 10 {
+        let id = SCREENS.get(screen_of(refcon)).map_or("?", |d| d.id);
+        log(&format!("input callback: scroll on {id} at ({x},{y}) wheel {wheel} clicks {clicks}"));
+    }
     if wheel != 0 {
         return 0;
     }

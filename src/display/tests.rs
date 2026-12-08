@@ -607,10 +607,23 @@ fn touches_come_back_in_css_pixels() {
     d.mouse(mfd, 1001, 23, crate::xp::MOUSE_UP, 0);
     d.push_event(mfd, "wheel", 10, 1013, 0, -100.);
     let events: Vec<_> = d.events.drain(..).collect();
-    assert_eq!(events.len(), 3, "a hover while pressed is not a move: {events:?}");
+    assert_eq!(events.len(), 4, "a cursor move while pressed is the drag: {events:?}");
     assert_eq!((events[0].screen, events[0].kind, events[0].x, events[0].y), ("SCREEN_DU_MFD", "down", 1000.5, 1000.5));
-    assert_eq!(events[1].kind, "up");
-    assert_eq!((events[2].kind, events[2].x, events[2].y, events[2].delta), ("wheel", 10.5, 10.5, -100.));
+    assert_eq!((events[1].kind, events[1].x, events[1].y), ("move", 1001.5, 1000.5));
+    assert_eq!(events[2].kind, "up");
+    assert_eq!((events[3].kind, events[3].x, events[3].y, events[3].delta), ("wheel", 10.5, 10.5, -100.));
+}
+
+#[test]
+fn a_held_cursor_that_has_not_moved_is_not_a_drag() {
+    let mut d = Displays::new(None, PathBuf::new());
+    let mfd = screens::find("SCREEN_DU_MFD").unwrap();
+    d.mouse(mfd, 1000, 23, crate::xp::MOUSE_DOWN, 0);
+    d.cursor(mfd, 1000, 23);
+    d.mouse(mfd, 1000, 23, crate::xp::MOUSE_DRAG, 0);
+    let events: Vec<_> = d.events.drain(..).collect();
+    assert_eq!(events.len(), 1, "only the press: {events:?}");
+    assert_eq!(events[0].kind, "down");
 }
 
 #[test]
