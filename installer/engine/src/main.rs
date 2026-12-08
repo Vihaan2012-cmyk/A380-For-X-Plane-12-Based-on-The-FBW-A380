@@ -36,7 +36,7 @@ fn xplane(args: &[String]) -> Option<PathBuf> {
 
 fn usage() -> ! {
     eprintln!(
-        "usage (any command takes --sim xp11 for the X-Plane 11 aircraft, and --channel dev for the dev build):\n  engine detect\n  engine status [--xplane DIR] [--repo OWNER/NAME]\n  engine install --xplane DIR [--xplane12 DIR] [--clean] [--cockpit-cap PX] [--textures 2048|4096|8192] [--sasl ZIP] [--sound-pack ZIP] [--sounds fbw|ftsim [--sounds-apply]] [--normals 1024|4096] [--cockpit full|decimated] [--cabin full|decimated] [--converter DIR] [--repo OWNER/NAME]\n  engine uninstall --xplane DIR\n  engine amdb-status\n  engine liveries [--xplane DIR] [--repo OWNER/NAME]\n  engine livery-install --xplane DIR --id ID --edition 2K|4K [--repo OWNER/NAME]\n  engine livery-remove --xplane DIR --folder NAME\n  engine --takeover DIR\n  engine --cockpit-textures PX DIR
+        "usage (any command takes --sim xp11 for the X-Plane 11 aircraft, and --channel dev or --channel experimental for a test build):\n  engine detect\n  engine status [--xplane DIR] [--repo OWNER/NAME]\n  engine install --xplane DIR [--xplane12 DIR] [--clean] [--cockpit-cap PX] [--textures 2048|4096|8192] [--sasl ZIP] [--sound-pack ZIP] [--sounds fbw|ftsim [--sounds-apply]] [--normals 1024|4096] [--cockpit full|decimated] [--cabin full|decimated] [--converter DIR] [--repo OWNER/NAME]\n  engine uninstall --xplane DIR\n  engine amdb-status\n  engine liveries [--xplane DIR] [--repo OWNER/NAME]\n  engine livery-install --xplane DIR --id ID --edition 2K|4K [--repo OWNER/NAME]\n  engine livery-remove --xplane DIR --folder NAME\n  engine --takeover DIR\n  engine --cockpit-textures PX DIR
   engine --all-textures PX DIR"
     );
     std::process::exit(2);
@@ -58,7 +58,7 @@ fn finish(result: Result<String, String>) {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     install::set_xp11(arg(&args, "--sim").or_else(|| std::env::var("FBW_XP_SIM").ok()).is_some_and(|s| s.eq_ignore_ascii_case("xp11")));
-    install::set_dev(arg(&args, "--channel").or_else(|| std::env::var("FBW_XP_CHANNEL").ok()).is_some_and(|c| c.eq_ignore_ascii_case("dev")));
+    install::set_channel(arg(&args, "--channel").or_else(|| std::env::var("FBW_XP_CHANNEL").ok()).map_or(install::Channel::Stable, |c| install::channel_from_name(&c)));
     if let Some(i) = args.iter().position(|a| a == "--cockpit-textures") {
         let cap = args.get(i + 1).and_then(|c| c.parse().ok()).unwrap_or(textures::COCKPIT_REDUCED);
         let Some(aircraft) = args.get(i + 2).map(PathBuf::from) else { usage() };

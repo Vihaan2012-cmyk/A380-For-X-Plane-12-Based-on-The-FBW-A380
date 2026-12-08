@@ -1,6 +1,6 @@
 #!/bin/sh
-# distribution/publish.sh <version> ["release notes"] [--patch-from <version>] [--prerelease] [--dev] [--texture-pack 4k=<dir>] [--texture-pack 8k=<dir>]
-# --dev publishes a dev build: a prerelease the stable channel cannot see, carrying manifest-dev.json for the installer's dev channel.
+# distribution/publish.sh <version> ["release notes"] [--patch-from <version>] [--prerelease] [--dev|--experimental] [--texture-pack 4k=<dir>] [--texture-pack 8k=<dir>]
+# --dev and --experimental publish a test build: a prerelease the stable channel cannot see, carrying manifest-dev.json or manifest-experimental.json for that channel of the installer.
 set -e
 VERSION="${1:?usage: distribution/publish.sh <version> [notes] [--patch-from <version>] [--prerelease]}"
 NOTES="${2:-}"
@@ -10,10 +10,12 @@ PATCH=""
 PACKS=""
 DEV=""
 SUF=""
+LABEL=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --prerelease) PRE="--prerelease" ;;
-    --dev) DEV="--dev"; SUF="-dev"; PRE="--prerelease" ;;
+    --dev) DEV="--dev"; SUF="-dev"; PRE="--prerelease"; LABEL=" (dev build)" ;;
+    --experimental) DEV="--experimental"; SUF="-experimental"; PRE="--prerelease"; LABEL=" (experimental build)" ;;
     --patch-from) PATCH="--patch-from $2"; shift ;;
     --texture-pack) PACKS="$PACKS --texture-pack $2"; shift ;;
   esac
@@ -46,10 +48,10 @@ echo "== GitHub release v$VERSION"
 gh repo view "$REPO" >/dev/null 2>&1 || { echo "$REPO is not reachable with gh; log in with gh auth login" >&2; exit 1; }
 if ! gh release view "v$VERSION" --repo "$REPO" >/dev/null 2>&1; then
   gh release create "v$VERSION" "$DIST/tree$SUF.json" --repo "$REPO" $PRE \
-    --title "A380 for X-Plane 12 (Ported from FBW A380) $VERSION${DEV:+ (dev build)}" --notes "${NOTES:-Release $VERSION}"
+    --title "A380 for X-Plane 12 (Ported from FBW A380) $VERSION$LABEL" --notes "${NOTES:-Release $VERSION}"
 fi
 if [ -n "$DEV" ]; then
-  # A dev build carries only its own files: the beta scripts and the Mac and Linux screens stay on the stable release.
+  # A test build carries only its own files: the beta scripts and the Mac and Linux screens stay on the stable release.
   set -- "$DIST"/*.zip "$DIST/tree$SUF.json"
 else
   cmp -s "$ROOT/tools/beta/mac.sh" "$ROOT/tools/beta/linux.sh" || { echo "tools/beta/mac.sh and linux.sh differ" >&2; exit 1; }

@@ -246,7 +246,7 @@ def previous(version: str, suffix: str = "", fallback: str | None = None) -> tup
         d.mkdir(parents=True, exist_ok=True)
         got = subprocess.run(["gh", "release", "download", f"v{version}", "--repo", REPO, "-p", tree, "-p", manifest, "-D", str(d), "--clobber"], check=fallback is None)
         if got.returncode != 0 or not (d / tree).exists() or not (d / manifest).exists():
-            # A dev build usually patches a stable release, which has no dev manifest of its own.
+            # A test build usually patches a stable release, which has no channel manifest of its own.
             return previous(version, fallback or "")
     return json.loads((d / tree).read_text()), json.loads((d / manifest).read_text())
 
@@ -266,6 +266,7 @@ def main() -> None:
     ap.add_argument("--sound-pack", type=Path, default=DEFAULT_SOUND_PACK)
     ap.add_argument("--xp11", action="store_true", help="package the X-Plane 11 aircraft as its own chain in the same release")
     ap.add_argument("--dev", action="store_true", help="a dev build: its own manifest, which only the installer's dev channel reads")
+    ap.add_argument("--experimental", action="store_true", help="an experimental build: its own manifest, which only the installer's experimental channel reads")
     ap.add_argument("--xp12-root", type=Path, default=DEFAULT_AIRCRAFT.parent.parent, help="X-Plane 12 whose A330 the XP11 .acf patch refers to")
     a = ap.parse_args()
     if a.xp11 and a.aircraft == DEFAULT_AIRCRAFT:
@@ -274,8 +275,12 @@ def main() -> None:
         raise SystemExit(f"{a.installer} not found: build the installer first (distribution/publish.sh does)")
     suffix, stem = ("-xp11", "fbw-a380x-xp11") if a.xp11 else ("", "fbw-a380x-xp")
     stable_suffix = suffix
+    if a.dev and a.experimental:
+        raise SystemExit("--dev and --experimental are different channels: pass one")
     if a.dev:
         suffix += "-dev"
+    if a.experimental:
+        suffix += "-experimental"
     full_install, patch_install = (INSTALL11, PATCH_INSTALL11) if a.xp11 else (INSTALL, PATCH_INSTALL)
     takeover = 0 if a.xp11 else 1
 

@@ -16,6 +16,18 @@ enum Sim {
     Xp11,
     /// X-Plane 12 on the dev channel: test builds, published as their own release chain.
     Xp12Dev,
+    /// X-Plane 12 on the experimental channel: a change that needs flying, its own chain again.
+    Xp12Exp,
+}
+
+impl Sim {
+    fn channel(self) -> install::Channel {
+        match self {
+            Sim::Xp12Dev => install::Channel::Dev,
+            Sim::Xp12Exp => install::Channel::Experimental,
+            _ => install::Channel::Stable,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -94,7 +106,7 @@ impl App {
     fn pick_sim(&mut self, sim: Sim) {
         self.sim = sim;
         install::set_xp11(sim == Sim::Xp11);
-        install::set_dev(sim == Sim::Xp12Dev);
+        install::set_channel(sim.channel());
         let found = Remembered::load().xplane.filter(|p| p.join("Aircraft").is_dir() && sim != Sim::Xp11).or_else(install::detect_xplane);
         self.xplane = found.map(|p| p.display().to_string()).unwrap_or_default();
         self.refresh();
@@ -109,10 +121,10 @@ impl App {
         let (tx, rx) = channel();
         let xplane = self.xplane_dir();
         let xp11 = self.sim == Sim::Xp11;
-        let dev = self.sim == Sim::Xp12Dev;
+        let channel = self.sim.channel();
         std::thread::spawn(move || {
             install::set_xp11(xp11);
-            install::set_dev(dev);
+            install::set_channel(channel);
             let installed = xplane.as_deref().and_then(install::installed_version);
             let textures = xplane.as_deref().and_then(install::installed_textures);
             let build = xplane.as_deref().and_then(install::installed_build);
@@ -126,10 +138,10 @@ impl App {
     fn start(&mut self, job: Job, work: impl FnOnce(Ctx) + Send + 'static) {
         let (tx, rx) = channel();
         let xp11 = self.sim == Sim::Xp11;
-        let dev = self.sim == Sim::Xp12Dev;
+        let channel = self.sim.channel();
         std::thread::spawn(move || {
             install::set_xp11(xp11);
-            install::set_dev(dev);
+            install::set_channel(channel);
             work(Ctx { json: false, sink: Some(tx) });
         });
         self.job = Some((job, rx));
@@ -389,7 +401,7 @@ impl eframe::App for App {
             ui.add_enabled_ui(!busy, |ui| {
                 row(ui, "Version", true, |ui| {
                     let mut sim = self.sim;
-                    choice(ui, &mut sim, &[(Sim::Xp12, "X-Plane 12"), (Sim::Xp11, "X-Plane 11"), (Sim::Xp12Dev, "X-Plane 12 (dev build)")]);
+                    choice(ui, &mut sim, &[(Sim::Xp12, "X-Plane 12"), (Sim::Xp11, "X-Plane 11"), (Sim::Xp12Dev, "X-Plane 12 (dev build)"), (Sim::Xp12Exp, "X-Plane 12 (experimental)")]);
                     if sim != self.sim {
                         self.pick_sim(sim);
                     }

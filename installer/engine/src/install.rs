@@ -199,7 +199,7 @@ pub fn pick_release(releases_json: &str, marker: &str) -> Result<(String, Vec<(S
     let releases: Vec<GhRelease> = serde_json::from_str(releases_json).map_err(|e| format!("GitHub's release list: {e}"))?;
     let release = releases
         .into_iter()
-        .filter(|r| !r.draft && (dev() || !r.prerelease))
+        .filter(|r| !r.draft && (prereleases_allowed() || !r.prerelease))
         .find(|r| r.assets.iter().any(|a| a.name == marker))
         .ok_or_else(|| format!("no release on GitHub has a {marker} yet"))?;
     let marker_url = release.assets.iter().find(|a| a.name == marker).map(|a| a.browser_download_url.clone()).unwrap_or_default();
@@ -214,14 +214,16 @@ pub fn newest_release_with(repo: &str, marker: &str) -> Result<(String, Vec<(Str
     Ok((text, assets))
 }
 
-/// The newest release of the chosen channel: a dev build when the dev channel is on and one exists, the stable release otherwise.
+/// The newest release of the chosen channel: that channel's own build when one
+/// exists, and the stable release when it does not, so a channel with nothing
+/// published yet still installs.
 pub fn latest_release(repo: &str) -> Result<Release, String> {
-    let (text, assets) = match dev() {
-        true => match newest_release_with(repo, dev_manifest_name()) {
+    let (text, assets) = match channel_manifest_name() {
+        Some(marker) => match newest_release_with(repo, marker) {
             Ok(found) => found,
             Err(_) => newest_release_with(repo, manifest_name())?,
         },
-        false => newest_release_with(repo, manifest_name())?,
+        None => newest_release_with(repo, manifest_name())?,
     };
     release_from(&text, &assets, repo)
 }
@@ -377,20 +379,63 @@ pub fn xp11() -> bool {
     XP11.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-static DEV: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CHANNEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-/// The dev channel: the newest release carrying a dev manifest, and GitHub prereleases are allowed.
-pub fn set_dev(on: bool) {
-    DEV.store(on, std::sync::atomic::Ordering::Relaxed);
+/// Which release chain an install follows. A chain is picked by its own marker
+/// file, so a stable install can never be handed a test build, and each
+/// channel's version string stays out of the others' chains.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Channel {
+    /// The published releases everyone gets.
+    Stable,
+    /// Dev builds: whatever is being worked on, published as their own chain.
+    Dev,
+    /// Experimental builds: a change that needs flying before it can be a dev build.
+    Experimental,
 }
 
-pub fn dev() -> bool {
-    DEV.load(std::sync::atomic::Ordering::Relaxed)
+/// The channel named on the command line or in `FBW_XP_CHANNEL`; anything else is stable.
+pub fn channel_from_name(name: &str) -> Channel {
+    match name {
+        n if n.eq_ignore_ascii_case("dev") => Channel::Dev,
+        n if n.eq_ignore_ascii_case("experimental") || n.eq_ignore_ascii_case("exp") => Channel::Experimental,
+        _ => Channel::Stable,
+    }
 }
 
-/// The dev channel's marker, which only a dev release carries.
-pub fn dev_manifest_name() -> &'static str {
-    if xp11() { "manifest-xp11-dev.json" } else { "manifest-dev.json" }
+pub fn set_channel(c: Channel) {
+    CHANNEL.store(
+        match c {
+            Channel::Stable => 0,
+            Channel::Dev => 1,
+            Channel::Experimental => 2,
+        },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+pub fn channel() -> Channel {
+    match CHANNEL.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => Channel::Dev,
+        2 => Channel::Experimental,
+        _ => Channel::Stable,
+    }
+}
+
+/// A test channel may install a GitHub prerelease; the stable channel never sees one.
+fn prereleases_allowed() -> bool {
+    channel() != Channel::Stable
+}
+
+/// The channel's marker, which only a release of that channel carries. None on stable.
+pub fn channel_manifest_name() -> Option<&'static str> {
+    match (channel(), xp11()) {
+        (Channel::Stable, _) => None,
+        (Channel::Dev, false) => Some("manifest-dev.json"),
+        (Channel::Dev, true) => Some("manifest-xp11-dev.json"),
+        (Channel::Experimental, false) => Some("manifest-experimental.json"),
+        (Channel::Experimental, true) => Some("manifest-xp11-experimental.json"),
+    }
 }
 
 pub(crate) fn aircraft_dir() -> &'static str {
@@ -1919,6 +1964,9 @@ mod tests {
     }
 
     const DEV_RELEASES: &str = r#"[
+        {"tag_name": "v1.1.2-exp1", "draft": false, "prerelease": true, "assets": [
+            {"name": "manifest-experimental.json", "browser_download_url": "https://x/exp/manifest-experimental.json"}
+        ]},
         {"tag_name": "v1.1.2-dev1", "draft": false, "prerelease": true, "assets": [
             {"name": "manifest-dev.json", "browser_download_url": "https://x/dev/manifest-dev.json"}
         ]},
@@ -1927,16 +1975,36 @@ mod tests {
         ]}
     ]"#;
 
+    /// Picks the marker of `c` with that channel set, and leaves the channel on stable.
+    fn on_channel(c: Channel) -> Result<String, String> {
+        set_channel(c);
+        let marker = channel_manifest_name().unwrap_or_else(|| manifest_name());
+        let picked = pick_release(DEV_RELEASES, marker).map(|(url, _)| url);
+        set_channel(Channel::Stable);
+        picked
+    }
+
     #[test]
-    fn a_prerelease_is_the_dev_channels_alone() {
+    fn a_prerelease_is_the_test_channels_alone() {
         let (stable, _) = pick_release(DEV_RELEASES, manifest_name()).unwrap();
         assert_eq!(stable, "https://x/v111/manifest.json");
-        assert!(pick_release(DEV_RELEASES, dev_manifest_name()).is_err(), "the stable channel cannot see a prerelease");
-        set_dev(true);
-        let picked = pick_release(DEV_RELEASES, dev_manifest_name()).map(|(url, _)| url);
-        set_dev(false);
-        assert_eq!(picked.unwrap(), "https://x/dev/manifest-dev.json");
-        assert_eq!(dev_manifest_name(), "manifest-dev.json");
+        assert!(pick_release(DEV_RELEASES, "manifest-dev.json").is_err(), "the stable channel cannot see a prerelease");
+        assert_eq!(on_channel(Channel::Dev).unwrap(), "https://x/dev/manifest-dev.json");
+        assert_eq!(on_channel(Channel::Experimental).unwrap(), "https://x/exp/manifest-experimental.json");
+        assert_eq!(on_channel(Channel::Stable).unwrap(), "https://x/v111/manifest.json");
+    }
+
+    #[test]
+    fn each_channel_has_its_own_marker_and_name() {
+        for (name, want) in [("dev", Channel::Dev), ("DEV", Channel::Dev), ("experimental", Channel::Experimental), ("exp", Channel::Experimental), ("stable", Channel::Stable), ("", Channel::Stable)] {
+            assert_eq!(channel_from_name(name), want, "{name}");
+        }
+        set_channel(Channel::Experimental);
+        assert_eq!(channel_manifest_name(), Some("manifest-experimental.json"));
+        set_channel(Channel::Dev);
+        assert_eq!(channel_manifest_name(), Some("manifest-dev.json"));
+        set_channel(Channel::Stable);
+        assert_eq!(channel_manifest_name(), None, "stable has no marker of its own");
     }
 
     #[test]

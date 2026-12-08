@@ -141,7 +141,7 @@ impl App {
 
         label(w, "Simulator", Some(&ui.font_header), (20, 150), (300, 22), &mut ui.sim_header)?;
         label(w, "Version", None, (20, 183), (90, 22), &mut ui.sim_label)?;
-        combo(w, vec!["X-Plane 12", "X-Plane 11", "X-Plane 12 (dev build)"], 0, (110, 180), &mut ui.sim)?;
+        combo(w, vec!["X-Plane 12", "X-Plane 11", "X-Plane 12 (dev build)", "X-Plane 12 (experimental)"], 0, (110, 180), &mut ui.sim)?;
         label(w, "Folder", None, (20, 218), (90, 22), &mut ui.folder_label)?;
         nwg::TextInput::builder().parent(w).position((110, 215)).size((404, 25)).build(&mut ui.folder)?;
         button(w, "Change…", (522, 213), (98, 29), &mut ui.folder_change)?;
@@ -280,15 +280,19 @@ impl App {
         self.ui.sim.selection() == Some(1)
     }
 
-    /// The dev build is its own release chain, so the installed version decides whether a switch is a patch or a reinstall.
-    fn dev(&self) -> bool {
-        self.ui.sim.selection() == Some(2)
+    /// A test build is its own release chain, so the installed version decides whether a switch is a patch or a reinstall.
+    fn channel(&self) -> install::Channel {
+        match self.ui.sim.selection() {
+            Some(2) => install::Channel::Dev,
+            Some(3) => install::Channel::Experimental,
+            _ => install::Channel::Stable,
+        }
     }
 
     fn pick_sim(&self) {
         let xp11 = self.xp11();
         install::set_xp11(xp11);
-        install::set_dev(self.dev());
+        install::set_channel(self.channel());
         let found = Remembered::load().xplane.filter(|p| p.join("Aircraft").is_dir() && !xp11).or_else(install::detect_xplane);
         self.ui.folder.set_text(&found.map(|p| p.display().to_string()).unwrap_or_default());
         for c in [&self.ui.textures, &self.ui.normals, &self.ui.cockpit, &self.ui.cabin] {
@@ -304,12 +308,12 @@ impl App {
         self.update_buttons();
         let xplane = self.xplane_dir();
         let xp11 = self.xp11();
-        let dev = self.dev();
+        let channel = self.channel();
         let tx = self.tx.clone();
         let notice = self.ui.notice.sender();
         std::thread::spawn(move || {
             install::set_xp11(xp11);
-            install::set_dev(dev);
+            install::set_channel(channel);
             let installed = xplane.as_deref().and_then(install::installed_version);
             let textures = xplane.as_deref().and_then(install::installed_textures);
             let build = xplane.as_deref().and_then(install::installed_build);
@@ -328,7 +332,7 @@ impl App {
         let tx = self.tx.clone();
         let notice = self.ui.notice.sender();
         let xp11 = self.xp11();
-        let dev = self.dev();
+        let channel = self.channel();
         std::thread::spawn(move || {
             let relay = std::thread::spawn(move || {
                 for m in job_rx {
@@ -341,7 +345,7 @@ impl App {
                 }
             });
             install::set_xp11(xp11);
-            install::set_dev(dev);
+            install::set_channel(channel);
             work(Ctx { json: false, sink: Some(job_tx) });
             let _ = relay.join();
         });
