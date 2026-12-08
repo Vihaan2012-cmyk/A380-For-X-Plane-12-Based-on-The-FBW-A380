@@ -1,7 +1,7 @@
 //! The Free Airport Mapping DB on Hugging Face, for when the AMDB Bridge is
 //! not running: one airport file per ICAO code, downloaded on first use and
 //! kept in the local AMDB folder in the plain lat/lon form [`super::AmdbProvider`]
-//! reads. The data is OpenStreetMap's, under the ODbL.
+//! reads. Scenery Gateway layers (GPL 2.0) where the Gateway has the airport, OpenStreetMap's (ODbL) beside them or instead.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -15,8 +15,9 @@ const SPHERE_RADIUS_M: f64 = 6_371_008.8;
 const RECEIVE_MS: u32 = 90_000;
 const RETRY_AFTER: Duration = Duration::from_secs(600);
 const INDEX_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
-pub const ATTRIBUTION: &str = "Airport map data \u{a9} OpenStreetMap contributors, available under the Open Database License (ODbL), \
-from the Free Airport Mapping DB (huggingface.co/datasets/Royale2072/free-airport-mapping-db).";
+pub const ATTRIBUTION: &str = "Airport map data from the Free Airport Mapping DB (huggingface.co/datasets/Royale2072/free-airport-mapping-db): \
+X-Plane Scenery Gateway data under the GNU GPL 2.0, and \u{a9} OpenStreetMap contributors under the Open Database License (ODbL).";
+const OSM_BESIDE_GATEWAY: [&str; 6] = ["verticalpolygonalstructure", "water", "serviceroad", "constructionarea", "deicingarea", "verticallinestructure"];
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Fetch {
@@ -37,9 +38,9 @@ fn icao_code(icao: &str) -> Option<String> {
     (code.len() == 4 && code.chars().all(|c| c.is_ascii_alphanumeric())).then_some(code)
 }
 
-pub fn airport_url(icao: &str) -> Option<String> {
+pub fn airport_urls(icao: &str) -> Option<[String; 2]> {
     let code = icao_code(icao)?;
-    Some(format!("{DATASET}/v1/{}/{code}.json", &code[..2]))
+    Some(["gateway", "osm"].map(|half| format!("{DATASET}/{half}/v1/{}/{code}.json", &code[..2])))
 }
 
 fn index_path(root: &Path, query: &str) -> (PathBuf, String) {
@@ -57,7 +58,16 @@ fn fresh(path: &Path, max_age: Option<Duration>) -> bool {
     }
 }
 
-fn download(target: PathBuf, url: String, convert: fn(&str) -> Option<String>, max_age: Option<Duration>) -> Fetch {
+/// `Ok(None)` when the dataset has no such file, `Err` when it could not be asked.
+fn get(url: &str) -> Result<Option<String>, ()> {
+    match crate::net::request_with("GET", url, "", RECEIVE_MS) {
+        Some((200, body)) => Ok(Some(body)),
+        Some((404, _)) => Ok(None),
+        _ => Err(()),
+    }
+}
+
+fn download(target: PathBuf, fetch: Box<dyn FnOnce() -> Option<String> + Send>, max_age: Option<Duration>) -> Fetch {
     if fresh(&target, max_age) {
         return Fetch::Ready;
     }
@@ -73,10 +83,7 @@ fn download(target: PathBuf, url: String, convert: fn(&str) -> Option<String>, m
     map.insert(target.clone(), State::InFlight);
     let key = target.clone();
     let spawned = std::thread::Builder::new().name("fbw-amdb-hf".into()).spawn(move || {
-        let ok = crate::net::request_with("GET", &url, "", RECEIVE_MS)
-            .filter(|(status, _)| *status == 200)
-            .and_then(|(_, body)| convert(&body))
-            .is_some_and(|text| write(&key, &text));
+        let ok = fetch().is_some_and(|text| write(&key, &text));
         let mut guard = DOWNLOADS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(map) = guard.as_mut() {
             if ok {
@@ -104,13 +111,32 @@ fn write(path: &Path, text: &str) -> bool {
 }
 
 pub fn airport(root: &Path, icao: &str) -> Fetch {
-    let (Some(code), Some(url)) = (icao_code(icao), airport_url(icao)) else { return Fetch::Missing };
-    download(root.join(format!("{code}.json")), url, |body| to_local(&serde_json::from_str(body).ok()?).map(|v| v.to_string()), None)
+    let (Some(code), Some([gateway, osm])) = (icao_code(icao), airport_urls(icao)) else { return Fetch::Missing };
+    let fetch = move || {
+        let local = |text: Option<String>| text.and_then(|t| to_local(&serde_json::from_str(&t).ok()?));
+        let gateway = local(get(&gateway).ok()?);
+        let osm = local(get(&osm).ok()?);
+        merge(gateway, osm).map(|v| v.to_string())
+    };
+    download(root.join(format!("{code}.json")), Box::new(fetch), None)
+}
+
+/// The Gateway's layers, with OpenStreetMap's for the ones the Gateway leaves empty; either half alone when only it exists.
+fn merge(gateway: Option<Value>, osm: Option<Value>) -> Option<Value> {
+    let (Some(mut gateway), Some(osm)) = (gateway.clone(), osm.clone()) else { return gateway.or(osm) };
+    let empty = |v: Option<&Value>| v.and_then(|c| c.get("features")).and_then(Value::as_array).is_none_or(Vec::is_empty);
+    for layer in OSM_BESIDE_GATEWAY {
+        if empty(gateway.get(layer)) && !empty(osm.get(layer)) {
+            gateway[layer] = osm[layer].clone();
+        }
+    }
+    Some(gateway)
 }
 
 pub fn search_index(root: &Path, query: &str) -> Option<Vec<Value>> {
     let (path, url) = index_path(root, query);
-    match download(path.clone(), url, |body| serde_json::from_str::<Vec<Value>>(body).ok().map(|_| body.to_string()), Some(INDEX_MAX_AGE)) {
+    let fetch = move || get(&url).ok().flatten().filter(|body| serde_json::from_str::<Vec<Value>>(body).is_ok());
+    match download(path.clone(), Box::new(fetch), Some(INDEX_MAX_AGE)) {
         Fetch::Pending => None,
         Fetch::Ready | Fetch::Missing => Some(
             std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<Vec<Value>>(&t).ok()).unwrap_or_default(),
@@ -227,12 +253,26 @@ mod tests {
 
     #[test]
     fn files_are_named_as_the_dataset_lays_them_out() {
-        assert_eq!(airport_url("egll").unwrap(), format!("{DATASET}/v1/EG/EGLL.json"));
-        assert!(airport_url("EGL").is_none());
-        assert!(airport_url("EG/L").is_none());
+        assert_eq!(airport_urls("egll").unwrap(), [format!("{DATASET}/gateway/v1/EG/EGLL.json"), format!("{DATASET}/osm/v1/EG/EGLL.json")]);
+        assert!(airport_urls("EGL").is_none());
+        assert!(airport_urls("EG/L").is_none());
         let root = Path::new("amdb");
         assert_eq!(index_path(root, ""), (root.join("index").join("search.json"), format!("{DATASET}/v1/search.json")));
         assert_eq!(index_path(root, "lhr"), (root.join("index").join("search-L.json"), format!("{DATASET}/v1/search/L.json")));
+    }
+
+    #[test]
+    fn gateway_layers_win_and_openstreetmap_fills_the_ones_the_gateway_leaves_empty() {
+        let fc = |n: usize| json!({ "type": "FeatureCollection", "features": vec![json!({ "type": "Feature" }); n] });
+        let gateway = json!({ "taxiwayelement": fc(3), "serviceroad": fc(0) });
+        let osm = json!({ "taxiwayelement": fc(1), "serviceroad": fc(2), "water": fc(4) });
+        let merged = merge(Some(gateway.clone()), Some(osm.clone())).unwrap();
+        assert_eq!(merged["taxiwayelement"]["features"].as_array().unwrap().len(), 3);
+        assert_eq!(merged["serviceroad"]["features"].as_array().unwrap().len(), 2);
+        assert_eq!(merged["water"]["features"].as_array().unwrap().len(), 4);
+        assert_eq!(merge(None, Some(osm.clone())), Some(osm));
+        assert_eq!(merge(Some(gateway.clone()), None), Some(gateway));
+        assert_eq!(merge(None, None), None);
     }
 
     #[test]

@@ -26,6 +26,7 @@ pub const PHASE_CRUISE: u8 = 3;
 pub const PHASE_DESCENT: u8 = 4;
 pub const PHASE_APPROACH: u8 = 5;
 pub const PHASE_GOAROUND: u8 = 6;
+pub const PHASE_DONE: u8 = 7;
 
 /// FBW `loadedFlightPlanIndex`: the temporary plan while one exists on ACTIVE pages, 3.. for SEC.
 pub fn plan_index(ui: &UiState, src: &Sources) -> usize {
@@ -451,8 +452,30 @@ pub fn init(ui: &UiState, src: &Sources) -> InitModel {
         engines_were_started: src.phase > PHASE_PREFLIGHT,
         has_active_fp_with_city_pair: src.plan(0).is_some_and(|p| p.origin_airport.is_some() && p.destination_airport.is_some()),
         open_dropdown: None,
+        wind_uplink_available_for_plan: wind_uplink_ready(src, idx),
+        wind_uplink_available_any_plan: (0..src.plans_len()).any(|i| wind_uplink_ready(src, i)),
+        cpny_wind_uplink_in_progress: wind_uplink_requested(src),
         ..InitModel::default()
     }
+}
+
+/// The plan a company wind uplink belongs to: the active one for the temporary.
+pub fn wind_plan_index(idx: usize) -> usize {
+    if idx == 1 {
+        0
+    } else {
+        idx
+    }
+}
+
+/// FBW `getWindUplinkAvailableForPlan`: winds received and waiting to be inserted.
+pub fn wind_uplink_ready(src: &Sources, idx: usize) -> bool {
+    src.plan(wind_plan_index(idx)).is_some_and(|p| p.pending_wind_uplink.is_wind_uplink_ready_to_insert())
+}
+
+/// FBW `cpnyWindUplinkInProgress`: a CPNY WIND REQUEST is out.
+pub fn wind_uplink_requested(src: &Sources) -> bool {
+    (0..src.plans_len()).any(|i| src.plan(i).is_some_and(|p| p.pending_wind_uplink.is_wind_uplink_in_progress()))
 }
 
 pub fn fuel(ui: &UiState, src: &Sources) -> FuelModel {
@@ -655,6 +678,12 @@ pub fn wind(ui: &UiState, src: &Sources) -> WindModel {
         }
     }
     m.disabled_due_to_phase = src.phase >= PHASE_DESCENT && idx <= 1;
+    let (avail, any, pending) = (wind_uplink_ready(src, idx), (0..src.plans_len()).any(|i| wind_uplink_ready(src, i)), wind_uplink_requested(src));
+    m.cpny_top = if pending { "REQUEST" } else if avail { "RECEIVED" } else { "CPNY WIND" }.into();
+    m.cpny_bottom = if pending { "PENDING..." } else if avail { "CPNY WIND" } else { "REQUEST" }.into();
+    m.cpny_asterisk_hidden = avail || pending;
+    m.cpny_disabled = (active_or_copy(src, idx) && src.phase > PHASE_CRUISE) || idx == 1 || pending || (!avail && any);
+    m.cpny_menu = if avail && idx != 1 { vec!["INSERT*".into(), "CLEAR*".into()] } else { Vec::new() };
     m.return_button_visible = ui.uri.extra.starts_with("withReturn");
     m.history_button_visible = !m.secondary;
     m
@@ -827,18 +856,71 @@ pub fn vert_rev(ui: &UiState, src: &Sources) -> VertRevModel {
     m.speed_limit_speed = pd.and_then(|d| d.climb_speed_limit_speed).map(|v| format!("{v:.0}")).unwrap_or_else(|| "---".into());
     m.speed_limit_alt = pd.and_then(|d| d.climb_speed_limit_altitude).map(|v| alt_text(v, trans)).unwrap_or_else(|| "-----".into());
     m.speed_limit_pilot = pd.is_some_and(|d| d.is_climb_speed_limit_pilot_entered);
-    let steps: Vec<StepLine> = p
-        .all_legs()
-        .iter()
-        .filter_map(|e| e.leg())
-        .filter_map(|l| l.cruise_step.as_ref().map(|s| (l, s)))
-        .take(5)
-        .map(|(l, s)| StepLine { visible: true, wpt: l.ident.clone(), alt: format!("FL{:03.0}", s.to_altitude / 100.), ..Default::default() })
-        .collect();
-    for (i, s) in steps.into_iter().enumerate() {
-        m.step_lines[i] = s;
+    m.step_disabled_reason = step_disabled_reason(src, idx, pd.and_then(|d| d.cruise_flight_level));
+    let steps = cruise_steps(p);
+    for (i, (leg, alt)) in steps.iter().take(5).enumerate() {
+        let wpt = p.leg_at(*leg).map(|l| l.ident.clone()).unwrap_or_default();
+        m.step_lines[i] = StepLine { visible: true, wpt, alt: format!("FL{:03.0}", alt / 100.), ..Default::default() };
     }
+    if let Some(line) = m.step_lines.get_mut(steps.len()) {
+        line.visible = true;
+        if let Some(l) = ui.step_new.0.and_then(|i| p.leg_at(i)) {
+            line.wpt = l.ident.clone();
+        }
+        if let Some(a) = ui.step_new.1 {
+            line.alt = format!("FL{:03.0}", a / 100.);
+        }
+    }
+    m.step_not_allowed_at = ui.step_refused.clone().unwrap_or_default();
     m
+}
+
+/// FBW `checkStepAltsAccessPrerequisites`, without the engine-out case.
+fn step_disabled_reason(src: &Sources, idx: usize, crz_fl: Option<f64>) -> Option<String> {
+    let phase = if idx == 0 || idx == 1 { Some(src.phase) } else { None };
+    let why = match phase {
+        Some(PHASE_DESCENT) => "STEP ALTs NOT ALLOWED IN DES",
+        Some(PHASE_APPROACH) => "STEP ALTs NOT ALLOWED IN APPR",
+        Some(PHASE_GOAROUND) => "STEP ALTs NOT ALLOWED IN GA",
+        Some(PHASE_DONE) => "STEP ALTs NOT ALLOWED IN DONE",
+        _ if crz_fl.is_none() => "STEP ALTs NOT ALLOWED: NO CRZ FL",
+        _ => return None,
+    };
+    Some(why.to_string())
+}
+
+/// The plan's cruise steps from its active leg: leg index and altitude in feet.
+pub fn cruise_steps(p: &FlightPlan) -> Vec<(usize, f64)> {
+    let from = p.active_leg_index.max(0) as usize;
+    p.all_legs().iter().enumerate().skip(from).filter_map(|(i, e)| e.leg().and_then(|l| l.cruise_step.as_ref()).map(|s| (i, s.to_altitude))).collect()
+}
+
+/// FBW `checkStepInsertionRules`: steps at least 1000 ft apart, and no climb after a step descent.
+pub fn step_allowed(crz_fl: f64, steps: &[(usize, f64)], at: usize, to_altitude: f64) -> bool {
+    let mut altitude = crz_fl * 100.;
+    let mut descended = false;
+    let mut i = 0;
+    while i < steps.len() && steps[i].0 <= at {
+        if steps[i].1 < altitude {
+            descended = true;
+        }
+        altitude = steps[i].1;
+        i += 1;
+    }
+    if (to_altitude - altitude).abs() < 1000. {
+        return false;
+    }
+    if to_altitude > altitude {
+        if descended {
+            return false;
+        }
+    } else {
+        descended = true;
+    }
+    match steps.get(i) {
+        Some(&(_, after)) => (after - to_altitude).abs() >= 1000. && !(after > to_altitude && descended),
+        None => true,
+    }
 }
 
 pub fn hold(ui: &UiState, src: &Sources) -> HoldModel {

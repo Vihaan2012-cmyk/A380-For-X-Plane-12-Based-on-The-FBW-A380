@@ -43,6 +43,10 @@ impl<'a> Sources<'a> {
         self.plans.get(index).and_then(|p| p.as_ref())
     }
 
+    pub fn plans_len(&self) -> usize {
+        self.plans.len()
+    }
+
     pub fn perf(&self, index: usize) -> Option<&'a PerformanceData> {
         self.perf.get(&index)
     }

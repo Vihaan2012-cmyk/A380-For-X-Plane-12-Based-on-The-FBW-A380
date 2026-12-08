@@ -366,6 +366,9 @@ fn symbols_summary(v: Option<&Value>, vd: bool) -> Vec<String> {
                         line += &format!(" pa={} met={}", n("predictedAltitude"), s["isAltitudeConstraintMet"]);
                     }
                     line += &format!(" d={}", n("distanceFromAirplane"));
+                    if !s["length"].is_null() {
+                        line += &format!(" len={}", n("length"));
+                    }
                     line
                 })
                 .collect()

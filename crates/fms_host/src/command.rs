@@ -8,6 +8,12 @@ pub enum HostCommand {
     Plan(PlanCommand),
     Perf(fms_data::Command),
     UplinkSimbrief(Ofp),
+    /// CPNY WIND REQUEST sent for `plan` (the active one for the temporary).
+    WindUplinkRequest { plan: usize },
+    /// The company's answer: the SimBrief OFP, or `None` when nothing came back.
+    WindUplinkReceived { plan: usize, ofp: Option<String> },
+    /// CPNY WIND CLEAR*.
+    WindUplinkDelete { plan: usize },
     SetFlightNumber { plan: usize, number: String },
     SetPlanCentre { side: usize, fp_index: usize, index: usize, in_alternate: bool },
     SetSecRelatedPageOpen { side: usize, sec_index: Option<usize> },

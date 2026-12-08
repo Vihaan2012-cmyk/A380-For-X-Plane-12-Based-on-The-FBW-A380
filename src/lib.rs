@@ -3458,8 +3458,11 @@ fn publish_native_without_xphfbw(vars: &mut Vars, time: f64, h_events: &[String]
                 let r = host.resolve(name, unit);
                 return Some(host.read(name, r));
             }
-            let bare = name.strip_prefix("L:").or_else(|| name.strip_prefix("A:")).unwrap_or(name);
-            self.vars.value_named(bare)
+            if let Some(bare) = name.strip_prefix("L:") {
+                return self.vars.value_named(bare);
+            }
+            let bare = name.strip_prefix("A:").unwrap_or(name);
+            self.vars.value_named(bare).map(|v| js_bridge::convert_stored(name, unit, v))
         }
         fn read_string(&mut self, name: &str) -> Option<String> {
             #[cfg(feature = "js")]

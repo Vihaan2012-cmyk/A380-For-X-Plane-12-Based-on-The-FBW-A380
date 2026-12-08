@@ -62,6 +62,65 @@ struct Cpny {
 
 static CPNY: Mutex<Option<Cpny>> = Mutex::new(None);
 
+/// CPNY WIND REQUEST (FlightManagementComputer.requestCpnyWind): the plan and the OFP download the winds come from.
+static CPNY_WIND: Mutex<Option<(usize, std::sync::mpsc::Receiver<Result<String, String>>)>> = Mutex::new(None);
+
+/// The SimBrief OFP of the user in the EFB settings, downloaded off the flight loop.
+fn ofp_download(what: &str) -> Option<std::sync::mpsc::Receiver<Result<String, String>>> {
+    let Some(user) = simbrief_user() else {
+        crate::log(&format!("native mfd: {what}: no SimBrief user ID in the EFB settings"));
+        return None;
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let url = format!("https://www.simbrief.com/api/xml.fetcher.php?userid={user}&json=1");
+    let saved_ofp = if offline() { std::env::var("FBW_OFFLINE_OFP").ok() } else { None };
+    std::thread::Builder::new()
+        .name("fbw-cpny-ofp".into())
+        .spawn(move || {
+            let r = match saved_ofp {
+                Some(path) => std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}")),
+                None => match crate::net::request("GET", &url, "") {
+                    Some((200, body)) => Ok(body),
+                    Some((status, _)) => Err(format!("HTTP {status}")),
+                    None => Err("no response".into()),
+                },
+            };
+            let _ = tx.send(r);
+        })
+        .ok()?;
+    Some(rx)
+}
+
+fn cpny_wind_request(fms: &mut FmsHost, plan: usize) {
+    fms.send(fms_host::HostCommand::WindUplinkRequest { plan });
+    match ofp_download("CPNY WIND REQUEST") {
+        Some(rx) => {
+            if let Ok(mut w) = CPNY_WIND.lock() {
+                *w = Some((plan, rx));
+            }
+        }
+        None => {
+            fms.send(fms_host::HostCommand::WindUplinkReceived { plan, ofp: None });
+        }
+    }
+}
+
+fn cpny_wind_poll(fms: &mut FmsHost) {
+    let Ok(mut guard) = CPNY_WIND.lock() else { return };
+    let Some((plan, rx)) = guard.as_ref() else { return };
+    let plan = *plan;
+    let result = match rx.try_recv() {
+        Ok(r) => r,
+        Err(std::sync::mpsc::TryRecvError::Empty) => return,
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("download stopped".into()),
+    };
+    *guard = None;
+    if let Err(e) = &result {
+        crate::log(&format!("native mfd: CPNY WIND REQUEST failed: {e}"));
+    }
+    fms.send(fms_host::HostCommand::WindUplinkReceived { plan, ofp: result.ok() });
+}
+
 fn simbrief_user() -> Option<String> {
     let root = crate::xp::system_path()?;
     let settings = crate::efb_native::host::load_settings(&root);
@@ -234,10 +293,12 @@ pub fn tick(get: &dyn Fn(&str) -> f64, fms: Option<&mut FmsHost>, messages: &[St
                     Out::CpnyFplnRequest(plan) => writes.extend(cpny_request(plan)),
                     Out::CpnyFplnInsert(_) => writes.extend(cpny_insert(fms)),
                     Out::CpnyFplnClear => writes.extend(cpny_clear(fms)),
+                    Out::CpnyWindRequest(plan) => cpny_wind_request(fms, plan),
                     Out::KeyEvent(k, v) => crate::key_events::push(&k, &[v]),
                 }
             }
             writes.extend(cpny_poll(fms));
+            cpny_wind_poll(fms);
             if h.snapshot.as_ref().is_some_and(|s| s.phase == fms_host::FlightPhase::Done as u8) && h.mfd.preflight_page_open() {
                 fms.send(fms_host::HostCommand::PreflightPageShown);
             }

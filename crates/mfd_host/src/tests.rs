@@ -473,3 +473,76 @@ fn appr_radio_minimum_field_shows_for_ils_and_gls_only() {
         assert_eq!(model::perf(&ui, &src).precision_approach, want, "type {t}");
     }
 }
+
+#[test]
+fn step_alts_take_a_waypoint_and_an_altitude_and_send_the_step() {
+    let db = db();
+    let mut core = FmsCore::new();
+    core.command(&db, Envelope { id: 1, command: HostCommand::Plan(Plan::NewCityPair { from: "EGLL".into(), to: "KJFK".into(), alternate: None, plan: PlanRef::Active }) });
+    core.command(&db, Envelope { id: 2, command: HostCommand::Perf(fms_data::Command::Enter { plan: 0, entry: fms_data::Entry::CruiseFlightLevel(350.) }) });
+    let s = core.snapshot();
+    let src = Sources::from_snapshot(&s, sources::NO_VARS, &[]);
+    let mut m = Mfd::default();
+    m.capt.navigate("fms/active/f-pln-vert-rev/step-alts");
+    m.build(&src);
+    let vm = model::vert_rev(&m.capt, &src);
+    assert!(vm.step_disabled_reason.is_none(), "{:?}", vm.step_disabled_reason);
+    assert!(vm.step_lines[0].visible, "the entry line shows with no steps yet");
+    assert!(!vm.step_lines[1].visible);
+    let legs = model::vert_rev_legs(&m.capt, &src);
+    assert!(!legs.is_empty(), "no waypoint to step at");
+    assert!(acts(&m).iter().any(|a| a == "c|field:STEP ALT"), "{:?}", acts(&m));
+    m.act(&src, "c|field:STEP ALT");
+    for c in "FL370".chars() {
+        m.key(&src, None, Key::Char(c));
+    }
+    let (_, out) = m.key(&src, None, Key::Enter);
+    assert!(out.is_empty(), "no waypoint picked yet: {out:?}");
+    assert_eq!(m.capt.step_new.1, Some(37_000.));
+    let out = m.act(&src, "c|item:CAPT_MFD_stepAltWpt0_0");
+    assert!(
+        matches!(&out[..], [Out::Fms(HostCommand::Plan(Plan::AddOrUpdateCruiseStep { index, altitude, .. }))] if *index == legs[0] && (*altitude - 37_000.).abs() < 1e-6),
+        "{out:?}"
+    );
+    assert_eq!(m.capt.step_new, (None, None));
+}
+
+#[test]
+fn a_step_must_be_a_thousand_feet_away_and_no_climb_follows_a_step_descent() {
+    assert!(model::step_allowed(350., &[], 3, 37_000.));
+    assert!(!model::step_allowed(350., &[], 3, 35_500.));
+    assert!(model::step_allowed(350., &[(2, 33_000.)], 5, 32_000.));
+    assert!(!model::step_allowed(350., &[(2, 33_000.)], 5, 35_000.), "climb after a step descent");
+    assert!(!model::step_allowed(350., &[(6, 37_000.)], 3, 36_500.), "within 1000 ft of the step after it");
+}
+
+#[test]
+fn cpny_wind_request_shows_pending_then_offers_insert_and_clear() {
+    let db = db();
+    let mut core = FmsCore::new();
+    core.command(&db, Envelope { id: 1, command: HostCommand::Plan(Plan::NewCityPair { from: "EGLL".into(), to: "KJFK".into(), alternate: None, plan: PlanRef::Active }) });
+    let s = core.snapshot();
+    let src = Sources::from_snapshot(&s, sources::NO_VARS, &[]);
+    let mut m = Mfd::default();
+    m.capt.navigate("fms/active/init");
+    m.build(&src);
+    let request = acts(&m).into_iter().find(|a| a.contains("CPNY WIND") && a.contains("REQUEST")).expect("CPNY WIND REQUEST button");
+    assert!(matches!(m.act(&src, &request)[..], [Out::CpnyWindRequest(0)]), "{request}");
+
+    core.command(&db, Envelope { id: 2, command: HostCommand::WindUplinkRequest { plan: 0 } });
+    let s = core.snapshot();
+    let src = Sources::from_snapshot(&s, sources::NO_VARS, &[]);
+    assert!(model::init(&m.capt, &src).cpny_wind_uplink_in_progress);
+    assert_eq!(model::wind(&m.capt, &src).cpny_bottom, "PENDING...");
+
+    core.command(&db, Envelope { id: 3, command: HostCommand::WindUplinkReceived { plan: 0, ofp: None } });
+    let mut s = core.snapshot();
+    assert!(!Sources::from_snapshot(&s, sources::NO_VARS, &[]).plan(0).unwrap().pending_wind_uplink.is_wind_uplink_in_progress(), "no reply ends the request");
+
+    s.plans[0].as_mut().unwrap().pending_wind_uplink.on_uplink_ready_to_insert();
+    let src = Sources::from_snapshot(&s, sources::NO_VARS, &[]);
+    let w = model::wind(&m.capt, &src);
+    assert_eq!((w.cpny_top.as_str(), w.cpny_menu.len()), ("RECEIVED", 2));
+    assert!(matches!(m.act(&src, "c|item:CAPT_MFD_cpnywind_0")[..], [Out::Fms(HostCommand::Plan(Plan::InsertWindUplink { plan: PlanRef::Active }))]));
+    assert!(matches!(m.act(&src, "c|item:mfd-fms-wind-cpny-wind-request_1")[..], [Out::Fms(HostCommand::WindUplinkDelete { plan: 0 })]));
+}

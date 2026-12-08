@@ -75,6 +75,23 @@ fn stored_units() -> &'static HashMap<String, String> {
     })
 }
 
+/// An aircraft variable's stored value in the unit a screen asks for, as MSFS converts it.
+pub(crate) fn convert_stored(name: &str, unit: &str, value: f64) -> f64 {
+    thread_local! {
+        static CACHE: std::cell::RefCell<HashMap<String, HashMap<String, Conversion>>> = std::cell::RefCell::new(HashMap::new());
+    }
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some(conv) = c.get(name).and_then(|u| u.get(unit)) {
+            return conv.read(value);
+        }
+        let plain = name.strip_prefix("A:").unwrap_or(name).trim();
+        let conv = Conversion::between(stored_units().get(base_name(plain)).map(String::as_str), unit);
+        c.entry(name.to_string()).or_default().insert(unit.to_string(), conv);
+        conv.read(value)
+    })
+}
+
 /// A variable name without its `:index`.
 fn base_name(name: &str) -> &str {
     match name.rsplit_once(':') {
@@ -1608,6 +1625,15 @@ mod tests {
         assert!((c.read(8.1) - 8.1_f64.to_radians()).abs() < 1e-12, "the PFD trim scale multiplies this by 180/pi");
         assert!(matches!(Conversion::between(Some("Feet"), "number"), Conversion::Raw));
         assert!(matches!(Conversion::between(Some("Degrees"), "Enum"), Conversion::Raw));
+    }
+
+    #[test]
+    fn native_screens_get_aircraft_variables_in_the_unit_they_ask_for() {
+        assert!((convert_stored("ELEVATOR TRIM POSITION", "radians", 1.9) - 1.9_f64.to_radians()).abs() < 1e-12, "the SD's PITCH TRIM read 108.9");
+        assert!((convert_stored("A:ELEVATOR TRIM POSITION", "number", 1.9) - 1.9_f64.to_radians()).abs() < 1e-12);
+        assert!((convert_stored("ACCELERATION BODY X", "G Force", 32.174) - 1.).abs() < 1e-3);
+        assert!((convert_stored("INTERACTIVE POINT OPEN:0", "percent over 100", 50.) - 0.5).abs() < 1e-12);
+        assert_eq!(convert_stored("ELEVATOR TRIM POSITION", "degrees", 1.9), 1.9);
     }
 
     /// Regression guard for the ARINC429 "string vs number" bridge bug

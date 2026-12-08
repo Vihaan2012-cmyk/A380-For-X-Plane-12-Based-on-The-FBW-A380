@@ -39,6 +39,10 @@ pub struct UiState {
     pub entry_message: Option<String>,
     /// FMS messages the pilot cleared with CLEAR INFO while the host still lists them.
     pub cleared_messages: Vec<String>,
+    /// STEP ALTs entry line: the waypoint (leg index) and altitude picked so far.
+    pub step_new: (Option<usize>, Option<f64>),
+    /// STEP NOT ALLOWED AT <wpt> after a refused step.
+    pub step_refused: Option<String>,
 }
 
 impl Ord for Page {
@@ -84,6 +88,8 @@ impl UiState {
             pending_to: None,
             entry_message: None,
             cleared_messages: Vec::new(),
+            step_new: (None, None),
+            step_refused: None,
         }
     }
 
@@ -118,6 +124,8 @@ impl UiState {
         self.close_popups();
         self.new_dest_open = false;
         self.insert_next_open = false;
+        self.step_new = (None, None);
+        self.step_refused = None;
         let next = if uri == "back" {
             if self.stack.len() < 2 {
                 return;

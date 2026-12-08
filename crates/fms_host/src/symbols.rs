@@ -682,7 +682,7 @@ impl EfisSymbols {
                     ident: r.fix.ident.clone(),
                     location: Some(r.fix.location),
                     direction: Some(r.bearing),
-                    length: Some(r.length * 1852.),
+                    length: Some(r.length / 1852.),
                     kind: flags::RUNWAY,
                     distance_from_airplane: Some(distance),
                     predicted_altitude: r.threshold_location.alt,

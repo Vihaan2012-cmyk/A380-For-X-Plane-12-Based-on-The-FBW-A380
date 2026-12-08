@@ -338,17 +338,11 @@ fn step_line(m: &VertRevModel, li: usize) -> Vec<Node> {
             &l.wpt,
             m.editing == VertRevEditing::StepWpt(li),
         ))),
-        Node::el("div", "fc aic jcc").style("border-right: 1px solid #777777;").child(Node::new("div").style(&vis(l.visible)).child(fld(Fld {
-            text: &l.alt,
-            trailing: "FT",
-            align: "center",
-            style: "width: 150px;",
-            disabled: false,
-            computed: false,
-            tmpy: m.tmpy_active,
-            root: "",
-            digits: 5,
-        }))),
+        Node::el("div", "fc aic jcc").style("border-right: 1px solid #777777;").child(Node::new("div").style(&vis(l.visible)).child({
+            let mut f = fld(Fld { text: &l.alt, trailing: "FT", align: "center", style: "width: 150px;", disabled: false, computed: false, tmpy: m.tmpy_active, root: "", digits: 5 });
+            f.attrs.insert("data-key".into(), "STEP ALT".into());
+            f
+        })),
         Node::el("div", "fr aic jcc")
             .style(&format!("display: {}; grid-column: span 2;", shown))
             .child(Node::el("span", "mfd-label").text(&l.message)),

@@ -17,6 +17,8 @@ pub enum Out {
     CpnyFplnRequest(usize),
     CpnyFplnInsert(usize),
     CpnyFplnClear,
+    /// CPNY WIND REQUEST for a plan.
+    CpnyWindRequest(usize),
     /// A `K:` event and its value.
     KeyEvent(String, f64),
 }
@@ -267,6 +269,10 @@ fn item(ui: &mut UiState, src: &Sources, id: &str) -> Vec<Out> {
     let set_star = |id: Option<String>| plan_cmd(Plan::SetArrival { id, plan: r, alternate: alt });
     let set_arr_trans = |id: Option<String>| plan_cmd(Plan::SetArrivalEnrouteTransition { id, plan: r, alternate: alt });
     match name {
+        "mfd-fms-wind-cpny-wind-request" | "cpnywind" => {
+            let plan = model::wind_plan_index(idx);
+            out.push(if i == 0 { plan_cmd(Plan::InsertWindUplink { plan: PlanRef::from_index(plan) }) } else { Out::Fms(HostCommand::WindUplinkDelete { plan }) });
+        }
         "fplnreq" => {
             ui.close_popups();
             return vec![if i == 0 { Out::CpnyFplnInsert(idx) } else { Out::CpnyFplnClear }];
@@ -365,6 +371,14 @@ fn item(ui: &mut UiState, src: &Sources, id: &str) -> Vec<Out> {
                 ui.insert_next_open = false;
                 ui.revised_leg = None;
                 ui.revised_altn = false;
+            }
+        }
+        n if n.starts_with("stepAltWpt") => {
+            if let (Ok(line), Some(&leg)) = (n["stepAltWpt".len()..].parse::<usize>(), model::vert_rev_legs(ui, src).get(i)) {
+                match step_waypoint(ui, src, line, leg) {
+                    Ok(o) => out.extend(o),
+                    Err(m) => ui.entry_message = Some(m.to_string()),
+                }
             }
         }
         "clbConstraintWptDropdown" | "altConstraintWptDropdown" => {
@@ -540,6 +554,9 @@ fn button(ui: &mut UiState, src: &Sources, label: &str) -> Vec<Out> {
     if let Some(u) = nav_button(ui, label) {
         ui.navigate(&u);
         return Vec::new();
+    }
+    if label.contains("CPNY WIND") && label.ends_with("REQUEST") {
+        return vec![Out::CpnyWindRequest(model::wind_plan_index(idx))];
     }
     if label.contains("CPNY F-PLN") {
         return if label.starts_with("RECEIVED") {
@@ -775,6 +792,57 @@ fn flight_level(text: &str) -> Result<Option<f64>, &'static str> {
 }
 
 /// FBW `AltitudeOrFlightLevelFormat`: up to three digits are hundreds of feet.
+/// The plan the STEP ALTs page edits, its cruise level and its steps.
+fn step_plan(ui: &UiState, src: &Sources) -> Result<(PlanRef, f64, Vec<(usize, f64)>), &'static str> {
+    let idx = plan_index(ui, src);
+    let p = src.plan(idx).ok_or(NOT_ALLOWED)?;
+    let crz = src.perf(idx).and_then(|d| d.cruise_flight_level).ok_or(NOT_ALLOWED)?;
+    Ok((PlanRef::from_index(idx), crz, model::cruise_steps(p)))
+}
+
+/// FBW `tryAddCruiseStep`: the step if the insertion rules allow it, else STEP NOT ALLOWED AT.
+fn add_step(ui: &mut UiState, src: &Sources, r: PlanRef, crz: f64, others: &[(usize, f64)], leg: usize, altitude: f64) -> Option<Out> {
+    if model::step_allowed(crz, others, leg, altitude) {
+        ui.step_refused = None;
+        return Some(plan_cmd(Plan::AddOrUpdateCruiseStep { index: leg, altitude, plan: r }));
+    }
+    let ident = src.plan(plan_index(ui, src)).and_then(|p| p.leg_at(leg)).map(|l| l.ident.clone()).unwrap_or_default();
+    ui.step_refused = Some(format!("STEP NOT ALLOWED AT {ident}"));
+    None
+}
+
+/// FBW `handleCruiseStepWaypointModified`: moves a step, or picks the waypoint of the entry line.
+fn step_waypoint(ui: &mut UiState, src: &Sources, line: usize, leg: usize) -> Result<Vec<Out>, &'static str> {
+    let (r, crz, mut steps) = step_plan(ui, src)?;
+    if line < steps.len() {
+        let (old, altitude) = steps.remove(line);
+        let Some(add) = add_step(ui, src, r, crz, &steps, leg, altitude) else { return Ok(Vec::new()) };
+        return Ok(vec![plan_cmd(Plan::RemoveCruiseStep { index: old, plan: r }), add]);
+    }
+    ui.step_new.0 = Some(leg);
+    Ok(new_step(ui, src, r, crz, &steps))
+}
+
+/// FBW `handleCruiseStepAltitudeModified`: changes or clears a step, or sets the altitude of the entry line.
+fn step_altitude(ui: &mut UiState, src: &Sources, line: usize, altitude: Option<f64>) -> Result<Vec<Out>, &'static str> {
+    let (r, crz, mut steps) = step_plan(ui, src)?;
+    if line < steps.len() {
+        let (leg, _) = steps.remove(line);
+        return Ok(match altitude {
+            None => vec![plan_cmd(Plan::RemoveCruiseStep { index: leg, plan: r })],
+            Some(a) => add_step(ui, src, r, crz, &steps, leg, a).into_iter().collect(),
+        });
+    }
+    ui.step_new.1 = altitude;
+    Ok(new_step(ui, src, r, crz, &steps))
+}
+
+fn new_step(ui: &mut UiState, src: &Sources, r: PlanRef, crz: f64, steps: &[(usize, f64)]) -> Vec<Out> {
+    let (Some(leg), Some(altitude)) = ui.step_new else { return Vec::new() };
+    ui.step_new = (None, None);
+    add_step(ui, src, r, crz, steps, leg, altitude).into_iter().collect()
+}
+
 fn alt_or_fl(text: &str) -> Result<Option<f64>, &'static str> {
     if text == "CLR" {
         return Ok(None);
@@ -990,6 +1058,7 @@ fn commit(ui: &mut UiState, src: &Sources, db: Option<&dyn NavDatabase>, label: 
         (Page::Perf, "BARO") => p(Entry::ApproachBaroMinimum(altitude(text, 0.)?)),
         (Page::Perf, "RADIO") => p(Entry::ApproachRadioMinimum(if matches!(text, "NO DH" | "NODH" | "NONE" | "NO") { Some(0.) } else { altitude(text, 1.)? })),
         (Page::Perf, "VAPP") => p(Entry::Vapp(knots(text)?)),
+        (Page::VertRev, "STEP ALT") => step_altitude(ui, src, nth.saturating_sub(1), alt_or_fl(text)?),
         (Page::VertRev, "SPD CSTR" | "SPD") => {
             let leg = model::vert_rev_selected(ui, src).ok_or(NOT_ALLOWED)?;
             Ok(vec![plan_cmd(Plan::SetPilotSpeedConstraint { index: leg, descent: src.phase >= model::PHASE_CRUISE, speed: knots(text)?, plan: r })])

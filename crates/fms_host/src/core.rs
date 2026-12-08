@@ -246,6 +246,12 @@ impl FmsCore {
         }
     }
 
+    /// The plan a company wind uplink goes into: the active one for the temporary.
+    fn wind_plan(&mut self, plan: usize) -> Option<&mut FlightPlan> {
+        let index = if plan == 1 { 0 } else { plan };
+        self.fms.plans.get_mut(index).and_then(|p| p.as_mut())
+    }
+
     pub fn phase(&self) -> FlightPhase {
         self.phase.phase()
     }
@@ -453,6 +459,44 @@ impl FmsCore {
                 self.sink.out.messages.extend(log);
                 r
             }
+            HostCommand::WindUplinkRequest { plan } => match self.wind_plan(plan) {
+                Some(p) => {
+                    p.pending_wind_uplink.on_uplink_requested();
+                    p.increment_version();
+                    Ok(())
+                }
+                None => Err("no such plan".into()),
+            },
+            HostCommand::WindUplinkReceived { plan, ofp } => {
+                let phase = self.phase.phase();
+                let active = plan <= 1;
+                match self.wind_plan(plan) {
+                    None => Err("no such plan".into()),
+                    Some(p) if active && phase > FlightPhase::Cruise => {
+                        p.pending_wind_uplink.on_uplink_aborted();
+                        p.increment_version();
+                        Ok(())
+                    }
+                    Some(p) => {
+                        let request = p.format_wind_request(entry_phase(phase), active);
+                        let parsed = ofp.as_deref().ok_or_else(|| "no company reply".to_string()).and_then(|o| fms::wind_uplink::parse_simbrief_winds(o, &request));
+                        let r = parsed.map(|message| p.set_pending_wind_uplink(&message, entry_phase(phase), MAX_CERTIFIED_FL, false));
+                        if r.is_err() {
+                            p.pending_wind_uplink.on_uplink_aborted();
+                        }
+                        p.increment_version();
+                        r
+                    }
+                }
+            }
+            HostCommand::WindUplinkDelete { plan } => match self.wind_plan(plan) {
+                Some(p) => {
+                    p.pending_wind_uplink.delete();
+                    p.increment_version();
+                    Ok(())
+                }
+                None => Err("no such plan".into()),
+            },
             HostCommand::SetFlightNumber { plan, number } => match self.fms.plans.get_mut(plan).and_then(|p| p.as_mut()) {
                 Some(p) => {
                     p.flight_number = number;
@@ -1612,6 +1656,9 @@ impl FmsCore {
         }
     }
 }
+
+/// FL431, the A380's maximum certified altitude.
+const MAX_CERTIFIED_FL: f64 = 431.;
 
 fn entry_phase(p: FlightPhase) -> fms_data::FlightPhase {
     match p {
