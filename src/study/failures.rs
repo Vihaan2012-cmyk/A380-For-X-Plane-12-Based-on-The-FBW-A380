@@ -138,7 +138,7 @@ mod tests {
     #[test]
     fn every_catalogued_failure_falls_in_a_named_chapter() {
         let ids = crate::failures::all_ids();
-        assert!(ids.len() > 3_000, "the deep catalogue should be in here: {}", ids.len());
+        assert!(ids.len() > 6_000, "the deep catalogue should be in here: {}", ids.len());
 
         let mut other: Vec<u64> = Vec::new();
         for id in &ids {

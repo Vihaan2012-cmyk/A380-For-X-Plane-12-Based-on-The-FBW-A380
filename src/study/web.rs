@@ -113,7 +113,7 @@ fn area_component_json(c: &crate::deep::api::ComponentDef) -> Value {
         "ata": c.ata,
         "chapter": failures::chapter(u64::from(c.ata)),
         "params": c.params.iter().map(|p| json!({ "name": p.name, "meaning": p.meaning, "healthy": p.healthy })).collect::<Vec<_>>(),
-        "failures": c.failures.iter().copied().filter(|id| !crate::failures::is_hidden_failure(*id)).collect::<Vec<u64>>(),
+        "failures": c.failures.clone(),
     })
 }
 
@@ -732,7 +732,7 @@ pub(crate) fn components_json() -> String {
                 "healthy": param.healthy,
                 "description": param.meaning,
                 "value": Value::Null,
-                "failures": c.failures.iter().copied().filter(|id| !crate::failures::is_hidden_failure(*id)).collect::<Vec<u64>>(),
+                "failures": c.failures.clone(),
             }));
         }
     }

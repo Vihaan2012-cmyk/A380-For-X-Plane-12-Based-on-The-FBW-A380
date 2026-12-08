@@ -125,7 +125,7 @@ fn trailing_instance(id: &str) -> Option<u32> {
 
 fn component_json(c: &crate::deep::api::ComponentDef) -> Value {
     let ata = u64::from(c.ata);
-    let mut failures = c.failures.iter().copied().filter(|id| !crate::failures::is_hidden_failure(*id)).collect::<Vec<u64>>();
+    let mut failures = c.failures.clone();
     failures.sort_unstable();
     json!({
         "id": c.id,
@@ -429,7 +429,7 @@ mod tests {
 
         let expect_failures = crate::failures::all_ids().len();
         assert_eq!(failures.len(), expect_failures);
-        assert!(failures.len() > 3_000, "the full catalogue should be here: {}", failures.len());
+        assert!(failures.len() > 6_000, "the full catalogue should be here: {}", failures.len());
 
         let expect_components = crate::deep::registry().components.len();
         assert_eq!(components.len(), expect_components);

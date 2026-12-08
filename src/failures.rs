@@ -1343,22 +1343,6 @@ pub fn all_ids() -> Vec<u64> {
     ids
 }
 
-/// Failures kept out of the lists: a breaker's own trip failures (the Circuit
-/// Breakers page pulls, trips and resets every breaker), the high-resistance
-/// and intermittent variants of powered loads, position-indicator sensors,
-/// and the wiring harnesses.
-pub fn is_hidden_failure(id: u64) -> bool {
-    deep_failure(id).is_some_and(|f| {
-        let n = f.name.as_str();
-        n.contains("fails to trip")
-            || n.contains("nuisance trip")
-            || n.ends_with(": high resistance")
-            || n.ends_with(": intermittent")
-            || f.component.contains("pos-ind")
-            || f.component.starts_with("91_wiring")
-    })
-}
-
 /// What `deep::registry()` records about one of its failures, in the shape
 /// this module's own lookups want.
 pub struct DeepFailure {
@@ -1386,7 +1370,7 @@ fn deep_catalogue() -> &'static std::collections::BTreeMap<u64, DeepFailure> {
 
 /// The ids the `deep` areas register, sorted.
 pub fn deep_ids() -> Vec<u64> {
-    deep_catalogue().keys().copied().filter(|id| !is_hidden_failure(*id)).collect()
+    deep_catalogue().keys().copied().collect()
 }
 
 /// What the `deep` areas record about `id`, if it is one of theirs.

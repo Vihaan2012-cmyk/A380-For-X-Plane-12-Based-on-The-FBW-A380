@@ -32,3 +32,34 @@ pub fn registry() -> super::api::Registry {
     r.resolve();
     r
 }
+
+#[cfg(test)]
+mod gap_dump {
+    #[test]
+    #[ignore]
+    fn dump_counts() {
+        let r = super::registry();
+        println!("COUNTS deep_registered {}", r.failures.len());
+        println!("COUNTS fbw {} computers {} extra {}", crate::failures::a380_failures().len(), crate::failures::COMPUTER_FAILURES.len(), crate::failures::extra::extra_failures().len());
+        println!("COUNTS all_ids {}", crate::failures::all_ids().len());
+        let mut per: std::collections::BTreeMap<u64, usize> = std::collections::BTreeMap::new();
+        for id in crate::failures::all_ids() {
+            *per.entry(crate::study::failures::ata_of(id)).or_default() += 1;
+        }
+        for (ata, n) in &per {
+            println!("ATA {ata} {n}");
+        }
+    }
+
+    /// Dumps every failure's model field, to find modelled faults with no failure of their own.
+    #[test]
+    #[ignore]
+    fn dump_model_fields() {
+        let r = super::registry();
+        let mut out = String::new();
+        for f in &r.failures {
+            out.push_str(&format!("{}\t{}\t{}\t{}\t{}\n", f.ata, f.id, f.component, f.name, f.model_field));
+        }
+        std::fs::write(std::env::var("GAP_OUT").unwrap_or_else(|_| "model_fields.tsv".into()), out).unwrap();
+    }
+}
