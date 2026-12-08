@@ -154,6 +154,7 @@ pub mod random_failures;
 // (not yet ticked from `Plugin::tick` -- see the module doc for the one
 // remaining integration call).
 pub mod scripted_failures;
+mod sd_cb;
 mod state_save;
 mod persistence;
 pub mod aircraft_reset;

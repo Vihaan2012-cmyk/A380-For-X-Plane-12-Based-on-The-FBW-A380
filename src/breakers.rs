@@ -1602,6 +1602,9 @@ impl Breakers {
     /// the same one-tick lag `physics::electrical::CircuitProtection`
     /// already has relative to `fuel.rs`/`lights.rs`.
     pub fn post_systems<V: VariableRegistry + SimulatorReaderWriter>(&mut self, vars: &mut V, delta: f64) {
+        // The C/B SD page's half of this catalogue, gathered in the loop that
+        // already reads every breaker's closed state.
+        let mut open = Vec::new();
         for i in 0..self.live.len() {
             let def = &self.defs[self.live[i].def_index];
             let rated = def.rating_a;
@@ -1609,6 +1612,14 @@ impl Breakers {
             if !closed {
                 self.live[i].heat = 0.;
                 vars.write(&self.live[i].current_id, 0.);
+                open.push(crate::sd_cb::PanelOpen {
+                    id: def.id,
+                    name: def.name,
+                    ata: def.ata,
+                    bus: def.bus_label(),
+                    loc: if def.panel_node.is_some() { "OVHD RESET" } else { "" },
+                    cause: vars.read(&self.live[i].cause_id),
+                });
                 continue;
             }
             // Real, live-drawn current where FlyByWire actually publishes
@@ -1657,6 +1668,7 @@ impl Breakers {
                 None => {}
             }
         }
+        crate::sd_cb::set_panel_open(open);
     }
 
     /// Live snapshot for the Study panel's JSON, without needing the
@@ -1844,6 +1856,23 @@ mod tests {
         vars.write(&cids, 1.);
         b.pre_systems(&mut vars, &mut circuits);
         assert!(crate::failures::active_ids().contains(&21_023_002), "the cockpit button pulled fails CIDS 2");
+    }
+
+    /// What each overhead RESET button actually does, for the audit of which
+    /// ones a pull is visible from: `cargo test -p fbw_a380_systems_xp
+    /// reset_button_gates -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn reset_button_gates() {
+        let reads_var = [
+            "CB_ATC", "CB_FWS1", "CB_FWS2", "CB_NSS_AVNCS", "CB_NSS_FLT_OPS", "CB_AESU1", "CB_AESU2", "CB_ARPT_NAV",
+        ];
+        for node in crate::circuits::PANEL_CB_NODES {
+            let def = catalog().iter().find(|d| d.panel_node == Some(node)).expect("every node has a breaker");
+            let gate = def.gate_kind();
+            let read = reads_var.contains(node);
+            println!("{node}	{}	{gate}	{}", def.id, if read { "reset-var-read" } else { "" });
+        }
     }
 
     #[test]

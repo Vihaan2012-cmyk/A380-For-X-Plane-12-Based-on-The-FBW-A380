@@ -178,11 +178,54 @@ void draw_elec_dc(SkCanvas& cv, const a380::Inputs& in) {
     network(cv, in, 625, 91, 4);
 }
 
-void draw_cb(SkCanvas& cv, const a380::Inputs&) {
+// FCOM DSC-24-20 "C/B ECAM PAGE": NORMAL when nothing is tripped, NOT AVAIL when
+// the C/B monitoring function is lost, otherwise the tripped C/Bs with the last one
+// at the top, 18 to a page. The plugin publishes the list on `sd_cb_tripped`.
+void draw_cb(SkCanvas& cv, const a380::Inputs& in) {
     TextStyle t;
     t.px = 36;
     t.underline = true;
     text(cv, "C/B", 6, 29, t);
+
+    const auto* j = in.bus("sd_cb_tripped");
+    const bool avail = !j || !j->contains("avail") || (*j)["avail"].get<bool>();
+    if (!avail) {
+        text(cv, "NOT AVAIL", 384, 340, TM(30, kAmber));
+        return;
+    }
+    const nlohmann::json* list = j && j->contains("cb") && (*j)["cb"].is_array() ? &(*j)["cb"] : nullptr;
+    const size_t total = list ? list->size() : 0;
+    if (total == 0) {
+        text(cv, "NORMAL", 384, 340, TM(30, kGreen));
+        return;
+    }
+
+    // The SD's permanent data (TAT/SAT/ISA, clock, GW) starts around y=680, so the
+    // page's own 18 lines have to finish above it.
+    constexpr float kNameX = 40.f, kAtaX = 420.f, kBusX = 500.f, kLocX = 728.f;
+    constexpr float kFirstY = 132.f, kStep = 28.f;
+    constexpr size_t kPerPage = 18;
+    const bool emer = !j->contains("emer") || (*j)["emer"].get<bool>();
+    if (!emer) text(cv, "EMER C/B MONITORING", 384, 72, TM(26, kAmber));
+    const TextStyle head = T(22, kLightGrey);
+    text(cv, "C/B TRIPPED", kNameX, 100, head);
+    text(cv, "ATA", kAtaX, 100, head);
+    text(cv, "BUS", kBusX, 100, head);
+    text(cv, "LOCATION", kLocX, 100, T(22, kLightGrey, End));
+    line(cv, kNameX, 108, 740, 108, kLightGrey, 1.f);
+
+    const size_t shown = total < kPerPage ? total : kPerPage;
+    for (size_t i = 0; i < shown; i++) {
+        const nlohmann::json& b = (*list)[i];
+        const std::string state = b.value("state", "");
+        const uint32_t c = state == "PULLED" ? kWhite : kAmber;
+        const float y = kFirstY + kStep * (float)i;
+        text(cv, b.value("name", ""), kNameX, y, T(25, c));
+        text(cv, std::to_string(b.value("ata", 0)), kAtaX, y, T(25, c));
+        text(cv, b.value("bus", ""), kBusX, y, T(25, c));
+        text(cv, b.value("loc", ""), kLocX, y, T(22, kLightGrey, End));
+    }
+    if (total > kPerPage) text(cv, "AND " + std::to_string(total - kPerPage) + " MORE", kNameX, kFirstY + kStep * (float)kPerPage, T(25, kAmber));
 }
 
 }  // namespace sdsys
