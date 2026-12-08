@@ -706,6 +706,9 @@ pub fn position_monitor(ui: &UiState, src: &Sources) -> PositionMonitorModel {
     let lon = src.var("PLANE LONGITUDE");
     let mut m = PositionMonitorModel::default();
     m.return_visible = ui.uri.extra == "withReturn";
+    m.sensors_visible = ui.pos_sensors;
+    m.frozen = ui.pos_frozen.is_some();
+    m.frozen_time = ui.pos_frozen.clone().unwrap_or_default();
     if lat != 0. || lon != 0. {
         let p = position_text(lat, lon);
         m.position1 = p.clone();

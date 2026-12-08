@@ -1056,6 +1056,7 @@ pub struct Natives {
     next_frame_h: Vec<String>,
     rmp: RmpPanels,
     pub rmp_h: Vec<String>,
+    sd_cb: crate::sd_cb::SdCb,
     pub outbox: Outbox,
 }
 
@@ -1091,6 +1092,7 @@ impl Natives {
             next_frame_h: Vec::new(),
             rmp: RmpPanels::new(rmp_screens_native()),
             rmp_h: Vec::new(),
+            sd_cb: crate::sd_cb::SdCb::default(),
             outbox: Outbox::default(),
         }
     }
@@ -1158,6 +1160,10 @@ impl Natives {
         self.settle(Module::OitHealth, io, s, time_s, lines);
         let s = self.fws.step(io, &ctx(Module::Fws));
         self.settle(Module::Fws, io, s, time_s, lines);
+        // The C/B page's own list: a native screen feed, not a FlyByWire variable to shadow.
+        let mut cb = Vec::new();
+        self.sd_cb.frame(io, &mut cb);
+        self.outbox.bus.extend(cb);
         let s = self.light.step(io, &ctx(Module::LightSync), &mut later);
         self.settle(Module::LightSync, io, s, time_s, lines);
         let mut s = Step::default();
