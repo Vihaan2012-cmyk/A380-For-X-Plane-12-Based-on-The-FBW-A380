@@ -611,8 +611,6 @@ struct Refs {
     rho: Option<DataRef>,
     tas: Option<DataRef>,
     roll_plug: Option<DataRef>,
-    /// Roll inertia per unit mass, to scale the plug by the plant the law actually has.
-    roll_moi: Option<DataRef>,
 }
 
 pub struct FlightControls {
@@ -696,7 +694,6 @@ impl FlightControls {
             rho: xplm.find("sim/weather/rho"),
             tas: xplm.find("sim/flightmodel/position/true_airspeed"),
             roll_plug: xplm.find("sim/flightmodel/forces/L_plug_acf"),
-            roll_moi: xplm.find("sim/aircraft/weight/acf_Jzz_unitmass"),
             tire_force: xplm.find("sim/flightmodel2/gear/tire_vertical_force_n_mtr"),
             pitch_moment: xplm.find("sim/flightmodel/forces/M_total"),
             pitch_moment_aero: xplm.find("sim/flightmodel/forces/M_aero"),
@@ -903,12 +900,7 @@ impl FlightControls {
         if let (Some(rho), Some(tas), Some(plug)) = (r.rho, r.tas, r.roll_plug) {
             let tas = xplm.get_f(tas) as f64;
             let q = 0.5 * xplm.get_f(rho) as f64 * tas * tas;
-            let ixx = match (r.roll_moi, r.mass_total) {
-                (Some(j), Some(m)) => Some(xplm.get_f(j) as f64 * xplm.get_f(m) as f64),
-                _ => None,
-            };
-            let mean = crate::roll_power::mean_differential_deg(&s.ailerons_deg, &XP_AILERON_SPANS_FT);
-            let extra = crate::roll_power::extra_moment_nm(q, mean, ixx);
+            let extra = crate::roll_power::extra_moment_nm(q, crate::roll_power::mean_differential_deg(&s.ailerons_deg, &XP_AILERON_SPANS_FT));
             xplm.set_f(plug, (xplm.get_f(plug) as f64 + extra) as f32);
         }
 
