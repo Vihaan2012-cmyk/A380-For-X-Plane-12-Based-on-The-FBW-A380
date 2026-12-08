@@ -14,6 +14,8 @@ const NORMALS: [(u32, &str); 2] = [(1024, "1K"), (4096, "4K")];
 enum Sim {
     Xp12,
     Xp11,
+    /// X-Plane 12 on the dev channel: test builds, published as their own release chain.
+    Xp12Dev,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -58,6 +60,7 @@ struct App {
     liveries: Option<Result<Vec<LiveryRow>, String>>,
     liveries_rx: Option<Receiver<Result<Vec<Livery>, String>>>,
     confirm_uninstall: bool,
+    confirm_reinstall: bool,
 }
 
 impl App {
@@ -82,6 +85,7 @@ impl App {
             liveries: None,
             liveries_rx: None,
             confirm_uninstall: false,
+            confirm_reinstall: false,
         };
         app.pick_sim(Sim::Xp12);
         app
@@ -90,7 +94,8 @@ impl App {
     fn pick_sim(&mut self, sim: Sim) {
         self.sim = sim;
         install::set_xp11(sim == Sim::Xp11);
-        let found = Remembered::load().xplane.filter(|p| p.join("Aircraft").is_dir() && sim == Sim::Xp12).or_else(install::detect_xplane);
+        install::set_dev(sim == Sim::Xp12Dev);
+        let found = Remembered::load().xplane.filter(|p| p.join("Aircraft").is_dir() && sim != Sim::Xp11).or_else(install::detect_xplane);
         self.xplane = found.map(|p| p.display().to_string()).unwrap_or_default();
         self.refresh();
     }
@@ -104,8 +109,10 @@ impl App {
         let (tx, rx) = channel();
         let xplane = self.xplane_dir();
         let xp11 = self.sim == Sim::Xp11;
+        let dev = self.sim == Sim::Xp12Dev;
         std::thread::spawn(move || {
             install::set_xp11(xp11);
+            install::set_dev(dev);
             let installed = xplane.as_deref().and_then(install::installed_version);
             let textures = xplane.as_deref().and_then(install::installed_textures);
             let build = xplane.as_deref().and_then(install::installed_build);
@@ -119,8 +126,10 @@ impl App {
     fn start(&mut self, job: Job, work: impl FnOnce(Ctx) + Send + 'static) {
         let (tx, rx) = channel();
         let xp11 = self.sim == Sim::Xp11;
+        let dev = self.sim == Sim::Xp12Dev;
         std::thread::spawn(move || {
             install::set_xp11(xp11);
+            install::set_dev(dev);
             work(Ctx { json: false, sink: Some(tx) });
         });
         self.job = Some((job, rx));
@@ -128,7 +137,7 @@ impl App {
         self.log.clear();
     }
 
-    fn install(&mut self) {
+    fn install(&mut self, clean: bool) {
         let Some(xplane) = self.xplane_dir() else { return };
         let answers = Answers {
             xplane,
@@ -139,12 +148,12 @@ impl App {
             converter: None,
             repo: DEFAULT_REPO.to_owned(),
             cockpit_cap: None,
-            textures: (self.sim == Sim::Xp12).then_some(self.textures),
-            clean: false,
+            textures: (self.sim != Sim::Xp11).then_some(self.textures),
+            clean,
             xplane12: None,
             sounds: Some(self.sounds),
             sounds_apply: true,
-            build: (self.sim == Sim::Xp12).then(|| Build { normals: self.normals, cockpit_full: self.cockpit == Detail::Full, cabin_full: self.cabin == Detail::Full }),
+            build: (self.sim != Sim::Xp11).then(|| Build { normals: self.normals, cockpit_full: self.cockpit == Detail::Full, cabin_full: self.cabin == Detail::Full }),
         };
         self.line = "Starting...".to_owned();
         self.start(Job::Install, move |ctx| {
@@ -345,7 +354,7 @@ impl eframe::App for App {
         let ctx = &root.ctx().clone();
         self.poll(ctx);
         let busy = self.job.is_some();
-        let xp12 = self.sim == Sim::Xp12;
+        let xp12 = self.sim != Sim::Xp11;
         let installed = self.status.as_ref().and_then(|s| s.installed.clone());
 
         egui::CentralPanel::default_margins().show(root, |ui| {
@@ -370,7 +379,7 @@ impl eframe::App for App {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let label = if installed.is_some() { "Update" } else { "Install" };
                     if big_button(ui, !busy && self.xplane_dir().is_some(), label, 200.0) {
-                        self.install();
+                        self.install(false);
                     }
                 });
             });
@@ -380,7 +389,7 @@ impl eframe::App for App {
             ui.add_enabled_ui(!busy, |ui| {
                 row(ui, "Version", true, |ui| {
                     let mut sim = self.sim;
-                    choice(ui, &mut sim, &[(Sim::Xp12, "X-Plane 12"), (Sim::Xp11, "X-Plane 11")]);
+                    choice(ui, &mut sim, &[(Sim::Xp12, "X-Plane 12"), (Sim::Xp11, "X-Plane 11"), (Sim::Xp12Dev, "X-Plane 12 (dev build)")]);
                     if sim != self.sim {
                         self.pick_sim(sim);
                     }
@@ -414,12 +423,15 @@ impl eframe::App for App {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 let ok = !busy && self.xplane_dir().is_some();
-                let w = (ui.available_width() - 16.0) / 3.0;
+                let w = (ui.available_width() - 24.0) / 4.0;
                 if big_button(ui, ok, "Liveries...", w) {
                     self.liveries_open = true;
                     if self.liveries.is_none() && self.liveries_rx.is_none() {
                         self.load_liveries();
                     }
+                }
+                if big_button(ui, ok, "Reinstall", w) {
+                    self.confirm_reinstall = true;
                 }
                 if big_button(ui, ok && installed.is_some(), "Uninstall", w) {
                     self.confirm_uninstall = true;
@@ -461,6 +473,23 @@ impl eframe::App for App {
                     }
                     if big_button(ui, true, "Cancel", 110.0) {
                         self.confirm_uninstall = false;
+                    }
+                });
+            });
+        }
+
+        if self.confirm_reinstall {
+            egui::Window::new("Reinstall").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                ui.label("Remove the installed A380 and install it again from scratch?");
+                ui.label("The whole aircraft is downloaded again. Liveries and your settings are removed with it.");
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if big_button(ui, true, "Reinstall", 110.0) {
+                        self.confirm_reinstall = false;
+                        self.install(true);
+                    }
+                    if big_button(ui, true, "Cancel", 110.0) {
+                        self.confirm_reinstall = false;
                     }
                 });
             });

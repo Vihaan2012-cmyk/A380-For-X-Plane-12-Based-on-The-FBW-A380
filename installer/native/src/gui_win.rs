@@ -63,6 +63,7 @@ struct Ui {
     sounds: nwg::ComboBox<&'static str>,
     note: nwg::Label,
     liveries: nwg::Button,
+    reinstall: nwg::Button,
     uninstall: nwg::Button,
     refresh: nwg::Button,
     activity_header: nwg::Label,
@@ -140,7 +141,7 @@ impl App {
 
         label(w, "Simulator", Some(&ui.font_header), (20, 150), (300, 22), &mut ui.sim_header)?;
         label(w, "Version", None, (20, 183), (90, 22), &mut ui.sim_label)?;
-        combo(w, vec!["X-Plane 12", "X-Plane 11"], 0, (110, 180), &mut ui.sim)?;
+        combo(w, vec!["X-Plane 12", "X-Plane 11", "X-Plane 12 (dev build)"], 0, (110, 180), &mut ui.sim)?;
         label(w, "Folder", None, (20, 218), (90, 22), &mut ui.folder_label)?;
         nwg::TextInput::builder().parent(w).position((110, 215)).size((404, 25)).build(&mut ui.folder)?;
         button(w, "Change…", (522, 213), (98, 29), &mut ui.folder_change)?;
@@ -156,9 +157,10 @@ impl App {
         combo(w, SOUNDS.iter().map(|s| s.1).collect(), 0, (110, 424), &mut ui.sounds)?;
         label(w, "Full adds FlyByWire's whole cockpit and cabin detail; Decimated is lighter on older computers.", None, (20, 460), (600, 20), &mut ui.note)?;
 
-        button(w, "Liveries…", (20, 492), (195, 30), &mut ui.liveries)?;
-        button(w, "Uninstall", (223, 492), (195, 30), &mut ui.uninstall)?;
-        button(w, "Refresh", (426, 492), (194, 30), &mut ui.refresh)?;
+        button(w, "Liveries…", (20, 492), (144, 30), &mut ui.liveries)?;
+        button(w, "Reinstall", (172, 492), (144, 30), &mut ui.reinstall)?;
+        button(w, "Uninstall", (324, 492), (144, 30), &mut ui.uninstall)?;
+        button(w, "Refresh", (476, 492), (144, 30), &mut ui.refresh)?;
 
         label(w, "Activity", Some(&ui.font_header), (20, 538), (100, 22), &mut ui.activity_header)?;
         nwg::Label::builder().parent(w).text("Ready").h_align(nwg::HTextAlign::Right).position((130, 540)).size((490, 20)).build(&mut ui.line)?;
@@ -206,7 +208,7 @@ impl App {
         let (tx, rx) = channel();
         let app = Rc::new(App { ui, state: RefCell::new(State::default()), tx, rx, handlers: RefCell::new(Vec::new()) });
         app.bind();
-        app.pick_sim(false);
+        app.pick_sim();
         app.check_for_update();
         Ok(app)
     }
@@ -235,12 +237,12 @@ impl App {
             }
             E::OnWindowClose if handle == ui.window.handle => nwg::stop_thread_dispatch(),
             E::OnNotice if handle == ui.notice.handle => self.drain(),
-            E::OnComboxBoxSelection if handle == ui.sim.handle => self.pick_sim(ui.sim.selection() == Some(1)),
+            E::OnComboxBoxSelection if handle == ui.sim.handle => self.pick_sim(),
             E::OnTextInput if handle == ui.folder.handle => self.update_buttons(),
             E::OnListViewItemChanged | E::OnListViewClick if handle == ui.liv_list.handle => self.show_preview(),
             E::OnButtonClick => {
                 if handle == ui.install.handle {
-                    self.install();
+                    self.install(false);
                 } else if handle == ui.folder_change.handle {
                     if ui.folder_dialog.run(Some(&ui.window)) {
                         if let Ok(p) = ui.folder_dialog.get_selected_item() {
@@ -250,6 +252,8 @@ impl App {
                     }
                 } else if handle == ui.refresh.handle {
                     self.refresh();
+                } else if handle == ui.reinstall.handle {
+                    self.reinstall();
                 } else if handle == ui.uninstall.handle {
                     self.uninstall();
                 } else if handle == ui.liveries.handle {
@@ -276,8 +280,15 @@ impl App {
         self.ui.sim.selection() == Some(1)
     }
 
-    fn pick_sim(&self, xp11: bool) {
+    /// The dev build is its own release chain, so the installed version decides whether a switch is a patch or a reinstall.
+    fn dev(&self) -> bool {
+        self.ui.sim.selection() == Some(2)
+    }
+
+    fn pick_sim(&self) {
+        let xp11 = self.xp11();
         install::set_xp11(xp11);
+        install::set_dev(self.dev());
         let found = Remembered::load().xplane.filter(|p| p.join("Aircraft").is_dir() && !xp11).or_else(install::detect_xplane);
         self.ui.folder.set_text(&found.map(|p| p.display().to_string()).unwrap_or_default());
         for c in [&self.ui.textures, &self.ui.normals, &self.ui.cockpit, &self.ui.cabin] {
@@ -293,10 +304,12 @@ impl App {
         self.update_buttons();
         let xplane = self.xplane_dir();
         let xp11 = self.xp11();
+        let dev = self.dev();
         let tx = self.tx.clone();
         let notice = self.ui.notice.sender();
         std::thread::spawn(move || {
             install::set_xp11(xp11);
+            install::set_dev(dev);
             let installed = xplane.as_deref().and_then(install::installed_version);
             let textures = xplane.as_deref().and_then(install::installed_textures);
             let build = xplane.as_deref().and_then(install::installed_build);
@@ -315,6 +328,7 @@ impl App {
         let tx = self.tx.clone();
         let notice = self.ui.notice.sender();
         let xp11 = self.xp11();
+        let dev = self.dev();
         std::thread::spawn(move || {
             let relay = std::thread::spawn(move || {
                 for m in job_rx {
@@ -327,12 +341,32 @@ impl App {
                 }
             });
             install::set_xp11(xp11);
+            install::set_dev(dev);
             work(Ctx { json: false, sink: Some(job_tx) });
             let _ = relay.join();
         });
     }
 
-    fn install(&self) {
+    /// A full reinstall: everything installed is removed and the release is built from its base again.
+    fn reinstall(&self) {
+        if self.xplane_dir().is_none() {
+            return;
+        }
+        let params = nwg::MessageParams {
+            title: TITLE,
+            content: "Remove the installed A380 and install it again from scratch?
+
+The whole aircraft is downloaded again. Liveries and your settings are removed with it.",
+            buttons: nwg::MessageButtons::YesNo,
+            icons: nwg::MessageIcons::Question,
+        };
+        if nwg::modal_message(&self.ui.window, &params) != nwg::MessageChoice::Yes {
+            return;
+        }
+        self.install(true);
+    }
+
+    fn install(&self, clean: bool) {
         let Some(xplane) = self.xplane_dir() else { return };
         let textures = TEXTURES[self.ui.textures.selection().unwrap_or(2)].0;
         let sounds = SOUNDS[self.ui.sounds.selection().unwrap_or(0)].0;
@@ -346,7 +380,7 @@ impl App {
             repo: DEFAULT_REPO.to_owned(),
             cockpit_cap: None,
             textures: (!self.xp11()).then_some(textures),
-            clean: false,
+            clean,
             xplane12: None,
             sounds: Some(sounds),
             sounds_apply: true,
@@ -564,6 +598,7 @@ impl App {
         let installed = st.status.as_ref().is_some_and(|s| s.installed.is_some());
         self.ui.install.set_text(if installed { "Update" } else { "Install" });
         self.ui.install.set_enabled(ok);
+        self.ui.reinstall.set_enabled(ok);
         self.ui.uninstall.set_enabled(ok && installed);
         self.ui.liveries.set_enabled(ok);
         self.ui.refresh.set_enabled(!st.busy);

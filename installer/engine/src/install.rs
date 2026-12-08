@@ -160,6 +160,8 @@ struct GhRelease {
     #[serde(default)]
     draft: bool,
     #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
     assets: Vec<GhAsset>,
 }
 
@@ -197,7 +199,7 @@ pub fn pick_release(releases_json: &str, marker: &str) -> Result<(String, Vec<(S
     let releases: Vec<GhRelease> = serde_json::from_str(releases_json).map_err(|e| format!("GitHub's release list: {e}"))?;
     let release = releases
         .into_iter()
-        .filter(|r| !r.draft)
+        .filter(|r| !r.draft && (dev() || !r.prerelease))
         .find(|r| r.assets.iter().any(|a| a.name == marker))
         .ok_or_else(|| format!("no release on GitHub has a {marker} yet"))?;
     let marker_url = release.assets.iter().find(|a| a.name == marker).map(|a| a.browser_download_url.clone()).unwrap_or_default();
@@ -212,8 +214,15 @@ pub fn newest_release_with(repo: &str, marker: &str) -> Result<(String, Vec<(Str
     Ok((text, assets))
 }
 
+/// The newest release of the chosen channel: a dev build when the dev channel is on and one exists, the stable release otherwise.
 pub fn latest_release(repo: &str) -> Result<Release, String> {
-    let (text, assets) = newest_release_with(repo, manifest_name())?;
+    let (text, assets) = match dev() {
+        true => match newest_release_with(repo, dev_manifest_name()) {
+            Ok(found) => found,
+            Err(_) => newest_release_with(repo, manifest_name())?,
+        },
+        false => newest_release_with(repo, manifest_name())?,
+    };
     release_from(&text, &assets, repo)
 }
 
@@ -366,6 +375,22 @@ pub fn set_xp11(on: bool) {
 
 pub fn xp11() -> bool {
     XP11.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static DEV: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The dev channel: the newest release carrying a dev manifest, and GitHub prereleases are allowed.
+pub fn set_dev(on: bool) {
+    DEV.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn dev() -> bool {
+    DEV.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The dev channel's marker, which only a dev release carries.
+pub fn dev_manifest_name() -> &'static str {
+    if xp11() { "manifest-xp11-dev.json" } else { "manifest-dev.json" }
 }
 
 pub(crate) fn aircraft_dir() -> &'static str {
@@ -1891,6 +1916,27 @@ mod tests {
         assert_eq!(manifest, "https://x/v2/manifest.json");
         assert_eq!(assets.len(), 3);
         assert!(pick_release(r#"[{"draft": false, "assets": []}]"#, manifest_name()).is_err());
+    }
+
+    const DEV_RELEASES: &str = r#"[
+        {"tag_name": "v1.1.2-dev1", "draft": false, "prerelease": true, "assets": [
+            {"name": "manifest-dev.json", "browser_download_url": "https://x/dev/manifest-dev.json"}
+        ]},
+        {"tag_name": "v1.1.1", "draft": false, "assets": [
+            {"name": "manifest.json", "browser_download_url": "https://x/v111/manifest.json"}
+        ]}
+    ]"#;
+
+    #[test]
+    fn a_prerelease_is_the_dev_channels_alone() {
+        let (stable, _) = pick_release(DEV_RELEASES, manifest_name()).unwrap();
+        assert_eq!(stable, "https://x/v111/manifest.json");
+        assert!(pick_release(DEV_RELEASES, dev_manifest_name()).is_err(), "the stable channel cannot see a prerelease");
+        set_dev(true);
+        let picked = pick_release(DEV_RELEASES, dev_manifest_name()).map(|(url, _)| url);
+        set_dev(false);
+        assert_eq!(picked.unwrap(), "https://x/dev/manifest-dev.json");
+        assert_eq!(dev_manifest_name(), "manifest-dev.json");
     }
 
     #[test]

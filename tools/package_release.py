@@ -239,12 +239,15 @@ def tree_of(src: Path, extra: dict[str, bytes]) -> dict:
     return tree
 
 
-def previous(version: str, suffix: str = "") -> tuple[dict, dict]:
+def previous(version: str, suffix: str = "", fallback: str | None = None) -> tuple[dict, dict]:
     d = ROOT / "dist" / f"{version}{suffix}"
     tree, manifest = f"tree{suffix}.json", f"manifest{suffix}.json"
     if not (d / tree).exists() or not (d / manifest).exists():
         d.mkdir(parents=True, exist_ok=True)
-        subprocess.run(["gh", "release", "download", f"v{version}", "--repo", REPO, "-p", tree, "-p", manifest, "-D", str(d), "--clobber"], check=True)
+        got = subprocess.run(["gh", "release", "download", f"v{version}", "--repo", REPO, "-p", tree, "-p", manifest, "-D", str(d), "--clobber"], check=fallback is None)
+        if got.returncode != 0 or not (d / tree).exists() or not (d / manifest).exists():
+            # A dev build usually patches a stable release, which has no dev manifest of its own.
+            return previous(version, fallback or "")
     return json.loads((d / tree).read_text()), json.loads((d / manifest).read_text())
 
 
@@ -262,6 +265,7 @@ def main() -> None:
     ap.add_argument("--pack", action="append", default=[], metavar="COMPONENT=DIR", help="a build pack: normals-4k, cockpit-full or cabin-full")
     ap.add_argument("--sound-pack", type=Path, default=DEFAULT_SOUND_PACK)
     ap.add_argument("--xp11", action="store_true", help="package the X-Plane 11 aircraft as its own chain in the same release")
+    ap.add_argument("--dev", action="store_true", help="a dev build: its own manifest, which only the installer's dev channel reads")
     ap.add_argument("--xp12-root", type=Path, default=DEFAULT_AIRCRAFT.parent.parent, help="X-Plane 12 whose A330 the XP11 .acf patch refers to")
     a = ap.parse_args()
     if a.xp11 and a.aircraft == DEFAULT_AIRCRAFT:
@@ -269,6 +273,9 @@ def main() -> None:
     if not a.xp11 and not a.installer.is_file():
         raise SystemExit(f"{a.installer} not found: build the installer first (distribution/publish.sh does)")
     suffix, stem = ("-xp11", "fbw-a380x-xp11") if a.xp11 else ("", "fbw-a380x-xp")
+    stable_suffix = suffix
+    if a.dev:
+        suffix += "-dev"
     full_install, patch_install = (INSTALL11, PATCH_INSTALL11) if a.xp11 else (INSTALL, PATCH_INSTALL)
     takeover = 0 if a.xp11 else 1
 
@@ -280,7 +287,7 @@ def main() -> None:
     extra, sound_step = generated(a.aircraft, a.sound_pack, out_dir / "sound-pack", a.xp12_root if a.xp11 else None)
     tree = tree_of(a.aircraft, extra)
     if a.patch_from:
-        prev_tree, prev_manifest = previous(a.patch_from, suffix)
+        prev_tree, prev_manifest = previous(a.patch_from, suffix, stable_suffix)
         ship = {rel for rel, f in tree.items() if prev_tree.get(rel, {}).get("sha256") != f["sha256"]}
         deleted = sorted(r for r in set(prev_tree) - set(tree) if not r.startswith("liveries/"))
         if not ship and not deleted:

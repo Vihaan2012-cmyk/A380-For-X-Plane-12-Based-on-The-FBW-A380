@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "a380-installer"
-version = "0.3.0"
+version = "0.3.2"
 dependencies = [
  "a380x-xp-engine",
  "eframe",
