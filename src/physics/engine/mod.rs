@@ -2569,3 +2569,71 @@ mod cruise_governor {
         assert!(up < 1.2 && down < 1.5, "overshoot up {up:.2} down {down:.2} % N1");
     }
 }
+
+#[cfg(test)]
+mod descent_spool_up {
+    use super::tests::*;
+    use super::*;
+
+    fn loaded(alt_ft: f64, mach: f64, bleed: f64, elec_w: f64, hyd_w: f64) -> EngineInputs {
+        EngineInputs { bleed_extraction_kg_s: bleed, gearbox_elec_load_w: elec_w, gearbox_hyd_load_w: hyd_w, ..at(alt_ft, mach) }
+    }
+
+    fn at(alt_ft: f64, mach: f64) -> EngineInputs {
+        let h = alt_ft * 0.3048;
+        let t = 288.15 - 0.0065 * h;
+        let p = 101_325.0 * (t / 288.15).powf(5.255_88);
+        EngineInputs {
+            ambient_pressure_pa: p,
+            ambient_temp_k: t,
+            mach,
+            true_airspeed_m_s: mach * (1.4 * 287.05 * t).sqrt(),
+            bleed_extraction_kg_s: 0.8,
+            gearbox_elec_load_w: 120_000.0,
+            gearbox_hyd_load_w: 80_000.0,
+            ..isa_sea_level()
+        }
+    }
+
+    fn run(label: &str, alt_ft: f64, mach: f64, idle: f64, target: f64) -> f64 {
+        run_with(label, at(alt_ft, mach), idle, target)
+    }
+
+    fn run_with(label: &str, base: EngineInputs, idle: f64, target: f64) -> f64 {
+        let mut engine = Engine::new();
+        run_to_steady_state(&mut engine, EngineInputs { target_n1_corrected_pct: IDLE_N1_PCT, ..isa_sea_level() }, 30.0);
+        let (alt_ft, mach) = (base.ambient_pressure_pa, base.mach);
+        let mut t = 0.0;
+        while t < 180.0 {
+            engine.step(&EngineInputs { target_n1_corrected_pct: idle, ..base });
+            t += base.dt_s;
+        }
+        println!("{label}: {alt_ft} ft M{mach}, idle target {idle}, then {target}");
+        println!("  t    N1    N3     wf    TGT  hpcmrg ipcmrg  thrust");
+        let mut t = 0.0;
+        let mut last = 0.0;
+        while t < 20.0 {
+            let out = engine.step(&EngineInputs { target_n1_corrected_pct: target, ..base });
+            let g = &engine.last_gas;
+            if ((t * 50.0_f64).round() as i64) % 100 == 0 {
+                println!("{t:5.1} {:5.1} {:5.1} {:6.3} {:6.0} {:6.2} {:6.2} {:7.1}", out.n1_pct, out.n3_pct, out.fuel_flow_kg_s, out.egt_c, g.hpc_stall_margin, g.ipc_stall_margin, out.net_thrust_n / 1000.0);
+            }
+            last = out.n1_pct;
+            t += base.dt_s;
+        }
+        last
+    }
+
+    #[test]
+    #[ignore]
+    fn descent_idle_spool_up_from_the_tester_log() {
+        run("FL135 descent", 13_500.0, 0.54, 33.0, 58.2);
+        run("3000 ft approach", 3_000.0, 0.35, 24.0, 54.5);
+        run_with("3000 ft, heavy loads", loaded(3_000.0, 0.33, 1.2, 170_000.0, 250_000.0), 24.0, 30.4);
+        run_with("3000 ft, heavy loads, big step", loaded(3_000.0, 0.33, 1.2, 170_000.0, 250_000.0), 24.0, 54.5);
+        run_with("3000 ft, very heavy hyd", loaded(3_000.0, 0.33, 1.2, 170_000.0, 500_000.0), 24.0, 54.5);
+        run_with("2100 ft slow, sub-idle 19.5", loaded(2_100.0, 0.26, 1.2, 170_000.0, 250_000.0), 19.5, 30.4);
+        run_with("2100 ft slow, sub-idle 19.5 big step", loaded(2_100.0, 0.26, 1.2, 170_000.0, 250_000.0), 19.5, 54.5);
+        run_with("2100 ft slow, idle 18", loaded(2_100.0, 0.22, 1.2, 170_000.0, 250_000.0), 18.0, 54.5);
+    }
+}
