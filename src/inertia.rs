@@ -91,8 +91,9 @@ impl Inertia {
         if !self.logged {
             self.logged = true;
             crate::log(&format!(
-                "inertia: X-Plane's pitch {:.0} yaw {:.0} roll {:.0} m^2 per kg; build-up loaded {:.0} {:.0} {:.0} at {:.0} t ({})",
-                had[0], had[1], had[2], wanted[0], wanted[1], wanted[2], kg / 1000., if on { "applied" } else { "xphfbw.fbwInertia off" }
+                "inertia: X-Plane's pitch {:.0} yaw {:.0} roll {:.0} m^2 per kg; build-up loaded {:.0} {:.0} {:.0} at {:.0} t ({}); roll plant scale {:.2}",
+                had[0], had[1], had[2], wanted[0], wanted[1], wanted[2], kg / 1000., if on { "applied" } else { "xphfbw.fbwInertia off" },
+                crate::roll_power::law_scale(Some(if on { wanted[2] } else { had[2] } * kg))
             ));
         }
         if !on {
