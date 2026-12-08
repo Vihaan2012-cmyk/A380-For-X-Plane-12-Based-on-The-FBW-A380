@@ -3554,8 +3554,17 @@ fn main() -> anyhow::Result<()> {
                 // screen's own shape and UVs (`obj8.rs`), a breaker only
                 // needs a shape in the right place, which is what a click
                 // spot is.
+                //
+                // It overwrites, and must: the cockpit behaviour XML gives a
+                // breaker cap its own `fbw/cockpit/CB_<NAME>` manipulator, the
+                // clip that moves the cap and nothing else. Left in place, all
+                // 52 caps moved and only the ten FlyByWire reset buttons --
+                // whose XML manipulator writes `A32NX_RESET_PANEL_*`, which the
+                // systems do read -- actually did anything. The breaker's own
+                // `CIRCUIT BREAKER CLOSED:<n>` drives both: `breakers.rs` keeps
+                // the reset variable in step with it either way.
                 for (&mi, (_, manip)) in &cb {
-                    spots.entry(mi).or_insert_with(|| manip.clone());
+                    spots.insert(mi, manip.clone());
                 }
                 // Touch screens (EFB, OIT, MFD): X-Plane click-tests only
                 // this one interior object (acf `_obj_flags` 0x805), so a
