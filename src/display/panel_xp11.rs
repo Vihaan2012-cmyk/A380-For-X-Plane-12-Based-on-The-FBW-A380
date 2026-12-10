@@ -71,8 +71,18 @@ pub struct Pointer {
     held: bool,
     was_down: bool,
     pending: bool,
+    /// Where the mouse was when `pending` was set, and how many frames ago.
+    pending_at: Option<(c_int, c_int)>,
+    pending_age: u8,
     moved_mouse: Option<(c_int, c_int)>,
 }
+
+/// How many frames a press whose panel position has not arrived yet is kept.
+/// `left_button_down` reads Windows' own button, so a click anywhere -- another
+/// window, a menu, a different part of the panel -- used to be held until the
+/// cursor next crossed a screen, and was delivered there as a whole click
+/// (X-Plane 11, issue #57).
+const PENDING_FRAMES: u8 = 2;
 
 impl Pointer {
     /// One frame; returns (status, u, v) for each mouse event.
@@ -92,6 +102,7 @@ impl Pointer {
                 self.held = false;
             }
             self.pending = false;
+            self.pending_at = None;
             self.was_down = down;
             return out;
         }
@@ -105,9 +116,14 @@ impl Pointer {
                 self.held = false;
             }
         } else if self.pending {
-            // The press came a frame before X-Plane moved the position (click-only builds).
-            self.pending = false;
-            if on_panel {
+            // The press came a frame before X-Plane moved the position
+            // (click-only builds), so it counts only where it was made and
+            // only for the next frame or two.
+            self.pending_age += 1;
+            let same_spot = self.pending_at == Some(mouse);
+            self.pending = same_spot && self.pending_age < PENDING_FRAMES;
+            if same_spot && on_panel {
+                self.pending = false;
                 out.push((xp::MOUSE_DOWN, uv.0, uv.1));
                 if down {
                     self.held = true;
@@ -121,6 +137,8 @@ impl Pointer {
                 self.held = true;
             } else {
                 self.pending = true;
+                self.pending_at = Some(mouse);
+                self.pending_age = 0;
             }
         }
         self.was_down = down;
@@ -273,6 +291,30 @@ mod tests {
         assert!(p.step((0.1, 0.1), true, (300, 200)).is_empty());
         assert!(p.step((0.1, 0.1), true, (300, 200)).is_empty());
         assert!(p.step((0.1, 0.1), false, (300, 200)).is_empty());
+    }
+
+    #[test]
+    fn a_click_made_off_the_glass_is_not_delivered_when_the_cursor_later_crosses_a_screen() {
+        let mut p = Pointer::default();
+        // Settled, cursor off any screen: the panel position reads negative.
+        p.step((-1., -1.), false, (10, 10));
+        p.step((-1., -1.), false, (10, 10));
+        // A press somewhere else entirely, which GetAsyncKeyState also sees.
+        assert!(p.step((-1., -1.), true, (10, 10)).is_empty());
+        assert!(p.step((-1., -1.), false, (10, 10)).is_empty());
+        // The cursor is moved over a screen with the button up.
+        assert!(p.step((0.5, 0.5), false, (900, 400)).is_empty(), "hovering is not a click");
+        assert!(p.step((0.5, 0.5), false, (900, 400)).is_empty());
+    }
+
+    #[test]
+    fn a_press_held_somewhere_else_does_not_click_where_the_cursor_moves_next() {
+        let mut p = Pointer::default();
+        p.step((0.1, 0.1), false, (0, 0));
+        // A press whose panel position has not caught up, as in the test above.
+        assert!(p.step((0.1, 0.1), true, (40, 40)).is_empty());
+        // The cursor is somewhere else entirely by the time it does.
+        assert!(p.step((0.5, 0.5), false, (900, 400)).is_empty(), "the press belonged to the spot it was made at");
     }
 
     #[test]
