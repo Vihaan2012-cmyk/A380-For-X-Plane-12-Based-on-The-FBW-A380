@@ -490,15 +490,22 @@ pub fn load_now() -> AppSettings {
 }
 
 pub fn native_screens_raw() -> String {
-    if native_mode::native_all() {
-        return "all".to_string();
-    }
-    crate::xp::system_path()
+    let asked = crate::xp::system_path()
         .map(|root| crate::settings_files::app_settings_path(&root))
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .and_then(|v| v.get("nativeScreens").and_then(Value::as_str).map(str::to_string))
-        .unwrap_or_default()
+        .unwrap_or_default();
+    // An explicit nativeScreens wins over native=all, so "off" is a way out
+    // of the C++ screens on a card they hang on without also giving up the
+    // native FMS and systems (#88).
+    if !asked.trim().is_empty() {
+        return asked;
+    }
+    if native_mode::native_all() {
+        return "all".to_string();
+    }
+    asked
 }
 
 pub fn native_inline() -> bool {

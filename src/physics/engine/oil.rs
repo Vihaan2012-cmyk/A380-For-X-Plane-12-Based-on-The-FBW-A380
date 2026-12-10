@@ -106,6 +106,14 @@ pub const TANK_CAPACITY_M3: f64 = TANK_OIL_KG / OIL_DENSITY;
 /// with no heat capacity at all. GENERIC.
 const TANK_RESIDUAL_KG: f64 = 0.5;
 
+/// The hottest the oil can be anywhere in the system. Turbine oil coughs
+/// its additives out above about 200 C and cokes not far beyond, so no
+/// chamber and no tank reaches a few hundred degrees with oil still
+/// flowing. Without this ceiling a chamber whose jets have nearly dried up
+/// soaks toward the exhaust gas instead, and the tank follows it: a reading
+/// of 602 C in cruise that then failed all four generators (#55).
+const MAX_OIL_K: f64 = 273.15 + 250.0;
+
 /// Oil consumption past the bearing chambers' carbon seals at the design
 /// jet flow, litres per hour.
 ///
@@ -338,7 +346,7 @@ impl OilSystem {
             let conductance = flow_w_k + soak;
             let target = (flow_w_k * supply_k + soak * surround[i] + heat) / conductance.max(1e-9);
             let k = conductance / CHAMBER_CAPACITY_J_K[i];
-            self.chamber_k[i] = target + (self.chamber_k[i] - target) * (-k * dt).exp();
+            self.chamber_k[i] = (target + (self.chamber_k[i] - target) * (-k * dt).exp()).min(MAX_OIL_K);
             scavenge_w_k += flow_w_k;
             scavenge_k_w_k += flow_w_k * self.chamber_k[i];
         }
@@ -373,7 +381,7 @@ impl OilSystem {
         let tank_capacity = (self.oil_m3 * OIL_DENSITY).max(TANK_RESIDUAL_KG) * OIL_CP;
         let conductance = returning_w_k + TANK_LOSS_W_K;
         let target = (returning_w_k * returning_k + TANK_LOSS_W_K * s.nacelle_k) / conductance;
-        self.tank_k = target + (self.tank_k - target) * (-conductance / tank_capacity * dt).exp();
+        self.tank_k = (target + (self.tank_k - target) * (-conductance / tank_capacity * dt).exp()).min(MAX_OIL_K);
 
         OilState {
             quantity_m3: self.oil_m3,
@@ -600,6 +608,18 @@ mod tests {
             seconds += 1;
         }
         assert!((120..=900).contains(&seconds), "emptied in {seconds} s; sized for {LEAK_FULL_DRAIN_S} s");
+    }
+
+    #[test]
+    fn the_oil_never_soaks_to_exhaust_temperature_when_the_jets_dry_up() {
+        let mut oil = OilSystem::new(330.0);
+        let hot = Surroundings { dt_s: 1.0, n3_frac: 0.02, pump_fraction: 0.05, friction_w: 30_000.0, fuel_kg_s: 0.0, fuel_k: 300.0, bypass_kg_s: 0.0, fan_air_k: 250.0, front_air_k: 300.0, hot_metal_k: 900.0, exhaust_k: 1150.0, nacelle_k: 320.0 };
+        for _ in 0..7200 {
+            oil.step(&hot, &OilFaults::default());
+        }
+        let out = oil.step(&hot, &OilFaults::default());
+        assert!(out.temp_k <= MAX_OIL_K, "oil ran away to {:.0} C", out.temp_k - 273.15);
+        assert!(out.chamber_k.iter().all(|c| *c <= MAX_OIL_K), "a chamber ran away to {:?}", out.chamber_k);
     }
 
     #[test]
