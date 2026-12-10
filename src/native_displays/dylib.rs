@@ -137,9 +137,31 @@ pub fn log_native_faults() {
 
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| unsafe {
-        AddVectoredExceptionHandler(1, handler);
+        let handle = AddVectoredExceptionHandler(1, handler);
+        HANDLER.store(handle as usize, std::sync::atomic::Ordering::Relaxed);
     });
+}
+
+/// The handler Windows holds a pointer to, so the unload can take it back.
+#[cfg(windows)]
+static HANDLER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// From `XPluginStop`: a handler left registered is called in unloaded code
+/// the next time anything in the process faults (issue #87).
+#[cfg(windows)]
+pub fn forget_native_faults() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn RemoveVectoredExceptionHandler(handle: *mut std::ffi::c_void) -> u32;
+    }
+    let handle = HANDLER.swap(0, std::sync::atomic::Ordering::Relaxed);
+    if handle != 0 {
+        unsafe { RemoveVectoredExceptionHandler(handle as *mut std::ffi::c_void) };
+    }
 }
 
 #[cfg(not(windows))]
 pub fn log_native_faults() {}
+
+#[cfg(not(windows))]
+pub fn forget_native_faults() {}

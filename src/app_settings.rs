@@ -452,12 +452,14 @@ fn ensure_watcher_started() {
         // has whatever xphfbw.json says, rather than one poll interval of
         // defaults.
         reload_if_available();
-        let spawned = std::thread::Builder::new().name("fbw app settings".into()).spawn(|| loop {
-            std::thread::sleep(POLL_EVERY);
-            reload_if_available();
+        let spawned = std::thread::Builder::new().name("fbw app settings".into()).spawn(|| {
+            while crate::shutdown::sleep(POLL_EVERY) {
+                reload_if_available();
+            }
         });
-        if let Err(e) = spawned {
-            crate::log(&format!("app settings: could not start the watcher thread ({e}); xphfbw.json changes need an aircraft reload"));
+        match spawned {
+            Ok(handle) => crate::shutdown::register(handle),
+            Err(e) => crate::log(&format!("app settings: could not start the watcher thread ({e}); xphfbw.json changes need an aircraft reload")),
         }
     });
 }

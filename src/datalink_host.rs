@@ -319,10 +319,15 @@ pub fn spawn_online_poller() {
     static STARTED: OnceLock<()> = OnceLock::new();
     STARTED.get_or_init(|| {
         install_navdata_lookup();
-        let _ = std::thread::Builder::new().name("fbw-datalink-online".into()).spawn(|| loop {
+        let spawned = std::thread::Builder::new().name("fbw-datalink-online".into()).spawn(|| loop {
             poll_online(&mut PluginHttp);
-            std::thread::sleep(Duration::from_secs(5));
+            if !crate::shutdown::sleep(Duration::from_secs(5)) {
+                break;
+            }
         });
+        if let Ok(handle) = spawned {
+            crate::shutdown::register(handle);
+        }
     });
 }
 

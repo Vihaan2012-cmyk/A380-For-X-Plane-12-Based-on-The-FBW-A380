@@ -257,6 +257,15 @@ thread_local! {
     static RUNNING: std::cell::RefCell<Option<Running>> = const { std::cell::RefCell::new(None) };
 }
 
+/// From `XPluginDisable`, on X-Plane's main thread: drops the host while the
+/// DLL is still loaded. Left in `RUNNING` it is dropped by Rust's TLS
+/// destructors during `DLL_PROCESS_DETACH`, where its join waits on a worker
+/// that needs the loader lock the unload already holds (issue #87).
+pub fn stop() {
+    let running = RUNNING.try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut r| r.take())).ok().flatten();
+    drop(running);
+}
+
 static WIND_ROUTE: Mutex<(Option<f64>, Option<WindRoute>)> = Mutex::new((None, None));
 
 /// The active plan as the wind uplink samples it: each terminating fix with

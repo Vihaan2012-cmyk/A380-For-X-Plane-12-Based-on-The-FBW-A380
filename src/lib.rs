@@ -106,6 +106,7 @@ mod xp11_audio;
 mod xp11_shim;
 mod light_spills;
 mod panel;
+pub mod shutdown;
 mod study;
 mod throttle;
 mod cockpit_levers;
@@ -3731,6 +3732,9 @@ pub unsafe extern "C" fn XPluginEnable() -> c_int {
 /// Called by X-Plane on the main thread.
 #[no_mangle]
 pub unsafe extern "C" fn XPluginDisable() {
+    // Every background thread is told to stop here, while win.xpl is still
+    // loaded, and joined at the end of this function (issue #87).
+    shutdown::begin();
     #[cfg(windows)]
     main_thread_profile::stop();
     diag::finish();
@@ -3741,6 +3745,10 @@ pub unsafe extern "C" fn XPluginDisable() {
     let xplm = &raw const XPLM;
     if let Some(xplm) = (*xplm).as_ref() {
         xplm.unregister_loop(flight_loop);
+        // The native FMS host's worker ends here; dropped later by the TLS
+        // destructors, its join deadlocks the DLL unload (issue #87).
+        #[cfg(feature = "js")]
+        native_fms_shadow::stop();
         study::destroy(xplm);
         // [slot disable: display]
         hud::stop();
@@ -3788,12 +3796,16 @@ pub unsafe extern "C" fn XPluginDisable() {
     }
     let p = &raw mut PLUGIN;
     *p = None;
+    shutdown::join_all(std::time::Duration::from_secs(3));
 }
 
 /// # Safety
 /// Called by X-Plane on the main thread.
 #[no_mangle]
-pub unsafe extern "C" fn XPluginStop() {}
+pub unsafe extern "C" fn XPluginStop() {
+    #[cfg(feature = "native-displays")]
+    native_displays::dylib::forget_native_faults();
+}
 
 /// # Safety
 /// Called by X-Plane on the main thread.
