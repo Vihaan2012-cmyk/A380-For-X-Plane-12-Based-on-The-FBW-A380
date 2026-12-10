@@ -210,6 +210,7 @@ impl Interop {
 struct NativeSync {
     fence_sync: unsafe extern "system" fn(c_uint, c_uint) -> *mut c_void,
     wait_sync: unsafe extern "system" fn(*mut c_void, c_uint, u64),
+    client_wait_sync: Option<unsafe extern "system" fn(*mut c_void, c_uint, u64) -> c_uint>,
     delete_sync: unsafe extern "system" fn(*mut c_void),
     copy_image_sub_data: unsafe extern "system" fn(c_uint, c_uint, c_int, c_int, c_int, c_int, c_uint, c_uint, c_int, c_int, c_int, c_int, c_int, c_int, c_int),
 }
@@ -233,10 +234,36 @@ impl NativeSync {
         Some(Self {
             fence_sync: std::mem::transmute(find(c"glFenceSync")?),
             wait_sync: std::mem::transmute(find(c"glWaitSync")?),
+            client_wait_sync: find(c"glClientWaitSync").map(|p| std::mem::transmute(p)),
             delete_sync: std::mem::transmute(find(c"glDeleteSync")?),
             copy_image_sub_data: std::mem::transmute(find(c"glCopyImageSubData")?),
         })
     }
+}
+
+/// How long the frame's fence is waited for before the copy is given up on.
+const FENCE_WITHIN_NS: u64 = 4_000_000;
+
+/// GL_TIMEOUT_EXPIRED, GL_WAIT_FAILED, GL_SYNC_FLUSH_COMMANDS_BIT.
+const GL_TIMEOUT_EXPIRED: c_uint = 0x911A;
+const GL_WAIT_FAILED: c_uint = 0x911D;
+const GL_SYNC_FLUSH_COMMANDS_BIT: c_uint = 0x1;
+
+/// Waits for a render thread's frame fence on X-Plane's context, bounded.
+///
+/// `glWaitSync` with GL_TIMEOUT_IGNORED is a server-side wait: a fence that
+/// never signals (a lost or faulted context on the render thread) wedges the
+/// GPU queue until the driver's timeout detection kills the device, which
+/// hard-hangs the sim or ends it in VK_ERROR_DEVICE_LOST (#88, #90, #93).
+/// Waiting on the CPU instead, with a bound, costs nothing when the fence is
+/// already signalled, as it is whenever the render thread kept up.
+unsafe fn wait_for_fence(sync: &NativeSync, ready: usize) -> bool {
+    let Some(client_wait) = sync.client_wait_sync else {
+        (sync.wait_sync)(ready as *mut c_void, 0, u64::MAX);
+        return true;
+    };
+    let status = client_wait(ready as *mut c_void, GL_SYNC_FLUSH_COMMANDS_BIT, FENCE_WITHIN_NS);
+    status != GL_TIMEOUT_EXPIRED && status != GL_WAIT_FAILED
 }
 
 struct SharedImport {
@@ -1183,8 +1210,11 @@ impl Renderer {
         let sync = (*self.native_sync.get_or_insert_with(|| unsafe { NativeSync::load() })).ok_or("this OpenGL has no glFenceSync / glCopyImageSubData")?;
         unsafe {
             self.release_shared(gpu);
+            if ready != 0 && !wait_for_fence(&sync, ready) {
+                (sync.delete_sync)(ready as *mut c_void);
+                return Err("the native display's frame fence did not signal".into());
+            }
             if ready != 0 {
-                (sync.wait_sync)(ready as *mut c_void, 0, u64::MAX);
                 (sync.delete_sync)(ready as *mut c_void);
             }
             let gl = &self.gl;
