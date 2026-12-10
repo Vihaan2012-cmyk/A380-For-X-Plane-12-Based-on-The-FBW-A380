@@ -31,6 +31,9 @@ pub struct Correctness {
     ticked: bool,
     inlet_heat: Option<DataRef>,
     wing_heat: Vec<DataRef>,
+    /// The cockpit's own ENG ANTI ICE pushbuttons, `fbw/ENG_ANTI_ICE_<n>`.
+    nacelle_anti_ice: Vec<Option<DataRef>>,
+    nacelle_anti_ice_was: [Option<bool>; 4],
 }
 
 impl Correctness {
@@ -55,6 +58,30 @@ impl Correctness {
                 .iter()
                 .filter_map(|n| xplm.find(n))
                 .collect(),
+            nacelle_anti_ice: (1..=4).map(|n| xplm.find(&format!("fbw/ENG_ANTI_ICE_{n}"))).collect(),
+            nacelle_anti_ice_was: [None; 4],
+        }
+    }
+
+    /// The overhead ENG ANTI ICE pushbuttons write `fbw/ENG_ANTI_ICE_<n>`,
+    /// which the warning system reads, but nothing wrote the pushbutton
+    /// variable the nacelle anti-ice model and the FADEC read: selecting it
+    /// moved the cap and opened no valve, while the wing's own button worked
+    /// (#94).
+    fn mirror_nacelle_anti_ice(&mut self, vars: &mut Vars) {
+        use systems::simulation::{SimulatorReaderWriter, VariableRegistry};
+        for i in 0..4 {
+            let Some(d) = self.nacelle_anti_ice.get(i).copied().flatten() else { continue };
+            let on = self.xplm.get_f(d) != 0.;
+            if self.nacelle_anti_ice_was[i] == Some(on) {
+                continue;
+            }
+            self.nacelle_anti_ice_was[i] = Some(on);
+            let n = i + 1;
+            let button = vars.get(format!("A32NX_BUTTON_OVHD_ANTI_ICE_ENG_{n}_POSITION"));
+            vars.write(&button, on as u8 as f64);
+            let aircraft = vars.get(format!("ENG ANTI ICE:{n}"));
+            vars.write(&aircraft, on as u8 as f64);
         }
     }
 
@@ -82,6 +109,7 @@ impl Correctness {
 
     /// The aspects' pre_tick and the failures, just before the systems tick.
     pub fn before_systems(&mut self, vars: &mut Vars, simulation: &mut impl crate::remote::FailureSink, delta: f64) {
+        self.mirror_nacelle_anti_ice(vars);
         self.aspects.pre_tick(vars, delta);
         for line in self.failures.apply(simulation, vars, Some(self.xplm)) {
             crate::log(&line);
