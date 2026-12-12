@@ -152,7 +152,7 @@ fn color_hex(name: &str) -> &'static str {
     }
 }
 
-fn utc_hhmm(ms: f64) -> String {
+pub fn utc_hhmm(ms: f64) -> String {
     let secs = (ms / 1000.0).floor() as i64;
     let day = secs.rem_euclid(86400);
     format!("{:02}:{:02}", day / 3600, (day % 3600) / 60)

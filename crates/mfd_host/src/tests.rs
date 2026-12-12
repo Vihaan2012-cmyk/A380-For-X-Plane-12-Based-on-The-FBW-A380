@@ -568,3 +568,48 @@ fn display_pos_sensors_shows_the_sensor_block_and_freeze_stamps_the_time() {
     m.act(&src, "c|btn:UNFREEZE POS DATA");
     assert!(!model::position_monitor(&m.capt, &src).frozen);
 }
+
+#[test]
+fn the_perf_page_shows_the_computed_speeds_levels_and_weights() {
+    let mut snap = snapshot();
+    snap.perf_live = fms_host::PerfLive {
+        rec_max_fl: Some(392.0),
+        opt_fl: Some(375.0),
+        eo_max_fl: Some(310.0),
+        gross_weight_kg: Some(498_000.0),
+        landing_weight_kg: Some(391_000.0),
+        green_dot: Some(245.0),
+        slat_retraction: Some(221.0),
+        flap_retraction: Some(196.0),
+        approach_green_dot: Some(228.0),
+        approach_slat_retraction: Some(205.0),
+        approach_flap_retraction: Some(181.0),
+        approach_vls: Some(142.0),
+        approach_vref: Some(138.0),
+        approach_head_wind: Some(12.0),
+        approach_cross_wind: Some(-5.0),
+        managed_speed_active: true,
+    };
+    let ui = UiState::new(true);
+    let src = Sources::from_snapshot(&snap, crate::sources::NO_VARS, &[]);
+    let m = model::perf(&ui, &src);
+    assert_eq!((m.rec_max_fl.as_str(), m.opt_fl.as_str(), m.eo_max_fl.as_str()), ("392", "375", "310"));
+    assert!(!m.rec_max_fl_not_avail && !m.opt_fl_not_avail && !m.eo_max_fl_not_avail);
+    assert_eq!((m.to_green_dot, m.to_slat_retraction, m.to_flap_retraction), (Some(245.0), Some(221.0), Some(196.0)));
+    assert_eq!((m.appr_green_dot, m.appr_vls, m.appr_vref), (Some(228.0), Some(142.0), Some(138.0)));
+    assert_eq!((m.appr_head_wind, m.appr_cross_wind), (Some(12.0), Some(-5.0)));
+    assert_eq!(m.landing_weight_kg, Some(391_000.0));
+    assert!(m.managed_speed_active);
+}
+
+#[test]
+fn a_perf_page_with_no_weight_yet_still_reads_dashes() {
+    let snap = snapshot();
+    let ui = UiState::new(true);
+    let src = Sources::from_snapshot(&snap, crate::sources::NO_VARS, &[]);
+    let m = model::perf(&ui, &src);
+    assert_eq!(m.rec_max_fl, "---");
+    assert!(m.rec_max_fl_not_avail, "the page marks it unavailable rather than showing a made-up level");
+    assert_eq!(m.to_green_dot, None);
+    assert_eq!(m.dest_eta, "--:--");
+}

@@ -50,6 +50,32 @@ pub struct Snapshot {
     /// What the MFD POSITION/NAVAIDS page shows. Not restored after a crash.
     #[serde(default)]
     pub navaids: NavaidsView,
+    /// The computed speeds, levels and weights the PERF pages show.
+    #[serde(default)]
+    pub perf_live: PerfLive,
+}
+
+/// What the MFD PERF pages show that the crew did not type: the computed
+/// speeds, levels and weights. The pages read these; before they were carried
+/// here every one of them was blank (#100).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PerfLive {
+    pub rec_max_fl: Option<f64>,
+    pub opt_fl: Option<f64>,
+    pub eo_max_fl: Option<f64>,
+    pub gross_weight_kg: Option<f64>,
+    pub landing_weight_kg: Option<f64>,
+    pub green_dot: Option<f64>,
+    pub slat_retraction: Option<f64>,
+    pub flap_retraction: Option<f64>,
+    pub approach_green_dot: Option<f64>,
+    pub approach_slat_retraction: Option<f64>,
+    pub approach_flap_retraction: Option<f64>,
+    pub approach_vls: Option<f64>,
+    pub approach_vref: Option<f64>,
+    pub approach_head_wind: Option<f64>,
+    pub approach_cross_wind: Option<f64>,
+    pub managed_speed_active: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -99,6 +125,14 @@ pub struct PseudoWaypointPrediction {
     pub seconds_from_present: Option<f64>,
 }
 
+/// The approach wind along and across the landing runway, as the PERF page
+/// shows them: head wind positive into the aircraft.
+fn wind_components(direction_deg: Option<f64>, magnitude_kt: Option<f64>, runway_bearing_deg: Option<f64>) -> (Option<f64>, Option<f64>) {
+    let (Some(from), Some(speed), Some(course)) = (direction_deg, magnitude_kt, runway_bearing_deg) else { return (None, None) };
+    let off = (from - course).to_radians();
+    (Some(speed * off.cos()), Some(speed * off.sin()))
+}
+
 const ENGINE_ON_N2: f64 = 20.;
 const FMS_CYCLE_TIME_MS: f64 = 250.;
 const CONFIG_ACCEL_ALT_FT: f64 = 1500.;
@@ -133,6 +167,7 @@ pub struct FmsCore {
     sync: PlanSync,
     eosid: Option<(u32, Geometry)>,
     speeds: PerfSpeeds,
+    perf_live: PerfLive,
     managed_pfd: f64,
     last_fp_version: Option<(bool, u32)>,
     last_efis: Option<[(i32, f64); 2]>,
@@ -216,6 +251,7 @@ impl FmsCore {
             sync: PlanSync::default(),
             eosid: None,
             speeds: PerfSpeeds::default(),
+            perf_live: PerfLive::default(),
             managed_pfd: 0.,
             last_fp_version: None,
             last_efis: None,
@@ -288,7 +324,15 @@ impl FmsCore {
                 seconds_from_present: p.seconds_from_present,
             })
             .collect();
-        Snapshot { plans: self.fms.plans.to_vec(), perf: self.fms.perf.plans.clone(), phase: self.phase.phase() as u8, predictions, pseudo_waypoints, navaids: self.navaids_view() }
+        Snapshot {
+            plans: self.fms.plans.to_vec(),
+            perf: self.fms.perf.plans.clone(),
+            phase: self.phase.phase() as u8,
+            predictions,
+            pseudo_waypoints,
+            navaids: self.navaids_view(),
+            perf_live: self.perf_live.clone(),
+        }
     }
 
     fn navaids_view(&self) -> NavaidsView {
@@ -1429,6 +1473,27 @@ impl FmsCore {
         for v in perf_speed_lvars(&speeds) {
             self.sink.set(v.name, v.value);
         }
+        let rec_max_fl = self.fms.perf_state.rec_max_flight_level;
+        let runway_bearing = active.and_then(|p| p.destination_runway.as_ref()).map(|r| r.magnetic_bearing);
+        let (head_wind, cross_wind) = wind_components(pd.as_ref().and_then(|d| d.approach_wind_direction), pd.as_ref().and_then(|d| d.approach_wind_magnitude), runway_bearing);
+        self.perf_live = PerfLive {
+            rec_max_fl,
+            opt_fl: weights::opt_flight_level(rec_max_fl, false, phase),
+            eo_max_fl: weights::eo_max_flight_level(rec_max_fl),
+            gross_weight_kg: gw_kg,
+            landing_weight_kg: landing_kg,
+            green_dot: speeds.green_dot,
+            slat_retraction: speeds.slat_retraction,
+            flap_retraction: speeds.flap_retraction,
+            approach_green_dot: speeds.approach_green_dot,
+            approach_slat_retraction: speeds.approach_slat_retraction,
+            approach_flap_retraction: speeds.approach_flap_retraction,
+            approach_vls: speeds.approach_vls,
+            approach_vref: speeds.approach_vref,
+            approach_head_wind: head_wind,
+            approach_cross_wind: cross_wind,
+            managed_speed_active: self.managed_pfd > 0.,
+        };
         self.speeds = speeds;
         let cost_index = pd.as_ref().and_then(|d| d.cost_index).or(active.and_then(|p| p.performance.cost_index));
         let managed_descent = fms_perf::cost_index::managed_descent_speed(cost_index, pd.as_ref().and_then(|d| d.pilot_managed_descent_speed));
