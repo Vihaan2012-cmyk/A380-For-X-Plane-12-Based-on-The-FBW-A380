@@ -15,6 +15,16 @@ use fms_vnav::guidance::{GuidanceInputs, SpeedData};
 use fms_vnav::manager::PresentState;
 use fms_vnav::modes::FcuModes;
 use fms_vnav::profile::{self as vp, AltitudeDescriptor, ComputationParameters, ConstantWinds, Profile, SpeedLimit, Winds};
+use fms_vnav::wind::{WindEntry, WindFixes, WindLeg, WindPlan, WindProfile, WindVector};
+
+/// The same wind entry in the vertical profile's own type; both hold the
+/// direction in radians.
+fn wind_entry(e: &fms::winds::WindEntry) -> WindEntry {
+    WindEntry { vector: WindVector { magnitude: e.vector.magnitude, direction: e.vector.direction }, altitude: e.altitude }
+}
+
+/// Cruise wind levels the A380 holds per waypoint (FBW's WIND page).
+const MAX_CRUISE_WIND_LEVELS: usize = 4;
 use serde_json::{json, Value};
 
 use crate::inputs::Inputs;
@@ -245,6 +255,50 @@ impl VnavHost {
         }
     }
 
+    /// The flight plan as the wind model reads it: the legs with their
+    /// distances and their own cruise wind levels, and the climb and descent
+    /// winds the WIND pages hold.
+    fn wind_plan(plan: &FlightPlan, calc: &[Option<LegCalc>]) -> WindPlan {
+        let all = plan.all_legs();
+        let elements = all
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let leg = e.leg()?;
+                let c = calc.get(i).and_then(|c| c.as_ref());
+                Some(WindLeg {
+                    cumulative_distance_with_transitions: c.map_or(0., |c| c.cumulative_distance_with_transitions),
+                    distance_with_transitions: c.map_or(0., |c| c.distance_with_transitions),
+                    true_track: leg.definition.course,
+                    calculated: c.is_some(),
+                    cruise_wind_entries: leg.cruise_wind_entries.iter().map(wind_entry).collect(),
+                })
+            })
+            .collect();
+        let altitude = |runway: Option<f64>, airport: Option<f64>| runway.or(airport).unwrap_or(0.);
+        WindPlan {
+            elements,
+            first_missed_approach_leg_index: plan.first_missed_approach_leg_index(),
+            max_cruise_wind_levels: MAX_CRUISE_WIND_LEVELS,
+            climb_wind_entries: plan.winds.climb.iter().map(wind_entry).collect(),
+            descent_wind_entries: plan.winds.descent.iter().map(wind_entry).collect(),
+            pilot_trip_wind: None,
+            origin_altitude: altitude(
+                plan.origin_runway.as_ref().and_then(|r| r.threshold_location.alt),
+                plan.origin_airport.as_ref().and_then(|a| a.location.alt),
+            ),
+            destination_altitude: altitude(
+                plan.destination_runway.as_ref().and_then(|r| r.threshold_location.alt),
+                plan.destination_airport.as_ref().and_then(|a| a.location.alt),
+            ),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wind_plan_for_test(plan: &FlightPlan, calc: &[Option<LegCalc>]) -> WindPlan {
+        Self::wind_plan(plan, calc)
+    }
+
     fn constraint_plan(plan: &FlightPlan, calc: &[Option<LegCalc>]) -> ConstraintPlan {
         let all = plan.all_legs();
         let elements = all
@@ -290,7 +344,17 @@ impl VnavHost {
             return;
         };
         let cplan = Self::constraint_plan(plan, calc);
-        let winds = |_: WindsFor| -> Box<dyn Winds> { Box::new(ConstantWinds::default()) };
+        // The winds the crew entered or uplinked, rather than still air: with
+        // ConstantWinds every climb, cruise, descent and approach prediction
+        // was computed as if there were no wind at all, whatever the WIND
+        // pages held (#100, #92, #83).
+        let wplan = Self::wind_plan(plan, calc);
+        let measurement = Some(WindEntry {
+            vector: WindVector::from_degrees(c.inputs.ambient_wind_speed_kt, c.inputs.ambient_wind_direction),
+            altitude: Some(c.inputs.indicated_altitude_ft),
+        })
+        .filter(|_| c.inputs.ambient_wind_speed_kt > 0.);
+        let winds = |_: WindsFor| -> Box<dyn Winds> { Box::new(WindProfile::new(wplan.clone(), measurement, WindFixes::ALL)) };
         let vman = match c.inputs.flaps_handle {
             0 => c.speeds.green_dot.unwrap_or(0.),
             1 => c.speeds.slat_retraction.unwrap_or(0.),
@@ -570,5 +634,30 @@ impl VnavHost {
 
     pub fn is_xa(t: LegType) -> bool {
         matches!(t, LegType::CA | LegType::FA | LegType::VA)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_wind_plan_carries_the_climb_and_descent_winds_the_crew_entered() {
+        let mut plan = FlightPlan::empty(0);
+        let entry = |alt: f64, mag: f64, dir_deg: f64| fms::winds::WindEntry {
+            vector: fms::winds::WindVector { magnitude: Some(mag), direction: Some(dir_deg.to_radians()) },
+            altitude: Some(alt),
+            flags: 0,
+        };
+        plan.winds.climb = vec![entry(30_000., 70., 290.), entry(10_000., 35., 280.)];
+        plan.winds.descent = vec![entry(30_000., 60., 300.)];
+        let w = VnavHost::wind_plan_for_test(&plan, &[]);
+        assert_eq!(w.climb_wind_entries.len(), 2, "the climb winds reach the vertical profile");
+        assert_eq!(w.descent_wind_entries.len(), 1);
+        assert_eq!(w.climb_wind_entries[0].altitude, Some(30_000.));
+        assert_eq!(w.climb_wind_entries[0].vector.magnitude, Some(70.));
+        let direction = w.climb_wind_entries[0].vector.direction.expect("a direction");
+        assert!((direction - 290_f64.to_radians()).abs() < 1e-12, "the direction stays in radians: {direction}");
+        assert_eq!(w.max_cruise_wind_levels, MAX_CRUISE_WIND_LEVELS);
     }
 }
