@@ -76,6 +76,11 @@ pub struct PerfLive {
     pub approach_head_wind: Option<f64>,
     pub approach_cross_wind: Option<f64>,
     pub managed_speed_active: bool,
+    pub trip_fuel_kg: Option<f64>,
+    pub trip_seconds: Option<f64>,
+    pub cg_percent: Option<f64>,
+    pub dest_efob_kg: Option<f64>,
+    pub dest_seconds: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1441,6 +1446,7 @@ impl FmsCore {
         let gw_kg = weights::gross_weight_kg(inputs.fqms_gross_weight_kg, pd.as_ref().and_then(|d| d.zero_fuel_weight), fob_t);
         let dest_efob_kg = active.and_then(|p| self.vnav.predictions.get(&p.destination_leg_index()?)).map(|d| d.estimated_fuel_on_board * LB_TO_KG);
         let trip_kg = fob_t.zip(dest_efob_kg).map(|(f, d)| f * 1000. - d);
+        let dest_pred = active.and_then(|p| self.vnav.predictions.get(&p.destination_leg_index()?));
         let landing_kg = weights::landing_weight_kg(&LandingWeightInputs {
             takeoff_weight_kg: pd.as_ref().and_then(|d| d.takeoff_weight),
             gross_weight_kg: gw_kg,
@@ -1493,6 +1499,11 @@ impl FmsCore {
             approach_head_wind: head_wind,
             approach_cross_wind: cross_wind,
             managed_speed_active: self.managed_pfd > 0.,
+            trip_fuel_kg: trip_kg,
+            trip_seconds: dest_pred.map(|p| p.seconds_from_present),
+            cg_percent: inputs.fqms_cg_percent,
+            dest_efob_kg,
+            dest_seconds: dest_pred.map(|p| p.seconds_from_present),
         };
         self.speeds = speeds;
         let cost_index = pd.as_ref().and_then(|d| d.cost_index).or(active.and_then(|p| p.performance.cost_index));

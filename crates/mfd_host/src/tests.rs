@@ -589,6 +589,11 @@ fn the_perf_page_shows_the_computed_speeds_levels_and_weights() {
         approach_head_wind: Some(12.0),
         approach_cross_wind: Some(-5.0),
         managed_speed_active: true,
+        trip_fuel_kg: Some(107_000.0),
+        trip_seconds: Some(7.0 * 3600.0 + 25.0 * 60.0),
+        cg_percent: Some(37.5),
+        dest_efob_kg: Some(18_400.0),
+        dest_seconds: Some(7.0 * 3600.0 + 25.0 * 60.0),
     };
     let ui = UiState::new(true);
     let src = Sources::from_snapshot(&snap, crate::sources::NO_VARS, &[]);
@@ -600,6 +605,27 @@ fn the_perf_page_shows_the_computed_speeds_levels_and_weights() {
     assert_eq!((m.appr_head_wind, m.appr_cross_wind), (Some(12.0), Some(-5.0)));
     assert_eq!(m.landing_weight_kg, Some(391_000.0));
     assert!(m.managed_speed_active);
+}
+
+#[test]
+fn the_fuel_and_load_page_shows_the_trip_fuel_time_and_centre_of_gravity() {
+    let mut snap = snapshot();
+    snap.perf_live = fms_host::PerfLive {
+        trip_fuel_kg: Some(107_000.0),
+        trip_seconds: Some(7.0 * 3600.0 + 25.0 * 60.0),
+        cg_percent: Some(37.5),
+        dest_efob_kg: Some(18_400.0),
+        landing_weight_kg: Some(391_000.0),
+        ..Default::default()
+    };
+    let ui = UiState::new(true);
+    let src = Sources::from_snapshot(&snap, crate::sources::NO_VARS, &[]);
+    let m = model::fuel(&ui, &src);
+    assert_eq!(m.trip_fuel_kg, Some(107_000.0));
+    assert_eq!(m.trip_fuel_time, "07:25");
+    assert_eq!(m.center_of_gravity, Some(37.5));
+    assert_eq!(m.dest_efob_kg, Some(18_400.0));
+    assert_eq!(m.landing_weight_kg, Some(391_000.0));
 }
 
 #[test]

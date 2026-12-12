@@ -486,6 +486,17 @@ pub fn fuel(ui: &UiState, src: &Sources) -> FuelModel {
     let zfw = pd.and_then(|d| t_to_kg(d.zero_fuel_weight));
     let block = pd.and_then(|d| t_to_kg(d.block_fuel));
     let taxi = pd.map(|d| d.taxi_fuel() * 1000.);
+    let live = src.perf_live;
+    let now = src.var("E:ZULU TIME");
+    let eta = |secs: Option<f64>| match secs.filter(|_| now > 0.) {
+        Some(s) => mfd_pages_a::fpln::utc_hhmm((now + s) * 1000.),
+        None => "--:--".to_string(),
+    };
+    // Hours and minutes of flying left, as the page labels a duration.
+    let hhmm = |secs: Option<f64>| match secs {
+        Some(s) if s >= 0. => format!("{:02}:{:02}", (s / 3600.) as i64, ((s % 3600.) / 60.) as i64),
+        _ => "--:--".to_string(),
+    };
     FuelModel {
         captain: ui.captain,
         loaded_fp_index: idx as i32,
@@ -522,6 +533,12 @@ pub fn fuel(ui: &UiState, src: &Sources) -> FuelModel {
         min_dest_fuel_kg: pd.and_then(|d| t_to_kg(d.minimum_destination_fuel_on_board())),
         min_dest_pilot_entered: pd.is_some_and(|d| d.pilot_minimum_destination_fuel_on_board.is_some()),
         open_dropdown: None,
+        center_of_gravity: live.cg_percent,
+        trip_fuel_kg: live.trip_fuel_kg,
+        trip_fuel_time: hhmm(live.trip_seconds),
+        landing_weight_kg: live.landing_weight_kg,
+        dest_eta: eta(live.dest_seconds),
+        dest_efob_kg: live.dest_efob_kg,
         ..FuelModel::default()
     }
 }
