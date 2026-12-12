@@ -447,12 +447,21 @@ impl Cockpit {
         }
     }
 
+    /// Drives the dataref to `value`, comparing against what it holds rather
+    /// than against the last intention.
+    ///
+    /// Skipping the write whenever the intention had not changed left a value
+    /// written by anything else in place for good: `last_written` still
+    /// matched the intention, so nothing corrected it, while `moved` went on
+    /// reading it as a pilot's drag every tick. A reverser the cockpit had
+    /// moved then stayed deployed, ignored the hardware lever and would not
+    /// stow on the reverse command (#97).
     pub(crate) fn write(&mut self, xplm: &Xplm, value: f32) {
         if let Some(d) = self.find(xplm) {
-            if self.last_written.is_none_or(|w| (w - value).abs() >= 1e-4) {
+            if (xplm.get_f(d) - value).abs() >= 1e-4 {
                 xplm.set_f(d, value);
-                self.last_written = Some(value);
             }
+            self.last_written = Some(value);
         }
     }
 }
