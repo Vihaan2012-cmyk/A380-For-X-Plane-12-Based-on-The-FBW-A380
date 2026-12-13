@@ -452,12 +452,14 @@ fn ensure_watcher_started() {
         // has whatever xphfbw.json says, rather than one poll interval of
         // defaults.
         reload_if_available();
-        let spawned = std::thread::Builder::new().name("fbw app settings".into()).spawn(|| loop {
-            std::thread::sleep(POLL_EVERY);
-            reload_if_available();
+        let spawned = std::thread::Builder::new().name("fbw app settings".into()).spawn(|| {
+            while crate::shutdown::sleep(POLL_EVERY) {
+                reload_if_available();
+            }
         });
-        if let Err(e) = spawned {
-            crate::log(&format!("app settings: could not start the watcher thread ({e}); xphfbw.json changes need an aircraft reload"));
+        match spawned {
+            Ok(handle) => crate::shutdown::register(handle),
+            Err(e) => crate::log(&format!("app settings: could not start the watcher thread ({e}); xphfbw.json changes need an aircraft reload")),
         }
     });
 }
@@ -488,15 +490,22 @@ pub fn load_now() -> AppSettings {
 }
 
 pub fn native_screens_raw() -> String {
-    if native_mode::native_all() {
-        return "all".to_string();
-    }
-    crate::xp::system_path()
+    let asked = crate::xp::system_path()
         .map(|root| crate::settings_files::app_settings_path(&root))
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .and_then(|v| v.get("nativeScreens").and_then(Value::as_str).map(str::to_string))
-        .unwrap_or_default()
+        .unwrap_or_default();
+    // An explicit nativeScreens wins over native=all, so "off" is a way out
+    // of the C++ screens on a card they hang on without also giving up the
+    // native FMS and systems (#88).
+    if !asked.trim().is_empty() {
+        return asked;
+    }
+    if native_mode::native_all() {
+        return "all".to_string();
+    }
+    asked
 }
 
 pub fn native_inline() -> bool {

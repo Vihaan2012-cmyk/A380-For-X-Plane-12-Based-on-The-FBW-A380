@@ -1409,7 +1409,11 @@ impl Displays {
                             }
                             Err(e) => {
                                 drop(pending);
-                                log(&format!("{}: {e}", def.id));
+                                static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                                let n = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+                                if n <= 5 || n % 600 == 0 {
+                                    log(&format!("{}: {e} (x{n}; the screen keeps its last picture)", def.id));
+                                }
                             }
                         }
                     }

@@ -125,7 +125,10 @@ fn refresh(s: Source) {
 
 fn start() {
     STARTED.get_or_init(|| {
-        let _ = std::thread::Builder::new().name("fbw-efb-data".into()).spawn(|| loop {
+        let spawned = std::thread::Builder::new().name("fbw-efb-data".into()).spawn(|| loop {
+            if crate::shutdown::stopping() {
+                break;
+            }
             let wanted: Vec<Source> = CACHE
                 .lock()
                 .ok()
@@ -136,10 +139,13 @@ fn start() {
             }
             let seen = WAKES.load(Ordering::Relaxed);
             let until = Instant::now() + PERIOD;
-            while Instant::now() < until && WAKES.load(Ordering::Relaxed) == seen {
+            while Instant::now() < until && WAKES.load(Ordering::Relaxed) == seen && !crate::shutdown::stopping() {
                 std::thread::sleep(Duration::from_millis(20));
             }
         });
+        if let Ok(handle) = spawned {
+            crate::shutdown::register(handle);
+        }
     });
 }
 

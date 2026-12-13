@@ -486,6 +486,17 @@ pub fn fuel(ui: &UiState, src: &Sources) -> FuelModel {
     let zfw = pd.and_then(|d| t_to_kg(d.zero_fuel_weight));
     let block = pd.and_then(|d| t_to_kg(d.block_fuel));
     let taxi = pd.map(|d| d.taxi_fuel() * 1000.);
+    let live = src.perf_live;
+    let now = src.var("E:ZULU TIME");
+    let eta = |secs: Option<f64>| match secs.filter(|_| now > 0.) {
+        Some(s) => mfd_pages_a::fpln::utc_hhmm((now + s) * 1000.),
+        None => "--:--".to_string(),
+    };
+    // Hours and minutes of flying left, as the page labels a duration.
+    let hhmm = |secs: Option<f64>| match secs {
+        Some(s) if s >= 0. => format!("{:02}:{:02}", (s / 3600.) as i64, ((s % 3600.) / 60.) as i64),
+        _ => "--:--".to_string(),
+    };
     FuelModel {
         captain: ui.captain,
         loaded_fp_index: idx as i32,
@@ -522,6 +533,12 @@ pub fn fuel(ui: &UiState, src: &Sources) -> FuelModel {
         min_dest_fuel_kg: pd.and_then(|d| t_to_kg(d.minimum_destination_fuel_on_board())),
         min_dest_pilot_entered: pd.is_some_and(|d| d.pilot_minimum_destination_fuel_on_board.is_some()),
         open_dropdown: None,
+        center_of_gravity: live.cg_percent,
+        trip_fuel_kg: live.trip_fuel_kg,
+        trip_fuel_time: hhmm(live.trip_seconds),
+        landing_weight_kg: live.landing_weight_kg,
+        dest_eta: eta(live.dest_seconds),
+        dest_efob_kg: live.dest_efob_kg,
         ..FuelModel::default()
     }
 }
@@ -553,6 +570,15 @@ pub fn perf(ui: &UiState, src: &Sources) -> PerfModel {
     let pd = src.perf(idx);
     let d = |f: fn(&PerformanceData) -> Option<f64>| pd.and_then(f);
     let b = |f: fn(&PerformanceData) -> bool| pd.is_some_and(f);
+    let live = src.perf_live;
+    // The destination's own prediction: the last leg before the missed
+    // approach, with the clock the F-PLN page uses.
+    let dest = plan
+        .and_then(FlightPlan::destination_leg_index)
+        .and_then(|i| preds(idx, src).and_then(|(m, now)| m.get(&i).map(|p| (p, now))));
+    // A level reads as its own number, or stays "---" when the weight it
+    // needs is not known yet.
+    let fl = |v: Option<f64>| v.map_or_else(|| "---".to_string(), |f| format!("{:03}", f.round() as i64));
     PerfModel {
         captain: ui.captain,
         loaded_fp_index: idx as i32,
@@ -625,6 +651,26 @@ pub fn perf(ui: &UiState, src: &Sources) -> PerfModel {
         missed_accel_pilot: b(|p| p.pilot_missed_acceleration_altitude.is_some()),
         missed_eo_accel_alt: d(|p| p.missed_engine_out_acceleration_altitude()),
         missed_eo_accel_pilot: b(|p| p.pilot_missed_engine_out_acceleration_altitude.is_some()),
+        opt_fl: fl(live.opt_fl),
+        opt_fl_not_avail: live.opt_fl.is_none(),
+        rec_max_fl: fl(live.rec_max_fl),
+        rec_max_fl_not_avail: live.rec_max_fl.is_none(),
+        eo_max_fl: fl(live.eo_max_fl),
+        eo_max_fl_not_avail: live.eo_max_fl.is_none(),
+        to_green_dot: live.green_dot,
+        to_slat_retraction: live.slat_retraction,
+        to_flap_retraction: live.flap_retraction,
+        appr_green_dot: live.approach_green_dot,
+        appr_slat_retraction: live.approach_slat_retraction,
+        appr_flap_retraction: live.approach_flap_retraction,
+        appr_vls: live.approach_vls,
+        appr_vref: live.approach_vref,
+        appr_head_wind: live.approach_head_wind,
+        appr_cross_wind: live.approach_cross_wind,
+        landing_weight_kg: live.landing_weight_kg,
+        managed_speed_active: live.managed_speed_active,
+        dest_eta: dest.filter(|(_, now)| *now > 0.).map_or_else(|| "--:--".to_string(), |(p, now)| mfd_pages_a::fpln::utc_hhmm((now + p.seconds_from_present) * 1000.)),
+        dest_efob_kg: dest.map(|(p, _)| p.estimated_fuel_on_board * 0.453_592_37),
         ..PerfModel::default()
     }
 }

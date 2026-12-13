@@ -227,12 +227,17 @@ fn with<R>(f: impl FnOnce(&mut Host) -> R) -> Option<R> {
 /// milliseconds, too long for the flight loop.
 fn doc_worker(html_ui: std::path::PathBuf, published: std::sync::Arc<Mutex<String>>) -> Option<std::sync::mpsc::Sender<mfd_tree::Node>> {
     let (tx, rx) = std::sync::mpsc::channel::<mfd_tree::Node>();
-    std::thread::Builder::new()
+    let started = std::thread::Builder::new()
         .name("fbw-mfd-doc".into())
         .spawn(move || {
             let Ok(native) = mfd_native::Native::load(&html_ui.to_string_lossy(), 1.) else { return };
             let mut last = String::new();
-            while let Ok(mut tree) = rx.recv() {
+            loop {
+                let mut tree = match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                    Ok(tree) => tree,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !crate::shutdown::stopping() => continue,
+                    Err(_) => return,
+                };
                 while let Ok(newer) = rx.try_recv() {
                     tree = newer;
                 }
@@ -247,6 +252,7 @@ fn doc_worker(html_ui: std::path::PathBuf, published: std::sync::Arc<Mutex<Strin
             }
         })
         .ok()?;
+    crate::shutdown::register(started);
     Some(tx)
 }
 

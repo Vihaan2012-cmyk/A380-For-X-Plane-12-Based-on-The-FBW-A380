@@ -1004,6 +1004,8 @@ pub struct Radios {
     adf_standby: [Follow; 2],
     com_frequency: [Follow; 2],
     com_standby: [Follow; 2],
+    com_volume: [Follow; 2],
+    com_audio: [Follow; 2],
     marker_audio: Follow,
     /// Unregistered with the plugin, when it is dropped.
     _published: Published,
@@ -1056,6 +1058,8 @@ impl Radios {
             adf_standby: [Follow::NEW; 2],
             com_frequency: [Follow::NEW; 2],
             com_standby: [Follow::NEW; 2],
+            com_volume: [Follow::NEW; 2],
+            com_audio: [Follow::NEW; 2],
             marker_audio: Follow::NEW,
             _published: p,
             ls_controls,
@@ -1136,6 +1140,19 @@ impl Radios {
             if let Some(d) = r.com_standby[i] {
                 take(&self.com_standby[i], xplm.get_i(d) as f64, 0.5, &mut com.standby_hz, KHZ);
             }
+            // The RMP's own volume and VHF receive key, but X-Plane's to
+            // begin with and whenever something else moves them: written
+            // unconditionally they went back to silent and off every frame,
+            // so pulling a VHF knob did nothing and an online client read
+            // no selected radio (#50).
+            if let Some(d) = r.com_volume[i] {
+                take(&self.com_volume[i], xplm.get_f(d) as f64, 0.01, &mut com.volume, 1.);
+            }
+            if let Some(d) = r.com_audio[i] {
+                let mut on = com.receive as i32 as f64;
+                take(&self.com_audio[i], xplm.get_i(d) as f64, 0.5, &mut on, 1.);
+                com.receive = on != 0.;
+            }
         }
         if let Some(d) = r.marker_audio {
             let mut sound = self.receivers.marker_sound as i32 as f64;
@@ -1197,12 +1214,11 @@ impl Radios {
             let com = &rx.com[i];
             int(r.com_frequency[i], &mut self.com_frequency[i], (com.active_hz / KHZ).round());
             int(r.com_standby[i], &mut self.com_standby[i], (com.standby_hz / KHZ).round());
-            if let Some(d) = r.com_volume[i] {
+            if let (Some(d), false) = (r.com_volume[i], self.com_volume[i].written == Some(com.volume)) {
                 xplm.set_f(d, com.volume as f32);
+                self.com_volume[i].written = Some(com.volume);
             }
-            if let Some(d) = r.com_audio[i] {
-                xplm.set_i(d, com.receive as i32);
-            }
+            int(r.com_audio[i], &mut self.com_audio[i], com.receive as i32 as f64);
         }
         // X-Plane's selector knows COM1 (6) and COM2 (7) only.
         if let (Some(d), Some(v)) = (r.com_selection, [6, 7].get(rx.transmitter as usize)) {

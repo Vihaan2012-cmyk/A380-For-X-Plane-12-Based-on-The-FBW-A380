@@ -2494,11 +2494,16 @@ impl StyleWorker {
     fn spawn() -> Option<StyleWorker> {
         let (work, rx) = std::sync::mpsc::channel::<(usize, Node)>();
         let (tx, done) = std::sync::mpsc::channel();
-        std::thread::Builder::new()
+        let started = std::thread::Builder::new()
             .name("fbw-oit-style".into())
             .spawn(move || {
                 let styler = Styler::default();
-                while let Ok(job) = rx.recv() {
+                loop {
+                    let job = match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                        Ok(job) => job,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !crate::shutdown::stopping() => continue,
+                        Err(_) => return,
+                    };
                     let mut latest: [Option<Node>; 2] = [None, None];
                     latest[job.0.min(1)] = Some(job.1);
                     while let Ok((side, page)) = rx.try_recv() {
@@ -2513,6 +2518,7 @@ impl StyleWorker {
                 }
             })
             .ok()?;
+        crate::shutdown::register(started);
         Some(StyleWorker { work, done })
     }
 }

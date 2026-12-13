@@ -17,13 +17,15 @@ pub struct Sources<'a> {
     pub navaids: &'a fms_host::NavaidsView,
     /// Active plan pseudo waypoints (T/C, T/D, DECEL...).
     pub pseudo_waypoints: &'a [fms_host::PseudoWaypointPrediction],
+    /// The computed speeds, levels and weights the PERF pages show.
+    pub perf_live: &'a fms_host::PerfLive,
 }
 
 pub const NO_VARS: &dyn Fn(&str) -> f64 = &|_| 0.;
 
 impl<'a> Sources<'a> {
     pub fn from_snapshot(s: &'a Snapshot, vars: &'a dyn Fn(&str) -> f64, messages: &'a [String]) -> Sources<'a> {
-        Sources { plans: &s.plans, perf: &s.perf, phase: s.phase, predictions: &s.predictions, vars, messages, navaids: &s.navaids, pseudo_waypoints: &s.pseudo_waypoints }
+        Sources { plans: &s.plans, perf: &s.perf, phase: s.phase, predictions: &s.predictions, vars, messages, navaids: &s.navaids, pseudo_waypoints: &s.pseudo_waypoints, perf_live: &s.perf_live }
     }
 
     pub fn var(&self, name: &str) -> f64 {

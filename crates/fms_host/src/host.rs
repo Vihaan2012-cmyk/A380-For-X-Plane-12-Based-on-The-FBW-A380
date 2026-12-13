@@ -153,12 +153,23 @@ impl FmsHost {
     }
 }
 
+/// How long `drop` waits for the worker before leaving it detached.
+const STOP_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
+
 impl Drop for FmsHost {
     fn drop(&mut self) {
         let _ = self.tx.send(Msg::Stop);
         drop(std::mem::replace(&mut self.tx, channel().0));
         if let Some(w) = self.worker.take() {
-            let _ = w.join();
+            // An unbounded join here hangs the host process when the drop
+            // runs from a TLS destructor during a DLL unload (issue #87).
+            let until = std::time::Instant::now() + STOP_WITHIN;
+            while !w.is_finished() && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if w.is_finished() {
+                let _ = w.join();
+            }
         }
     }
 }

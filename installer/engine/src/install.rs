@@ -1487,9 +1487,48 @@ fn build_acf(template: &Path, second: Option<&Path>, patch: &Path, out: &Path) -
         first = false;
         text.push_str(&line);
     }
+    settle_engines(&mut text);
     let bytes: Vec<u8> = text.chars().map(|c| c as u32 as u8).collect();
     std::fs::write(out, bytes).map_err(|e| format!("{}: {e}", out.display()))?;
     Ok(differing)
+}
+
+/// The minimal rocket thrust X-Plane wants to see rather than refuse the load.
+const JATO_THRUST: &str = "1.000000000";
+
+/// Two engine fields X-Plane 12 reads strictly, settled after the patch is
+/// applied.
+///
+/// All four engines are the same engine, but only 0 and 1 take their prop type
+/// from the user's own A330; 2 and 3 carry the patch's. An A330 that numbers
+/// them differently left the outer two as something else, and a zero JATO
+/// thrust with a rocket in the engine list is what X-Plane blocks the load
+/// over: "You requested a rocket engine in the ENGINES screen, but have
+/// entered an engine thrust of zero" (#101).
+fn settle_engines(text: &mut String) {
+    let value_of = |key: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix("P ")?.strip_prefix(key)?.strip_prefix(' '))
+            .map(str::to_owned)
+    };
+    let prop_type = value_of("_prop/0/_prop_type");
+    let jato_zero = value_of("acf/_jato_thrust").is_some_and(|v| v.trim().parse::<f64>().is_ok_and(|t| t == 0.0));
+    if prop_type.is_none() && !jato_zero {
+        return;
+    }
+    let settled: Vec<String> = text
+        .lines()
+        .map(|line| {
+            let Some(rest) = line.strip_prefix("P ") else { return line.to_owned() };
+            let Some((key, _)) = rest.split_once(' ') else { return line.to_owned() };
+            match (key, &prop_type) {
+                ("_prop/1/_prop_type" | "_prop/2/_prop_type" | "_prop/3/_prop_type", Some(t)) => format!("P {key} {t}"),
+                ("acf/_jato_thrust", _) if jato_zero => format!("P {key} {JATO_THRUST}"),
+                _ => line.to_owned(),
+            }
+        })
+        .collect();
+    *text = settled.join("\n");
 }
 
 fn read_sound_pack(zip_path: &Path, expected: &std::collections::BTreeMap<String, String>) -> Result<std::collections::HashMap<String, Vec<u8>>, String> {
@@ -2192,6 +2231,32 @@ mod tests {
         assert_eq!(*fetched.borrow(), ["https://github.com/me/repo/releases/download/v0.0.2/manifest.json", "https://github.com/me/repo/releases/download/v0.0.1/manifest.json"]);
         let own = Release { files: vec![file("x.zip", PACK_4K)], ..latest };
         assert_eq!(pack_files("me/repo", &own, PACK_4K, |_| Err("no".into())).unwrap()[0].name, "x.zip");
+    }
+
+    #[test]
+    fn the_outer_engines_take_the_inner_prop_type_and_a_zero_jato_thrust_is_lifted() {
+        let mut text = [
+            "P _prop/0/_prop_type 7",
+            "P _prop/1/_prop_type 9",
+            "P _prop/2/_prop_type 9",
+            "P _prop/3/_prop_type 9",
+            "P acf/_jato_thrust 0.000000000",
+            "P acf/_num_engn 4",
+        ]
+        .join("\n");
+        settle_engines(&mut text);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[1], "P _prop/1/_prop_type 7");
+        assert_eq!(lines[3], "P _prop/3/_prop_type 7");
+        assert_eq!(lines[4], format!("P acf/_jato_thrust {JATO_THRUST}"));
+        assert_eq!(lines[5], "P acf/_num_engn 4", "nothing else is touched");
+    }
+
+    #[test]
+    fn a_jato_thrust_the_aircraft_already_set_is_left_alone() {
+        let mut text = ["P _prop/0/_prop_type 9", "P acf/_jato_thrust 2.500000000"].join("\n");
+        settle_engines(&mut text);
+        assert!(text.contains("P acf/_jato_thrust 2.500000000"));
     }
 
     #[test]
