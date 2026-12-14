@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
@@ -39,6 +40,9 @@ pub const PACK_NORMALS_4K: &str = "normals-4k";
 pub const PACK_COCKPIT_FULL: &str = "cockpit-full";
 pub const PACK_CABIN_FULL: &str = "cabin-full";
 const BUILD_FILE: &str = "fbw_xp_build.json";
+/// Which pack files each component was installed from, so a pack rebuilt on a
+/// later release is noticed.
+const PACKS_FILE: &str = "fbw_xp_packs.json";
 
 impl Build {
     /// The packs this build lays over the aircraft, in order.
@@ -71,6 +75,27 @@ impl Build {
     pub fn needs_base_again(self, next: Build) -> bool {
         (self.cockpit_full && !next.cockpit_full) || (self.cabin_full && !next.cabin_full) || (self.normals >= FULL_TEXTURES && next.normals == 0)
     }
+}
+
+/// The checksums of the pack files the aircraft holds, by component.
+///
+/// `Build` records only which packs the user chose, so a pack rebuilt and
+/// published again - as the full interior packs were, to fix geometry that
+/// landed in the wrong part - looked identical to one already installed and
+/// was never fetched. Comparing what the release offers against this says
+/// whether the files themselves changed (#102, #95).
+pub fn installed_packs(xplane: &Path) -> BTreeMap<String, Vec<String>> {
+    std::fs::read_to_string(xplane.join(aircraft_dir()).join(PACKS_FILE)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+/// What `installed_packs` should say once `files` are installed.
+pub fn pack_checksums(files: &[&ReleaseFile]) -> BTreeMap<String, Vec<String>> {
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for f in files {
+        out.entry(f.component.clone()).or_default().push(f.sha256.clone());
+    }
+    out.values_mut().for_each(|v| v.sort());
+    out
 }
 
 pub fn installed_build(xplane: &Path) -> Option<Build> {
@@ -643,6 +668,8 @@ fn apply_textures(aircraft: &Path, textures: u32, pack: &[ReleaseFile], build: B
         }
     }
     std::fs::write(aircraft.join(BUILD_FILE), serde_json::to_string(&build).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let packs = pack_checksums(&all);
+    std::fs::write(aircraft.join(PACKS_FILE), serde_json::to_string(&packs).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     std::fs::write(aircraft.join(TEXTURES_FILE), textures.to_string()).map_err(|e| e.to_string())
 }
 
@@ -781,7 +808,12 @@ fn work(a: &Answers, ctx: &Ctx) -> Result<String, String> {
     }
     if !wipe && first >= latest.chain.len() {
         apply_sounds(a, &aircraft, &work_root, ctx)?;
-        if have_textures != Some(textures) || have_build != Some(build) {
+        let want_packs = pack_checksums(&pack.iter().chain(&extra).collect::<Vec<_>>());
+        let packs_changed = !want_packs.is_empty() && installed_packs(&a.xplane) != want_packs;
+        if packs_changed {
+            ctx.log("A pack has been rebuilt since this aircraft was installed; fetching it again".to_owned());
+        }
+        if have_textures != Some(textures) || have_build != Some(build) || packs_changed {
             apply_textures(&aircraft, textures, &pack, build, &extra, &work_root.join("textures"), ctx)?;
             let _ = std::fs::remove_dir_all(&work_root);
             return Ok(format!("Aircraft set to {textures} px textures{}", describe(build)));
@@ -2209,6 +2241,28 @@ mod tests {
 
     fn short(v: &str) -> String {
         hex(&Sha256::digest(v.as_bytes()))[..8].to_string()
+    }
+
+    #[test]
+    fn a_rebuilt_pack_is_noticed_even_though_the_choice_did_not_change() {
+        let file = |name: &str, component: &str, sha: &str| ReleaseFile {
+            name: name.into(),
+            size: 1,
+            sha256: sha.into(),
+            component: component.into(),
+            url: String::new(),
+        };
+        let before = [file("cockpit.zip", PACK_COCKPIT_FULL, "aaaa"), file("cabin.zip", PACK_CABIN_FULL, "bbbb")];
+        let before: Vec<&ReleaseFile> = before.iter().collect();
+        // The same components, but the cockpit pack has been built again.
+        let after = [file("cockpit.zip", PACK_COCKPIT_FULL, "cccc"), file("cabin.zip", PACK_CABIN_FULL, "bbbb")];
+        let after: Vec<&ReleaseFile> = after.iter().collect();
+        assert_ne!(pack_checksums(&before), pack_checksums(&after), "a rebuilt pack has to look different or it is never fetched again");
+        assert_eq!(pack_checksums(&before), pack_checksums(&before), "nothing changing has to look the same");
+        // An aircraft installed before this marker existed reads as empty, so
+        // its packs are fetched once.
+        assert!(installed_packs(Path::new("no/such/aircraft")).is_empty());
+        assert_ne!(installed_packs(Path::new("no/such/aircraft")), pack_checksums(&after));
     }
 
     #[test]
