@@ -1,0 +1,17 @@
+# The oldest instruction set this aircraft is built for: SSE4.2 and POPCNT,
+# which is every x86 machine from about 2009, and all Rosetta 2 supports on
+# Apple silicon. AVX2 (x86-64-v3) would be faster still but refuses to start on
+# anything older than 2013 and on Rosetta, which is not a trade a plugin can
+# make silently.
+#
+# The installer engine is left at the baseline on purpose: it has to run before
+# the aircraft exists, on whatever the user has.
+
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "target-cpu=x86-64-v2"]
+
+[target.x86_64-apple-darwin]
+rustflags = ["-C", "target-cpu=x86-64-v2"]
+
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "target-cpu=x86-64-v2"]

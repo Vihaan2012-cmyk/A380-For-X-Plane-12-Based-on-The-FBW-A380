@@ -104,3 +104,26 @@ cc = "1"
 
 [profile.release]
 opt-level = 3
+# Whole-program optimisation. codegen-units = 1 is the other half: left at the
+# default 16, LLVM optimises sixteen fragments separately before LTO sees them.
+lto = "fat"
+codegen-units = 1
+# Not negotiable: every display callback, flight loop, command handler and
+# window handler catches panics so one never unwinds into X-Plane's C. With
+# "abort" each of those becomes a crash of the whole simulator instead.
+panic = "unwind"
+strip = "debuginfo"
+
+# Build scripts and proc macros run at build time, so optimising them only
+# costs build time; this keeps them cheap while the real code goes to 3.
+[profile.release.build-override]
+opt-level = 0
+codegen-units = 256
+
+# For iteration: the same code generation as release minus the whole-program
+# work, which takes a one-file rebuild from about 84 s to about 17 s.
+[profile.quick]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true

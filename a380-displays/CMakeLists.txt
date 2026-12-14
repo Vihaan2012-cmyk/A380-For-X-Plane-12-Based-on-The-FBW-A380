@@ -8,6 +8,27 @@ endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# Whole-program optimisation in a release build: /GL and /LTCG on MSVC, -flto
+# everywhere else. Only for Release, because it makes linking much slower.
+include(CheckIPOSupported)
+check_ipo_supported(RESULT A380_IPO OUTPUT A380_IPO_WHY)
+if(A380_IPO)
+  set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+else()
+  message(STATUS "a380_displays: no link-time optimisation (${A380_IPO_WHY})")
+endif()
+
+if(MSVC)
+  # /Ob3 inlines harder than the /Ob2 in the default Release flags, /Gy and /Gw
+  # let the linker drop functions and data nothing reaches, and /OPT:REF and
+  # /OPT:ICF are what actually drop them. Floating point is left alone: this
+  # draws instruments, and /fp:fast is free to reassociate the geometry.
+  add_compile_options($<$<CONFIG:Release>:/Ob3> $<$<CONFIG:Release>:/Gy> $<$<CONFIG:Release>:/Gw>)
+  add_link_options($<$<CONFIG:Release>:/OPT:REF> $<$<CONFIG:Release>:/OPT:ICF>)
+else()
+  add_compile_options($<$<CONFIG:Release>:-ffunction-sections> $<$<CONFIG:Release>:-fdata-sections>)
+endif()
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 if(NOT CMAKE_BUILD_TYPE)
