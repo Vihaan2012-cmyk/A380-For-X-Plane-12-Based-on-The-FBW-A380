@@ -36,6 +36,31 @@
 #include "nd/nd_layers.h"
 
 namespace a380::nd {
+
+// The map dragged by hand, in screen pixels, per side. The renderer holds it
+// rather than the host because only the renderer knows the map's transform,
+// and a drag is a screen-space gesture.
+static std::mutex g_drag_mu;
+static std::map<int, SkPoint> g_drag;
+
+void oans_drag_by(int side, float dx, float dy) {
+    std::lock_guard<std::mutex> lock(g_drag_mu);
+    SkPoint& p = g_drag[side];
+    p.fX += dx;
+    p.fY += dy;
+}
+
+void oans_drag_clear(int side) {
+    std::lock_guard<std::mutex> lock(g_drag_mu);
+    g_drag.erase(side);
+}
+
+static SkPoint oans_drag_of(int side) {
+    std::lock_guard<std::mutex> lock(g_drag_mu);
+    auto it = g_drag.find(side);
+    return it == g_drag.end() ? SkPoint{0, 0} : it->second;
+}
+
 namespace {
 
 using json = nlohmann::json;
@@ -845,6 +870,9 @@ SkPoint pan_offset(const json* own, int side, const SkMatrix& m, SkPoint centre)
     SkPoint s = m.mapPoint(p);
     SkPoint off{centre.fX - s.fX, centre.fY - s.fY};
     pans[side] = {seq, off};
+    // Centring on a point replaces the view, so whatever was dragged before it
+    // no longer applies.
+    oans_drag_clear(side);
     return off;
 }
 
@@ -1214,6 +1242,9 @@ void draw_oans(SkCanvas& canvas, const Inputs& in, const Frame& f) {
                  -sc * sh, -sc * ch, centre.fY + sc * (ac.fX * sh + ac.fY * ch),
                  0, 0, 1);
         pan_px = pan_offset(own, f.side, m, centre);
+        const SkPoint dragged = oans_drag_of(f.side);
+        pan_px.fX += dragged.fX;
+        pan_px.fY += dragged.fY;
         m.postTranslate(pan_px.fX, pan_px.fY);
 
         canvas.save();

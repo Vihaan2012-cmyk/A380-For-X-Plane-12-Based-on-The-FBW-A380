@@ -8,6 +8,12 @@
 #include <nlohmann/json.hpp>
 
 namespace a380 {
+
+namespace nd {
+/// Pans a side's OANS map by a screen-space drag (nd/oans.cpp, which owns the
+/// map transform).
+void oans_drag_by(int side, float dx, float dy);
+}  // namespace nd
 namespace {
 
 struct Button {
@@ -144,6 +150,25 @@ public:
         int hit = -1;
         for (size_t i = 0; i < targets_.size(); i++)
             if (x >= targets_[i].x0 && x < targets_[i].x1 && y >= targets_[i].y0 && y < targets_[i].y1) hit = (int)i;
+        // A drag on the map itself pans it. The control panel sits below the
+        // map, so only a press above it starts one, and a press that landed on
+        // a button never does.
+        if (hit < 0 && y < MAP_BOTTOM) {
+            if (kind == PointerKind::Down) {
+                dragging_ = true;
+                last_ = {x, y};
+                return true;
+            }
+            if (kind == PointerKind::Move && dragging_) {
+                a380::nd::oans_drag_by(side_, (float)(x - last_.first), (float)(y - last_.second));
+                last_ = {x, y};
+                return true;
+            }
+        }
+        if (kind == PointerKind::Up && dragging_) {
+            dragging_ = false;
+            return true;
+        }
         if (kind == PointerKind::Wheel) {
             if (hit < 0 || delta == 0) return hit >= 0;
             const std::string& ev = delta > 0 ? targets_[hit].wheel_up : targets_[hit].wheel_down;
@@ -169,10 +194,15 @@ public:
     bool owns_input() const override { return owns_; }
 
 private:
+    /// The map ends where the OANS control panel begins.
+    static constexpr double MAP_BOTTOM = 768.0;
+
     struct Target {
         double x0, y0, x1, y1;
         std::string ev, wheel_up, wheel_down;
     };
+    bool dragging_ = false;
+    std::pair<double, double> last_{0, 0};
     int side_;
     bool owns_ = false;
     std::vector<Target> targets_;
