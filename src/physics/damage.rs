@@ -832,6 +832,24 @@ impl Damage {
         self.arm(72_024 + n as u64, description);
     }
 
+    /// Inlet covers are neither fitted nor drawn with the walkaround off, so
+    /// damage one caused cannot follow the aircraft into a session that has
+    /// no covers to remove (GitHub #108: three engines stayed unstartable
+    /// across every load, with the Study panel the only way out).
+    pub fn clear_cover_fod(&mut self) -> Vec<String> {
+        let mut log = Vec::new();
+        for n in 0..4 {
+            if !self.engines[n].fod_ingested {
+                continue;
+            }
+            self.engines[n].fod_ingested = false;
+            self.engines[n].compressor_efficiency_loss = 0.0;
+            failures::set_active(72_024 + n as u64, false);
+            log.push(format!("engine {} inlet-cover damage cleared (the walkaround is off)", n + 1));
+        }
+        log
+    }
+
     /// Every failure id this module's own [`Damage::arm`] calls can set,
     /// listed once so persistence can tell "this module derived it from
     /// live physics" apart from "the crew armed it from the Study/EFB
@@ -1662,6 +1680,16 @@ mod tests {
         d.engines = load_engines(saved).0;
         d.update(&mut vars, None, 1.0);
         assert!(crate::failures::is_active(72_026), "a reload must not repair the engine");
+
+        // With the walkaround off there are no covers to ingest, so the
+        // record cannot follow the aircraft into that mode (GitHub #108).
+        let mut off = Damage::new(&mut vars, None);
+        off.arm_fod(0, "engine 1 FOD from an ingested walkaround inlet cover");
+        assert!(crate::failures::is_active(72_024));
+        assert_eq!(off.clear_cover_fod().len(), 1);
+        off.update(&mut vars, None, 1.0);
+        assert!(!off.engines[0].fod_ingested);
+        assert!(!crate::failures::is_active(72_024), "the cleared damage must not come back");
 
         request_repair_engine(3); // 1-based: engine 3 is index 2
         let _ = d.apply_requests();

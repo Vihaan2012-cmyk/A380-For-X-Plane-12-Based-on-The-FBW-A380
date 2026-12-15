@@ -2267,6 +2267,11 @@ impl Plugin {
         let state = start_state::detect(xplm, &mut self.vars);
         // The walkaround decides here, not at load: see `Walkaround::new`.
         self.walkaround.confirm_start(!start_state::engines_running_state(state), &self.persistence.state.walkaround_installed);
+        if !crate::app_settings::current().walkaround {
+            for line in self.damage.clear_cover_fod() {
+                log(&line);
+            }
+        }
         let built = self.start_state_built;
         self.simulation.rebuild(state, &mut self.vars);
         self.prims = prim::Prims::new(&mut self.vars, state.into());
