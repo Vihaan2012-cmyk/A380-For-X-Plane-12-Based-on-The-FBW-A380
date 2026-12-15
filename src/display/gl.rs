@@ -1210,11 +1210,21 @@ impl Renderer {
         let sync = (*self.native_sync.get_or_insert_with(|| unsafe { NativeSync::load() })).ok_or("this OpenGL has no glFenceSync / glCopyImageSubData")?;
         unsafe {
             self.release_shared(gpu);
-            if ready != 0 && !wait_for_fence(&sync, ready) {
-                (sync.delete_sync)(ready as *mut c_void);
-                return Err("the native display's frame fence did not signal".into());
-            }
+            // A fence that does not signal is copied from anyway. Skipping the
+            // copy instead left the slot holding a fence this already deleted,
+            // which the next frame then waited on: freed memory, and a screen
+            // that stayed black for as long as the fence kept failing. Where
+            // the fence never signals at all it is not reporting an unfinished
+            // draw, it is not reaching this context, so the picture is ready
+            // and the worst a copy can cost is one torn frame (#105, #107).
             if ready != 0 {
+                if !wait_for_fence(&sync, ready) {
+                    static LATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let n = LATE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if n == 1 || n % 3000 == 0 {
+                        crate::log(&format!("display: a native frame fence did not signal within {} ms (x{n}); copying anyway", FENCE_WITHIN_NS / 1_000_000));
+                    }
+                }
                 (sync.delete_sync)(ready as *mut c_void);
             }
             let gl = &self.gl;

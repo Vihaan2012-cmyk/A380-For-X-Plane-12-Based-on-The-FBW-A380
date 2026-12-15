@@ -150,23 +150,27 @@ public:
         int hit = -1;
         for (size_t i = 0; i < targets_.size(); i++)
             if (x >= targets_[i].x0 && x < targets_[i].x1 && y >= targets_[i].y0 && y < targets_[i].y1) hit = (int)i;
-        // A drag on the map itself pans it. The control panel sits below the
-        // map, so only a press above it starts one, and a press that landed on
-        // a button never does.
-        if (hit < 0 && y < MAP_BOTTOM) {
-            if (kind == PointerKind::Down) {
-                dragging_ = true;
-                last_ = {x, y};
-                return true;
-            }
-            if (kind == PointerKind::Move && dragging_) {
+        // A drag on the map pans it. Once one has started it is followed
+        // wherever the pointer goes, so dragging the map out over the control
+        // panel keeps panning rather than stopping at the edge. A move with
+        // the button held arrives as Drag, not Move: watching only Move meant
+        // the gesture never fired at all (#109).
+        if (dragging_) {
+            if (kind == PointerKind::Drag || kind == PointerKind::Move) {
                 a380::nd::oans_drag_by(side_, (float)(x - last_.first), (float)(y - last_.second));
                 last_ = {x, y};
                 return true;
             }
+            if (kind == PointerKind::Up) {
+                dragging_ = false;
+                return true;
+            }
         }
-        if (kind == PointerKind::Up && dragging_) {
-            dragging_ = false;
+        // Started only by a press on the map itself: the control panel sits
+        // below it, and a press that landed on a button is that button's.
+        if (kind == PointerKind::Down && hit < 0 && y < MAP_BOTTOM) {
+            dragging_ = true;
+            last_ = {x, y};
             return true;
         }
         if (kind == PointerKind::Wheel) {
