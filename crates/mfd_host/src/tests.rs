@@ -548,6 +548,44 @@ fn cpny_wind_request_shows_pending_then_offers_insert_and_clear() {
 }
 
 #[test]
+fn the_irs_page_reads_the_three_inertial_references() {
+    // GitHub #106: POSITION/IRS was a stub, so every row and the data block stayed blank.
+    let snap = snapshot();
+    let arinc = |v: f32| (v.to_bits() as f64) + 3. * 4_294_967_296.;
+    let vars = |n: &str| match n {
+        "PLANE LATITUDE" => 50.5,
+        "PLANE LONGITUDE" => 8.25,
+        _ if n.ends_with("MODE_SELECTOR_KNOB") => 1.,
+        // NAV_MODE for 1 and 2, ALIGNMENT_NOT_READY + 2 minutes for 3.
+        "L:A32NX_ADIRS_IR_1_MAINT_WORD" | "L:A32NX_ADIRS_IR_2_MAINT_WORD" => arinc(4.),
+        "L:A32NX_ADIRS_IR_3_MAINT_WORD" => arinc((1 | 1 << 16) as f32),
+        "L:A32NX_ADIRS_IR_1_LATITUDE" => arinc(50.5),
+        "L:A32NX_ADIRS_IR_1_LONGITUDE" => arinc(8.25),
+        "L:A32NX_ADIRS_IR_1_GROUND_SPEED" => arinc(412.3),
+        "L:A32NX_ADIRS_IR_1_HEADING" => arinc(93.0),
+        "L:A32NX_ADIRS_IR_1_TRUE_HEADING" => arinc(95.5),
+        _ => 0.,
+    };
+    let src = Sources::from_snapshot(&snap, &vars, &[]);
+    let mut m = Mfd::default();
+    m.capt.navigate("fms/position/irs");
+    let p = model::position_irs(&m.capt, &src);
+    assert_eq!(p.status, ["NAV".to_string(), "NAV".to_string(), "ALIGN".to_string()]);
+    assert_eq!(p.second[2], "AVAIL IN 2 MIN");
+    assert_eq!(p.alignment_label, "IRS ALIGNING ON GPS POS:");
+    assert_eq!(p.show_data_for, 1);
+    assert_eq!(p.ground_speed, "412.3");
+    assert_eq!(p.magnetic_variation, "2.5");
+    assert_eq!(p.magnetic_variation_unit, "\u{b0}W");
+    assert_eq!(p.data_position, p.gpirs_position);
+
+    m.act(&src, "c|btn:IRS3");
+    assert_eq!(model::position_irs(&m.capt, &src).show_data_for, 3);
+    m.act(&src, "c|btn:IRS3");
+    assert_eq!(model::position_irs(&m.capt, &src).show_data_for, 0, "pressing it again puts the block away");
+}
+
+#[test]
 fn display_pos_sensors_shows_the_sensor_block_and_freeze_stamps_the_time() {
     // Tester, 8 Dec: the button highlighted under the pointer and did nothing.
     let snap = snapshot();

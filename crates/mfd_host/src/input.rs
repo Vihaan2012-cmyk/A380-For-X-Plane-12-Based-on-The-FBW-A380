@@ -570,6 +570,11 @@ fn button(ui: &mut UiState, src: &Sources, label: &str) -> Vec<Out> {
     match label {
         // POSITION/MONITOR, FBW `PositionMonitorPage`: the sensor block and the frozen snapshot.
         "DISPLAY POS SENSORS" | "HIDE POS SENSORS" => ui.pos_sensors = !ui.pos_sensors,
+        // POSITION/IRS, FBW `MfdFmsPositionIrs`: the selected unit's data block, or none again.
+        "IRS1" | "IRS2" | "IRS3" if ui.page() == Page::PosIrs => {
+            let n = label.as_bytes()[3] as usize - b'0' as usize;
+            ui.irs_data_for = if ui.irs_data_for == n { 0 } else { n };
+        }
         "FREEZE POS DATA" | "UNFREEZE POS DATA" => {
             ui.pos_frozen = match ui.pos_frozen {
                 Some(_) => None,

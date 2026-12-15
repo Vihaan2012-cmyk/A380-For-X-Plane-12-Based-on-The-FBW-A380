@@ -47,6 +47,8 @@ pub struct UiState {
     pub pos_sensors: bool,
     /// POSITION/MONITOR: FREEZE POS DATA, and the UTC it was pressed at.
     pub pos_frozen: Option<String>,
+    /// POSITION/IRS: which IRS the data block below the table is showing (0 none).
+    pub irs_data_for: usize,
 }
 
 impl Ord for Page {
@@ -96,6 +98,7 @@ impl UiState {
             step_refused: None,
             pos_sensors: false,
             pos_frozen: None,
+            irs_data_for: 1,
         }
     }
 

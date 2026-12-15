@@ -773,8 +773,88 @@ pub fn position_monitor(ui: &UiState, src: &Sources) -> PositionMonitorModel {
     m
 }
 
-pub fn position_irs(_ui: &UiState, _src: &Sources) -> PositionIrsModel {
-    PositionIrsModel::default()
+/// fbw-sdk `Arinc429Word.fromSimVarValue`: the low 32 bits are the value's f32 bit pattern.
+fn arinc(raw: f64) -> f64 {
+    f32::from_bits((raw as i64 & 0xffff_ffff) as u32) as f64
+}
+
+/// FBW `alignDurationLeft`: the IR maintenance word's three align-time bits.
+fn align_duration_left(w: u32) -> String {
+    let bit = |b: u32| w >> (b - 1) & 1 != 0;
+    match (bit(16), bit(17), bit(18)) {
+        (true, true, true) => "AVAIL IN > 7 MIN",
+        (false, true, true) => "AVAIL IN 6 MIN",
+        (true, false, true) => "AVAIL IN 5 MIN",
+        (false, false, true) => "AVAIL IN 4 MIN",
+        (true, true, false) => "AVAIL IN 3 MIN",
+        (false, true, false) => "AVAIL IN 2 MIN",
+        (true, false, false) => "AVAIL IN 1 MIN",
+        _ => "",
+    }
+    .into()
+}
+
+pub fn position_irs(ui: &UiState, src: &Sources) -> PositionIrsModel {
+    let ir = |n: usize, field: &str| arinc(src.var(&format!("L:A32NX_ADIRS_IR_{n}_{field}")));
+    let mut m = PositionIrsModel::default();
+    let mut aligned = true;
+    for i in 0..3 {
+        let n = i + 1;
+        let knob = src.var(&format!("L:A32NX_OVHD_ADIRS_IR_{n}_MODE_SELECTOR_KNOB"));
+        if knob != 1. && knob != 2. {
+            m.status[i] = "OFF".into();
+            aligned = false;
+            continue;
+        }
+        let w = ir(n, "MAINT_WORD").max(0.) as u32;
+        let bit = |b: u32| w >> (b - 1) & 1 != 0;
+        m.status[i] = if bit(1) {
+            m.second[i] = align_duration_left(w);
+            "ALIGN"
+        } else if bit(2) {
+            "ATT"
+        } else if bit(3) {
+            "NAV"
+        } else {
+            "INVALID"
+        }
+        .into();
+        aligned &= m.status[i] == "NAV" || m.status[i] == "ATT";
+        m.third[i] = if bit(9) || bit(14) {
+            "IR FAULT"
+        } else if bit(4) {
+            "ENTER HDG"
+        } else if bit(13) {
+            "EXCESS MOTION"
+        } else if bit(8) {
+            "SWITCH ADR"
+        } else {
+            ""
+        }
+        .into();
+    }
+    let ppos = position_text(src.var("PLANE LATITUDE"), src.var("PLANE LONGITUDE"));
+    // GENERIC: the reference-position alignment FBW tracks in the FMC is not on a variable here.
+    m.alignment_label = mfd_pages_c::position::irs_alignment_label(aligned, false).into();
+    m.alignment_position = ppos.clone();
+    m.show_data_for = ui.irs_data_for;
+    let n = ui.irs_data_for;
+    if n >= 1 && n <= 3 {
+        m.data_position = position_text(ir(n, "LATITUDE"), ir(n, "LONGITUDE"));
+        m.true_track = format!("{:.1}", ir(n, "TRUE_TRACK"));
+        m.ground_speed = format!("{:.1}", ir(n, "GROUND_SPEED"));
+        m.wind_direction = format!("{:.1}", ir(n, "WIND_DIRECTION"));
+        m.wind_speed = format!("/{:.1}", ir(n, "WIND_SPEED"));
+        m.true_heading = format!("{:.1}", ir(n, "TRUE_HEADING"));
+        m.magnetic_heading = format!("{:.1}", ir(n, "HEADING"));
+        let var = ir(n, "HEADING") - ir(n, "TRUE_HEADING");
+        m.magnetic_variation = format!("{:.1}", var.abs());
+        m.magnetic_variation_unit = if var < 0. { "\u{b0}W" } else { "\u{b0}E" }.into();
+        m.gpirs_position = ppos;
+        // GENERIC: GPS primary accuracy, as `position_monitor`'s own epe.
+        m.accuracy = "0".into();
+    }
+    m
 }
 
 pub fn position_navaids(ui: &UiState, src: &Sources) -> PositionNavaidsModel {
