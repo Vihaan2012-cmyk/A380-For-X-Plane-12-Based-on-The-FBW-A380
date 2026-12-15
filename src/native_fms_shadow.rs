@@ -330,13 +330,27 @@ fn publish(out: &Outputs) {
     }
 }
 
+/// The three FMC reset buttons on the overhead panel, pulled.
+///
+/// FlyByWire's own software halted the flight management on these
+/// (`ResetPanelPublisher.ts`); nothing read them once the native FMS took
+/// over, so pulling all three left it running (#111). One or two pulled
+/// changes nothing: the aircraft has three for that reason.
+fn all_fmcs_pulled(vars: &mut Vars) -> bool {
+    use systems::simulation::{SimulatorReaderWriter, VariableRegistry};
+    ["A", "B", "C"].into_iter().all(|side| {
+        let id = vars.get(format!("A32NX_RESET_PANEL_FMC_{side}"));
+        vars.read(&id) != 0.
+    })
+}
+
 /// Once a sim frame. Returns the K: events the native FMS sent, for the
 /// caller's event loop, when it drives the aircraft ([`applies`]).
 pub fn tick(vars: &mut Vars, time: f64) -> Vec<(String, f64)> {
     let mut lines = Vec::new();
     let mut writes: Vec<(String, f64)> = Vec::new();
     let mut keys: Vec<(String, f64)> = Vec::new();
-    let applies = applies();
+    let applies = applies() && !all_fmcs_pulled(vars);
     start_navdb();
     static WIND_PROVIDER: std::sync::Once = std::sync::Once::new();
     WIND_PROVIDER.call_once(|| crate::datalink_native::set_wind_route_provider(Box::new(current_wind_route)));
