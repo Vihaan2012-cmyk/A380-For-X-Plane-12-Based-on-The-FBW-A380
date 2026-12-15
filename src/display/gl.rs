@@ -257,14 +257,20 @@ const GL_SYNC_FLUSH_COMMANDS_BIT: c_uint = 0x1;
 /// hard-hangs the sim or ends it in VK_ERROR_DEVICE_LOST (#88, #90, #93).
 /// Waiting on the CPU instead, with a bound, costs nothing when the fence is
 /// already signalled, as it is whenever the render thread kept up.
-unsafe fn wait_for_fence(sync: &NativeSync, ready: usize) -> bool {
+unsafe fn wait_for_fence(sync: &NativeSync, ready: usize, within_ns: u64) -> bool {
     let Some(client_wait) = sync.client_wait_sync else {
         (sync.wait_sync)(ready as *mut c_void, 0, u64::MAX);
         return true;
     };
-    let status = client_wait(ready as *mut c_void, GL_SYNC_FLUSH_COMMANDS_BIT, FENCE_WITHIN_NS);
+    let status = client_wait(ready as *mut c_void, GL_SYNC_FLUSH_COMMANDS_BIT, within_ns);
     status != GL_TIMEOUT_EXPIRED && status != GL_WAIT_FAILED
 }
+
+/// Misses in a row after which a screen's fence is only polled, never waited
+/// on: a fence that is not reaching this context never will, and 4 ms a
+/// screen a frame spent finding that out again is what made the instruments
+/// choppy (#110).
+const LATE_FENCES_BEFORE_POLLING: u32 = 8;
 
 struct SharedImport {
     generation: u64,
@@ -569,6 +575,8 @@ pub struct BridgeGpu {
     /// copy of them that fills it.
     unpack: c_uint,
     staging: Vec<u8>,
+    /// Frames in a row this screen's fence missed its wait (#110).
+    late_fences: u32,
 }
 
 /// A device's picture of where it is drawing, from X-Plane's state on entry.
@@ -1218,11 +1226,15 @@ impl Renderer {
             // draw, it is not reaching this context, so the picture is ready
             // and the worst a copy can cost is one torn frame (#105, #107).
             if ready != 0 {
-                if !wait_for_fence(&sync, ready) {
+                let within = if gpu.late_fences >= LATE_FENCES_BEFORE_POLLING { 0 } else { FENCE_WITHIN_NS };
+                if wait_for_fence(&sync, ready, within) {
+                    gpu.late_fences = 0;
+                } else {
+                    gpu.late_fences = gpu.late_fences.saturating_add(1);
                     static LATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                     let n = LATE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                     if n == 1 || n % 3000 == 0 {
-                        crate::log(&format!("display: a native frame fence did not signal within {} ms (x{n}); copying anyway", FENCE_WITHIN_NS / 1_000_000));
+                        crate::log(&format!("display: a native frame fence did not signal within {} ms (x{n}); copying anyway", within / 1_000_000));
                     }
                 }
                 (sync.delete_sync)(ready as *mut c_void);
