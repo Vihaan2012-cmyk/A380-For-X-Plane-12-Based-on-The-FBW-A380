@@ -113,6 +113,7 @@ codegen-units = 1
 # "abort" each of those becomes a crash of the whole simulator instead.
 panic = "unwind"
 strip = "debuginfo"
+# LTO bakes dependency panic paths in: release builds must pass --remap-path-prefix (trim-paths is nightly-only).
 
 # Build scripts and proc macros run at build time, so optimising them only
 # costs build time; this keeps them cheap while the real code goes to 3.

@@ -14,7 +14,7 @@ use fms_vnav::driver::{RecomputeInputs, UpdateInputs, VnavDriver, WindsFor};
 use fms_vnav::guidance::{GuidanceInputs, SpeedData};
 use fms_vnav::manager::PresentState;
 use fms_vnav::modes::FcuModes;
-use fms_vnav::profile::{self as vp, AltitudeDescriptor, ComputationParameters, ConstantWinds, Profile, SpeedLimit, Winds};
+use fms_vnav::profile::{self as vp, AltitudeDescriptor, ComputationParameters, Profile, SpeedLimit, Winds};
 use fms_vnav::wind::{WindEntry, WindFixes, WindLeg, WindPlan, WindProfile, WindVector};
 
 /// The same wind entry in the vertical profile's own type; both hold the
