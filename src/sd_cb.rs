@@ -18,6 +18,8 @@ use std::sync::Mutex;
 use serde_json::{json, Value};
 
 use crate::deep::breakers::catalog;
+// `Io` exists with the js feature only (lib.rs), and so does the page logic.
+#[cfg(feature = "js")]
 use crate::native_systems_host::Io;
 
 pub const TOPIC: &str = "sd_cb_tripped";
@@ -72,6 +74,7 @@ pub struct SdCb {
     published: Option<Value>,
 }
 
+#[cfg(feature = "js")]
 impl SdCb {
     pub fn frame(&mut self, io: &mut dyn Io, out: &mut Vec<(String, Value)>) {
         let mut open: Vec<(String, Value)> = Vec::new();
@@ -106,7 +109,7 @@ impl SdCb {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "js"))]
 mod tests {
     use super::*;
     use std::collections::HashMap;
