@@ -547,6 +547,30 @@ fn cpny_wind_request_shows_pending_then_offers_insert_and_clear() {
     assert!(matches!(m.act(&src, "c|item:mfd-fms-wind-cpny-wind-request_1")[..], [Out::Fms(HostCommand::WindUplinkDelete { plan: 0 })]));
 }
 
+/// The FMS keeps wind directions in radians; the WIND page shows degrees
+/// (a wind from 250 degrees used to read "004").
+#[test]
+fn the_wind_page_shows_wind_directions_in_degrees() {
+    assert_eq!(model::wind_direction(250f64.to_radians()), "250");
+    assert_eq!(model::wind_direction(5f64.to_radians()), "005");
+    assert_eq!(model::wind_direction(-90f64.to_radians()), "270");
+
+    let mut s = snapshot();
+    let p = s.plans[0].as_mut().unwrap();
+    // Stored as the crew's entries and the company winds are (`to_radians`).
+    let vector = |deg: f64, kt: f64| fms::winds::WindVector { direction: Some(deg.to_radians()), magnitude: Some(kt) };
+    p.winds.climb.push(fms::winds::WindEntry { vector: vector(250., 40.), altitude: Some(20_000.), flags: 0 });
+    p.winds.descent.push(fms::winds::WindEntry { vector: vector(5., 12.), altitude: Some(10_000.), flags: 0 });
+    p.winds.alternate = vector(90., 15.);
+    let src = Sources::from_snapshot(&s, sources::NO_VARS, &[]);
+    let mut m = Mfd::default();
+    m.capt.navigate("fms/active/wind");
+    let w = model::wind(&m.capt, &src);
+    assert_eq!((w.climb[0].dir.as_str(), w.climb[0].spd.as_str()), ("250", "040"));
+    assert_eq!(w.descent[0].dir, "005");
+    assert_eq!((w.alternate_dir.as_str(), w.alternate_spd.as_str()), ("090", "015"));
+}
+
 #[test]
 fn the_irs_page_reads_the_three_inertial_references() {
     // GitHub #106: POSITION/IRS was a stub, so every row and the data block stayed blank.

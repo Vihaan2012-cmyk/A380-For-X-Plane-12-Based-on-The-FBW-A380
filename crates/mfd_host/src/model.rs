@@ -683,13 +683,20 @@ fn wind_alt(alt: Option<f64>, fl: bool) -> String {
     }
 }
 
+/// The FMS keeps wind directions in radians: the crew's entries
+/// (`fms::perf::wind_entry`) and the company winds (`fms::wind_uplink::vector`)
+/// are stored with `to_radians`. The WIND page shows them in degrees.
+pub fn wind_direction(radians: f64) -> String {
+    format!("{:03.0}", radians.to_degrees().rem_euclid(360.))
+}
+
 fn wind_rows(entries: &[fms::winds::WindEntry], n: usize, blank: &str, trans: f64) -> Vec<WindRow> {
     let mut rows: Vec<WindRow> = entries
         .iter()
         .take(n)
         .map(|e| WindRow {
             alt: wind_alt(e.altitude, e.altitude.is_some_and(|a| a >= trans)),
-            dir: e.vector.direction.map(|d| format!("{d:03.0}")).unwrap_or_else(|| "---".into()),
+            dir: e.vector.direction.map(wind_direction).unwrap_or_else(|| "---".into()),
             spd: e.vector.magnitude.map(|s| format!("{s:03.0}")).unwrap_or_else(|| "---".into()),
             in_fp: true,
         })
@@ -709,7 +716,7 @@ pub fn wind(ui: &UiState, src: &Sources) -> WindModel {
     if let Some(p) = plan {
         m.climb = wind_rows(&p.winds.climb, 5, "-----", trans);
         m.descent = wind_rows(&p.winds.descent, 5, "-----", trans);
-        m.alternate_dir = p.winds.alternate.direction.map(|d| format!("{d:03.0}")).unwrap_or_else(|| "---".into());
+        m.alternate_dir = p.winds.alternate.direction.map(wind_direction).unwrap_or_else(|| "---".into());
         m.alternate_spd = p.winds.alternate.magnitude.map(|s| format!("{s:03.0}")).unwrap_or_else(|| "---".into());
         let legs = p.all_legs();
         let from = p.active_leg_index.max(0) as usize;
