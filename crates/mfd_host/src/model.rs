@@ -854,7 +854,10 @@ pub fn position_irs(ui: &UiState, src: &Sources) -> PositionIrsModel {
         m.wind_speed = format!("/{:.1}", ir(n, "WIND_SPEED"));
         m.true_heading = format!("{:.1}", ir(n, "TRUE_HEADING"));
         m.magnetic_heading = format!("{:.1}", ir(n, "HEADING"));
-        let var = ir(n, "HEADING") - ir(n, "TRUE_HEADING");
+        // Variation is true minus magnetic, east positive ("east is least": a
+        // true 095.5 reads 093.0 magnetic with 2.5 E), taken to -180..180 so a
+        // heading either side of north does not read 357.
+        let var = (ir(n, "TRUE_HEADING") - ir(n, "HEADING") + 540.).rem_euclid(360.) - 180.;
         m.magnetic_variation = format!("{:.1}", var.abs());
         m.magnetic_variation_unit = if var < 0. { "\u{b0}W" } else { "\u{b0}E" }.into();
         m.gpirs_position = ppos;
