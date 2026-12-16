@@ -111,7 +111,7 @@ pub fn start() {
         std::fs::create_dir_all(&dir).ok()?;
         let (tx, rx) = channel::<(Stream, String)>();
         let writer_dir = dir.clone();
-        std::thread::Builder::new()
+        let writer = std::thread::Builder::new()
             .name("fbw-diag-writer".into())
             .spawn(move || {
                 let mut files: HashMap<Stream, std::io::BufWriter<std::fs::File>> = HashMap::new();
@@ -128,8 +128,13 @@ pub fn start() {
                                 let _ = file.flush();
                             }
                         }
-                        Err(RecvTimeoutError::Timeout) => {}
-                        Err(RecvTimeoutError::Disconnected) => break,
+                        // Its sender lives in the static SESSION, never dropped: it
+                        // ends once `finish` has sent its last line and the queue is
+                        // written (issue #87). Not on the stop itself: `finish` runs
+                        // after `shutdown::begin` and copies files before its last
+                        // event, which a 500 ms silence would otherwise cut off.
+                        Err(RecvTimeoutError::Timeout) if !FINISHED.load(std::sync::atomic::Ordering::Relaxed) => {}
+                        Err(_) => break,
                     }
                     if last_flush.elapsed() >= Duration::from_secs(1) {
                         for f in files.values_mut() {
@@ -143,10 +148,13 @@ pub fn start() {
                 }
             })
             .ok()?;
+        crate::shutdown::register(writer);
         let session = Session { dir: dir.clone(), started: Instant::now(), started_wall, tx: Mutex::new(tx) };
         let _ = std::fs::write(dir.join("README.txt"), test_plan());
         let _ = std::fs::write(dir.join("session.txt"), environment(started_wall));
-        std::thread::Builder::new().name("fbw-diag-processes".into()).spawn(processes_loop).ok();
+        if let Ok(processes) = std::thread::Builder::new().name("fbw-diag-processes".into()).spawn(processes_loop) {
+            crate::shutdown::register(processes);
+        }
         Some(session)
     });
 }
@@ -400,8 +408,7 @@ fn processes_loop() {
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
     let mut last: HashMap<String, (u64, Instant)> = HashMap::new();
     let mut header = false;
-    loop {
-        std::thread::sleep(PROCESSES_EVERY);
+    while crate::shutdown::sleep(PROCESSES_EVERY) {
         if !active() {
             continue;
         }
@@ -999,14 +1006,16 @@ impl Sampler {
                 .unwrap_or_default();
             let note = format!("{}\nelapsed {:.1} s, {}\nstep: {}\n", c.label, elapsed(), wall_clock(), current_step());
             let files = folder.clone();
-            std::thread::Builder::new()
+            let spawned = std::thread::Builder::new()
                 .name("fbw-diag-capture".into())
                 .spawn(move || {
                     let _ = std::fs::write(files.join("note.txt"), note);
                     let _ = std::fs::write(files.join("datarefs.txt"), datarefs);
                     let _ = std::fs::write(files.join("variables.txt"), vars);
-                })
-                .ok();
+                });
+            if let Ok(handle) = spawned {
+                crate::shutdown::register(handle);
+            }
             dump_screens_into(folder.join("screens"));
             if let Some(file) = &c.from_file {
                 let _ = std::fs::copy(file, folder.join(file.file_name().unwrap_or_default()));
@@ -1253,7 +1262,7 @@ fn dump_changed_screens() {
     let Some(dir) = dir() else { return };
     let shots = crate::display::snapshot_screens();
     let target = dir.join("screens").join(format!("auto_{:05.0}s", elapsed()));
-    std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name("fbw-diag-auto-screens".into())
         .spawn(move || {
             let Ok(mut last) = LAST.lock() else { return };
@@ -1270,8 +1279,10 @@ fn dump_changed_screens() {
             if !changed.is_empty() {
                 write_pngs(&target, changed);
             }
-        })
-        .ok();
+        });
+    if let Ok(handle) = spawned {
+        crate::shutdown::register(handle);
+    }
 }
 
 #[cfg(not(feature = "js"))]
@@ -1308,7 +1319,9 @@ pub(crate) fn write_png_rgba(_path: &Path, _width: u32, _height: u32, _rgba: &[u
 fn dump_screens_into(target: PathBuf) {
     crate::display::request_device_grabs(target.clone());
     let shots = crate::display::snapshot_screens();
-    std::thread::Builder::new().name("fbw-diag-screens".into()).spawn(move || write_pngs(&target, shots)).ok();
+    if let Ok(handle) = std::thread::Builder::new().name("fbw-diag-screens".into()).spawn(move || write_pngs(&target, shots)) {
+        crate::shutdown::register(handle);
+    }
 }
 
 #[cfg(not(feature = "js"))]
@@ -1379,12 +1392,16 @@ pub fn save_bundle(compress: bool) {
     }
 }
 
+/// Set by `finish`: the writer thread ends at its next quiet moment.
+static FINISHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn finish() {
     if active() {
         event("session", "X-Plane is unloading the plugin");
         save_bundle(true);
         std::thread::sleep(Duration::from_millis(300));
     }
+    FINISHED.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 unsafe extern "C" fn diag_command(_command: crate::xp::CommandRef, phase: std::ffi::c_int, refcon: *mut c_void) -> std::ffi::c_int {

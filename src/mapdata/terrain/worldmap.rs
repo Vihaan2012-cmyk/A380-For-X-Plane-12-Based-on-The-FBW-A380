@@ -77,7 +77,7 @@ impl Loader {
         let loader = Arc::new(Self { queue: Mutex::new(LoaderQueue::default()), wake: Condvar::new() });
         for n in 0..threads {
             let (loader, provider) = (loader.clone(), provider.clone());
-            let _ = std::thread::Builder::new().name(format!("fbw-terrain-tiles-{n}")).spawn(move || loop {
+            let spawned = std::thread::Builder::new().name(format!("fbw-terrain-tiles-{n}")).spawn(move || loop {
                 let cell = {
                     let mut q = loader.queue.lock().unwrap_or_else(|e| e.into_inner());
                     loop {
@@ -97,6 +97,11 @@ impl Loader {
                 q.busy.remove(&cell);
                 q.done.push((cell, result));
             });
+            // Stopped with the map (`Drop for MapHandler`), joined before the
+            // DLL unloads (issue #87).
+            if let Ok(handle) = spawned {
+                crate::shutdown::register(handle);
+            }
         }
         loader
     }

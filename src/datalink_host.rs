@@ -484,10 +484,11 @@ pub fn spawn_worker() {
     static STARTED: OnceLock<()> = OnceLock::new();
     STARTED.get_or_init(|| {
         install_navdata_lookup();
-        let _ = std::thread::Builder::new().name("fbw-datalink".into()).spawn(|| {
+        let spawned = std::thread::Builder::new().name("fbw-datalink".into()).spawn(|| {
             let mut worker = Worker::new();
             let mut creds = (credentials(), Instant::now());
-            loop {
+            // Waits WORKER_PERIOD at most between checks (issue #87).
+            while !crate::shutdown::stopping() {
                 let Some((snap, inputs)) = wait_for_work(WORKER_PERIOD) else { continue };
                 if creds.1.elapsed() >= CREDENTIALS_REFRESH {
                     creds = (credentials(), Instant::now());
@@ -502,6 +503,9 @@ pub fn spawn_worker() {
                 }
             }
         });
+        if let Ok(handle) = spawned {
+            crate::shutdown::register(handle);
+        }
     });
 }
 

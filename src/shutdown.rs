@@ -31,9 +31,12 @@ pub fn reset() {
     STOPPING.store(false, Ordering::Relaxed);
 }
 
-/// Hands a thread over to be joined by `join_all`.
+/// Hands a thread over to be joined by `join_all`. The finished ones are
+/// let go on the way: short-lived threads (a download, a file write) are
+/// registered all flight long, and each handle holds an OS thread handle.
 pub fn register(handle: JoinHandle<()>) {
     if let Ok(mut t) = THREADS.lock() {
+        t.retain(|h| !h.is_finished());
         t.push(handle);
     }
 }
@@ -53,18 +56,30 @@ pub fn sleep(total: Duration) -> bool {
 /// From `XPluginDisable`, at the end: waits out the registered threads,
 /// then gives up on whatever is still running rather than block the quit.
 pub fn join_all(budget: Duration) {
-    let Ok(mut threads) = THREADS.lock() else { return };
     let until = Instant::now() + budget;
     let mut left = Vec::new();
-    for handle in threads.drain(..) {
-        while !handle.is_finished() && Instant::now() < until {
-            std::thread::sleep(SLICE);
+    // The list is taken out before waiting: a thread that registers another
+    // one while it is being waited for (a request it starts) must not block
+    // on the lock until the budget is spent. What it registered is waited
+    // for in the next round.
+    loop {
+        let threads = match THREADS.lock() {
+            Ok(mut t) => std::mem::take(&mut *t),
+            Err(_) => break,
+        };
+        if threads.is_empty() {
+            break;
         }
-        if handle.is_finished() {
-            let _ = handle.join();
-        } else {
-            left.push(handle.thread().name().unwrap_or("unnamed").to_string());
-            drop(handle);
+        for handle in threads {
+            while !handle.is_finished() && Instant::now() < until {
+                std::thread::sleep(SLICE);
+            }
+            if handle.is_finished() {
+                let _ = handle.join();
+            } else {
+                left.push(handle.thread().name().unwrap_or("unnamed").to_string());
+                drop(handle);
+            }
         }
     }
     if !left.is_empty() {

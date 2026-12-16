@@ -74,7 +74,7 @@ fn ofp_download(what: &str) -> Option<std::sync::mpsc::Receiver<Result<String, S
     let (tx, rx) = std::sync::mpsc::channel();
     let url = format!("https://www.simbrief.com/api/xml.fetcher.php?userid={user}&json=1");
     let saved_ofp = if offline() { std::env::var("FBW_OFFLINE_OFP").ok() } else { None };
-    std::thread::Builder::new()
+    let started = std::thread::Builder::new()
         .name("fbw-cpny-ofp".into())
         .spawn(move || {
             let r = match saved_ofp {
@@ -88,6 +88,7 @@ fn ofp_download(what: &str) -> Option<std::sync::mpsc::Receiver<Result<String, S
             let _ = tx.send(r);
         })
         .ok()?;
+    crate::shutdown::register(started);
     Some(rx)
 }
 
@@ -149,8 +150,9 @@ fn cpny_request(plan: usize) -> Vec<(String, f64)> {
         };
         let _ = tx.send(r);
     });
-    if started.is_err() {
-        return Vec::new();
+    match started {
+        Ok(handle) => crate::shutdown::register(handle),
+        Err(_) => return Vec::new(),
     }
     if let Ok(mut c) = CPNY.lock() {
         *c = Some(Cpny { plan, download: Some(rx) });

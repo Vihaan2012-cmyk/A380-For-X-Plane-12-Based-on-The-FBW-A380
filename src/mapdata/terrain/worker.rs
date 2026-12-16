@@ -522,10 +522,12 @@ impl TerrainWorker {
         }
     }
 
-    /// The thread's loop, until every sender is gone.
+    /// The thread's loop, until every sender is gone or the plugin is
+    /// disabled (issue #87): its map goes with it, which stops the tile
+    /// loaders (`Drop for MapHandler`).
     pub fn run(mut self, messages: Receiver<Message>) {
-        loop {
-            let wait = self.next_deadline().map_or(Duration::from_millis(250), |d| Duration::from_secs_f64(((d - self.now()) / 1000.).max(0.)));
+        while !crate::shutdown::stopping() {
+            let wait = self.next_deadline().map_or(Duration::from_millis(250), |d| Duration::from_secs_f64(((d - self.now()) / 1000.).max(0.))).min(Duration::from_millis(250));
             match messages.recv_timeout(wait) {
                 Ok(message) => self.handle(message),
                 Err(RecvTimeoutError::Timeout) => {}
@@ -551,9 +553,12 @@ pub fn spawn(provider: Arc<dyn TileProvider>, loader_threads: usize) -> (Sender<
     let (tx, rx) = std::sync::mpsc::channel();
     let shared = Arc::new(Mutex::new(Shared::default()));
     let for_thread = shared.clone();
-    let _ = std::thread::Builder::new().name("fbw-terrain".into()).spawn(move || {
+    let spawned = std::thread::Builder::new().name("fbw-terrain".into()).spawn(move || {
         TerrainWorker::new(provider, loader_threads, for_thread).run(rx);
     });
+    if let Ok(handle) = spawned {
+        crate::shutdown::register(handle);
+    }
     (tx, shared)
 }
 

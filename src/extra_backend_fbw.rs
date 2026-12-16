@@ -259,15 +259,22 @@ impl FlyByWireGlue {
         vars.write(&ids.max_rate, 4.);
         let loading = load_runways.then(|| {
             let (tx, rx) = channel();
-            let _ = std::thread::Builder::new().name("fbw-runways".into()).spawn(move || {
+            let spawned = std::thread::Builder::new().name("fbw-runways".into()).spawn(move || {
                 let mut runways = Runways::default();
                 for f in apt_dat_files() {
+                    // A quit while the scenery is still being read (issue #87).
+                    if crate::shutdown::stopping() {
+                        return;
+                    }
                     if let Err(e) = runways.read(&f) {
                         crate::log(&format!("runways: {}: {e}", f.display()));
                     }
                 }
                 let _ = tx.send(runways);
             });
+            if let Ok(handle) = spawned {
+                crate::shutdown::register(handle);
+            }
             rx
         });
         Self { ids, runways: None, loading, low_performance_timer: 0, target_rate: None, last_rate: 1. }
