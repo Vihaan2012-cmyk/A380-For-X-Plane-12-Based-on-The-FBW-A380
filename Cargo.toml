@@ -18,6 +18,10 @@ name = "fbw_a380_systems"
 a380_systems = { path = "fbw/xplane/fbw-a380x/src/wasm/systems/a380_systems" }
 systems = { path = "fbw/xplane/fbw-common/src/wasm/systems/systems" }
 uom = "0.37.0"
+# The allocator, for every thread in both the plugin and the systems process:
+# Windows' process heap serialises them all on one lock.
+# local_dynamic_tls is what lets X-Plane dlopen the Linux and macOS builds.
+mimalloc = { version = "0.1.52", default-features = false, features = ["local_dynamic_tls"] }
 # The failure sets FlyByWire's systems take (src/remote).
 rustc-hash = "2.1.1"
 # The JavaScript and TypeScript engine (feature "js").

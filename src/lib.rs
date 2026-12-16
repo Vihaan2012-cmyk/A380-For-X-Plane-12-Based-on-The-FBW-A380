@@ -19,6 +19,10 @@ use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::time::Duration;
 
+/// Per-thread heaps, so the sound, scenery and screen threads stop queueing behind the flight loop on the one process heap lock.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use a380_systems::A380;
 use systems::simulation::{
     Simulation, SimulatorReaderWriter, StartState, VariableIdentifier, VariableRegistry,
