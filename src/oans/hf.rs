@@ -93,9 +93,13 @@ fn download(target: PathBuf, fetch: Box<dyn FnOnce() -> Option<String> + Send>, 
             }
         }
     });
-    if spawned.is_err() {
-        map.insert(target, State::Failed(Instant::now()));
-        return Fetch::Missing;
+    match spawned {
+        // Waited for before the DLL unloads (issue #87).
+        Ok(handle) => crate::shutdown::register(handle),
+        Err(_) => {
+            map.insert(target, State::Failed(Instant::now()));
+            return Fetch::Missing;
+        }
     }
     Fetch::Pending
 }

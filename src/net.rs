@@ -87,8 +87,12 @@ pub fn poll_job(key: &str, job: impl FnOnce() -> Response + Send + 'static) -> O
                     map.insert(done_key, State::Done(result));
                 }
             });
-            if spawned.is_err() {
-                map.remove(key);
+            match spawned {
+                // Waited for before the DLL unloads (issue #87).
+                Ok(handle) => crate::shutdown::register(handle),
+                Err(_) => {
+                    map.remove(key);
+                }
             }
             None
         }

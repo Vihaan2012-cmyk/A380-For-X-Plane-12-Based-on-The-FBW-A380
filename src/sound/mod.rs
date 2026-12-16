@@ -148,9 +148,13 @@ fn load(sound_dir: &Path) -> Result<Loaded, String> {
 /// packages, ~1500 media items) and must not stall the flight loop.
 fn spawn_loader(sound_dir: PathBuf) -> Receiver<Result<Loaded, String>> {
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
+    // Joined before the DLL unloads (issue #87). Not started: the sender is
+    // dropped and the plugin sees a loader that stopped (no sounds).
+    if let Ok(handle) = std::thread::Builder::new().name("fbw-sound-load".into()).spawn(move || {
         let _ = tx.send(load(&sound_dir));
-    });
+    }) {
+        crate::shutdown::register(handle);
+    }
     rx
 }
 
@@ -875,7 +879,11 @@ impl Sound {
             let cache = cache.clone();
             let decode_pending = decode_pending.clone();
             let decode_errors = decode_errors.clone();
-            std::thread::spawn(move || decode_worker(package, cache, decode_pending, decode_errors, decode_rx));
+            // Ends once the Plugin, which holds `decode_tx`, is dropped in
+            // `XPluginDisable`; joined there (issue #87).
+            if let Ok(handle) = std::thread::Builder::new().name("fbw-sound-decode".into()).spawn(move || decode_worker(package, cache, decode_pending, decode_errors, decode_rx)) {
+                crate::shutdown::register(handle);
+            }
         }
         crate::log(&format!(
             "sound: {} banks, {} sound.xml triggers ({} with RTPCs), {} avionic sounds, {} animation sounds ({} wired from sound_triggers.txt), main package {}",

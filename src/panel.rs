@@ -34,17 +34,21 @@ pub fn start(port: u16) -> std::io::Result<u16> {
     listener.set_nonblocking(true)?;
     let port = listener.local_addr()?.port();
     RUNNING.store(true, Ordering::Relaxed);
-    std::thread::Builder::new()
+    // Stopped by `stop` and joined before the DLL unloads (issue #87).
+    let server = std::thread::Builder::new()
         .name("fbw-panel".into())
         .spawn(move || {
             while RUNNING.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        let _ = std::thread::Builder::new().name("fbw-panel-request".into()).spawn(move || {
+                        let request = std::thread::Builder::new().name("fbw-panel-request".into()).spawn(move || {
                             #[cfg(test)]
                             let _serial = crate::failures::tests::serial();
                             let _ = serve(stream);
                         });
+                        if let Ok(request) = request {
+                            crate::shutdown::register(request);
+                        }
                     }
                     // Nothing waiting: idle rather than spin.
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -54,6 +58,7 @@ pub fn start(port: u16) -> std::io::Result<u16> {
                 }
             }
         })?;
+    crate::shutdown::register(server);
     Ok(port)
 }
 

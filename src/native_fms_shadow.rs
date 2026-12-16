@@ -115,8 +115,11 @@ fn start_navdb() {
             Err(e) => crate::log(&format!("native fms: navigation database not loaded: {e}")),
         }
     });
-    if let Err(e) = spawned {
-        crate::log(&format!("native fms: navigation database thread: {e}"));
+    match spawned {
+        // Waited for before the DLL unloads (issue #87); it waits in turn
+        // for "navdata-index" (`FmsNavDb::new`, `wait_ready`).
+        Ok(handle) => crate::shutdown::register(handle),
+        Err(e) => crate::log(&format!("native fms: navigation database thread: {e}")),
     }
 }
 

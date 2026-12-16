@@ -134,7 +134,10 @@ fn update() {
 pub fn start() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
-        let _ = std::thread::Builder::new().name("fbw-procedure-pack".into()).spawn(update);
+        // Joined before the DLL unloads (`shutdown::join_all`, issue #87).
+        if let Ok(thread) = std::thread::Builder::new().name("fbw-procedure-pack".into()).spawn(update) {
+            crate::shutdown::register(thread);
+        }
     });
 }
 

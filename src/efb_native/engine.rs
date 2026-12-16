@@ -24,13 +24,20 @@ impl StyleWorker {
     fn spawn() -> Option<StyleWorker> {
         let (work, rx) = std::sync::mpsc::channel::<(u64, Node, String)>();
         let (tx, done) = std::sync::mpsc::channel();
-        std::thread::Builder::new()
+        let started = std::thread::Builder::new()
             .name("fbw-efb-style".into())
             .spawn(move || {
                 let styler = Styler::new(&[]);
                 // One line a minute: the loadsheet tab restyled slowly every 2 s and logged each time.
                 let (mut slow, mut logged_at) = (0u32, None::<std::time::Instant>);
-                while let Ok(mut job) = rx.recv() {
+                // Its sender lives in a thread_local (`host::HOST`), dropped only by
+                // the TLS destructors during the unload: it stops on its own (issue #87).
+                loop {
+                    let mut job = match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                        Ok(job) => job,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !crate::shutdown::stopping() => continue,
+                        Err(_) => return,
+                    };
                     while let Ok(newer) = rx.try_recv() {
                         job = newer;
                     }
@@ -51,6 +58,7 @@ impl StyleWorker {
                 }
             })
             .ok()?;
+        crate::shutdown::register(started);
         Some(StyleWorker { work, done })
     }
 }
@@ -1950,7 +1958,8 @@ impl<B: Backend> Efb<B> {
             };
             let _ = tx.send(json!({ "icao": icao, "data": v }));
         };
-        if std::thread::Builder::new().name("fbw-efb-charts".into()).spawn(job).is_ok() {
+        if let Ok(handle) = std::thread::Builder::new().name("fbw-efb-charts".into()).spawn(job) {
+            crate::shutdown::register(handle);
             self.charts_rx = Some(rx);
         }
     }
@@ -1984,7 +1993,8 @@ impl<B: Backend> Efb<B> {
             let (dir, _) = super::chart::cache();
             let _ = tx.send(super::chart::fetch_cached(&url).and_then(|b| super::chart::sheet(&b, page, dark, &dir)));
         };
-        if std::thread::Builder::new().name("fbw-efb-chart".into()).spawn(job).is_ok() {
+        if let Ok(handle) = std::thread::Builder::new().name("fbw-efb-chart".into()).spawn(job) {
+            crate::shutdown::register(handle);
             self.chart_job = Some((key, rx));
             self.dirty = true;
         }
@@ -2627,7 +2637,8 @@ impl<B: Backend> Efb<B> {
         };
         let query = format!("lat={lat}&lon={lon}&source={}", self.atc_network().to_ascii_lowercase());
         let (tx, rx) = std::sync::mpsc::channel();
-        if std::thread::Builder::new().name("fbw-efb-atc".into()).spawn(move || drop(tx.send(crate::atc_online::answer(&query)))).is_ok() {
+        if let Ok(handle) = std::thread::Builder::new().name("fbw-efb-atc".into()).spawn(move || drop(tx.send(crate::atc_online::answer(&query)))) {
+            crate::shutdown::register(handle);
             self.atc_rx = Some(rx);
             self.dirty = true;
         }

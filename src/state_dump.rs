@@ -76,8 +76,11 @@ impl StateDump {
                 }
             }
         });
-        if spawned.is_err() {
-            return off;
+        // Ends once the Plugin, which holds `sender`, is dropped in
+        // `XPluginDisable`; joined there (issue #87).
+        match spawned {
+            Ok(handle) => crate::shutdown::register(handle),
+            Err(_) => return off,
         }
         crate::log(&format!(
             "state dump: every variable every N frames (xphfbw.stateDumpFrames, default {DEFAULT_EVERY_TICKS}) under {}", root().display()

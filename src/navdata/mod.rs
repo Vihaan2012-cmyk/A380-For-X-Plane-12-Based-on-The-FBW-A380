@@ -134,7 +134,6 @@ struct Job {
 struct Worker {
     jobs: Sender<Job>,
     done: Receiver<(u32, u32, Arc<str>)>,
-    _thread: JoinHandle<()>,
 }
 
 pub struct NavData {
@@ -644,7 +643,10 @@ impl NavData {
                 .name("navdata-airports".into())
                 .spawn(move || airport_worker(db, job_rx, done_tx))
                 .expect("navdata: could not start the airport worker");
-            Worker { jobs, done, _thread: thread }
+            // Its sender may live in a thread_local (js_bridge's providers),
+            // dropped only during the unload: it stops on its own (issue #87).
+            crate::shutdown::register(thread);
+            Worker { jobs, done }
         });
         if worker.jobs.send(Job { index, flags, magvar }).is_ok() {
             self.queued.insert(key, if send { vec![self.caller] } else { Vec::new() });
@@ -735,7 +737,12 @@ fn build_airport(db: &Db, index: u32, flags: u32, magvar: f64, parsed: Option<&c
 /// Builds airport facilities off the calling thread.
 fn airport_worker(db: Arc<Db>, jobs: Receiver<Job>, done: Sender<(u32, u32, Arc<str>)>) {
     let mut cache = VecDeque::new();
-    for job in jobs {
+    loop {
+        let job = match jobs.recv_timeout(std::time::Duration::from_millis(200)) {
+            Ok(job) => job,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !crate::shutdown::stopping() => continue,
+            Err(_) => return,
+        };
         let parsed = cached_cifp(&db, &mut cache, job.index);
         let json = build_airport(&db, job.index, job.flags, job.magvar, parsed.as_deref());
         if done.send((job.index, job.flags, json.into())).is_err() {

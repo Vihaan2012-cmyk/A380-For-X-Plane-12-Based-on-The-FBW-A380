@@ -1141,13 +1141,15 @@ impl Displays {
                 log(&format!("display: {} device viewport {w}x{h} at ({}, {}), made {dw}x{dh}", def.id, target.viewport[0], target.viewport[1]));
                 rgba.chunks_exact_mut(4).for_each(|p| p[3] = 255);
                 let path = dir.join(format!("DEVICE_{}_{w}x{h}.png", def.id));
-                std::thread::Builder::new()
+                let spawned = std::thread::Builder::new()
                     .name("fbw-device-grab".into())
                     .spawn(move || {
                         let _ = std::fs::create_dir_all(&dir);
                         crate::diag::write_png_rgba(&path, w, h, &rgba);
-                    })
-                    .ok();
+                    });
+                if let Ok(handle) = spawned {
+                    crate::shutdown::register(handle);
+                }
             }
             Err(e) => log(&format!("display: {} device readback failed: {e}", def.id)),
         }
