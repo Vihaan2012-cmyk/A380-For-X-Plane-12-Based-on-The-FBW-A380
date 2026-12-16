@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "a380/gpu.h"
 #include "a380/env.h"
 #include "a380/raster.h"
@@ -156,7 +157,7 @@ static sk_sp<const GrGLInterface> quiet_interface() {
     return copy;
 }
 
-static GrDirectContext* gpu_context() {
+static GrDirectContext* gpu_context_raw() {
     thread_local sk_sp<GrDirectContext>& ctx = *new sk_sp<GrDirectContext>;
     thread_local bool tried = false;
     if (tried) return ctx.get();
@@ -207,7 +208,28 @@ static GrDirectContext* gpu_context() {
     return ctx.get();
 #endif
 }
+static GrDirectContext* gpu_context() {
+    GrDirectContext* c = gpu_context_raw();
+    thread_local bool capped = false;
+    if (c && !capped) {
+        capped = true;
+        const char* mb = a380::getenv_cached("A380_GPU_CACHE_MB");
+        c->setResourceCacheLimit((size_t)(mb ? std::max(8, std::atoi(mb)) : 96) << 20);
+    }
+    return c;
+}
 #endif
+
+size_t gpu_cache_bytes() {
+#ifdef A380_GPU
+    size_t bytes = 0;
+    if (GrDirectContext* c = gpu_context()) c->getResourceCacheUsage(nullptr, &bytes);
+    return bytes;
+#else
+    return 0;
+#endif
+}
+
 
 int gpu_share(int n) {
 #if defined(A380_GPU) && defined(_WIN32)

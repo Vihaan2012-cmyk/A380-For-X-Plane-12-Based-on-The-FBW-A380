@@ -13,6 +13,8 @@ sk_sp<SkSurface> make_surface(const SkImageInfo& info, const SkSurfaceProps* pro
 
 bool gpu_available();
 
+size_t gpu_cache_bytes();
+
 void flush_surface(SkSurface* surface, bool wait_for_gpu);
 
 int gpu_share(int n);

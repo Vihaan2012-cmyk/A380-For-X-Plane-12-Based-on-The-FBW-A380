@@ -35,7 +35,7 @@ struct a380d_display {
     std::thread::id owner = std::this_thread::get_id();
     std::unique_ptr<a380::Display> display;
     sk_sp<SkSurface> surface;
-    sk_sp<SkSurface> ring[3];
+    sk_sp<SkSurface> ring[2];
     sk_sp<SkSurface> host;
     void* host_gl = nullptr;
     unsigned host_texture = 0;
@@ -413,7 +413,7 @@ int a380d_draw_layers_gpu(a380d_display* const* displays, const a380d_inputs* co
             base->ring_w = w;
             base->ring_h = h;
         }
-        base->ring_at = (base->ring_at + 1) % 3;
+        base->ring_at = (base->ring_at + 1) % 2;
         sk_sp<SkSurface>& surface = base->ring[base->ring_at];
         if (!surface) {
             SkImageInfo info = SkImageInfo::Make(w, h, kRGBA_8888_SkColorType, kPremul_SkAlphaType);
@@ -435,7 +435,7 @@ int a380d_draw_layers_gpu(a380d_display* const* displays, const a380d_inputs* co
             int count = 0;
             if (base->gpu_watch.report(&ms, &count)) {
                 char line[160];
-                std::snprintf(line, sizeof line, "gpu %s: %.3f ms per draw over %d draws", base->id.c_str(), ms, count);
+                std::snprintf(line, sizeof line, "gpu %s: %.3f ms per draw over %d draws, GPU cache %.1f MB", base->id.c_str(), ms, count, a380::gpu_cache_bytes() / 1048576.0);
                 a380::profile_emit(line);
             }
         }
