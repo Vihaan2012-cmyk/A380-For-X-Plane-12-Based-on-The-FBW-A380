@@ -576,7 +576,8 @@ fn the_irs_page_reads_the_three_inertial_references() {
     assert_eq!(p.show_data_for, 1);
     assert_eq!(p.ground_speed, "412.3");
     assert_eq!(p.magnetic_variation, "2.5");
-    assert_eq!(p.magnetic_variation_unit, "\u{b0}W");
+    // True 095.5, magnetic 093.0: 2.5 degrees EAST.
+    assert_eq!(p.magnetic_variation_unit, "\u{b0}E");
     assert_eq!(p.data_position, p.gpirs_position);
 
     m.act(&src, "c|btn:IRS3");
