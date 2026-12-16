@@ -1,0 +1,97 @@
+# Builds liba380_displays-linux-x64.so, the screen library the Linux plugin links against.
+# Without this it was the only one built by hand, so it sat unchanged on three releases
+# while the Windows and macOS ones moved on.
+name: Linux native displays
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to attach the library to (empty: artifact only)"
+        required: false
+  release:
+    types: [published]
+  # Vihaan's repo only (see the job's if): merging screens changes into main rebuilds the
+  # library and puts it on the latest release, the one the plugin workflow downloads.
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/linux-displays.yml"
+      - "a380-displays/**"
+
+permissions:
+  contents: write
+
+env:
+  SKIA_BRANCH: chrome/m152
+
+jobs:
+  so:
+    # forks skip push runs, so pushing to a fork never builds Skia
+    if: github.event_name != 'push' || github.repository == 'Vihaan2012-cmyk/A380-For-X-Plane-12-Based-on-The-FBW-A380'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      # EGL and GLESv2 are linked by the A380_GPU build; args.linux.gn asks Skia for
+      # Ganesh GL, unlike the macOS library, which is CPU only.
+      - name: Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build clang libegl-dev libgles-dev
+
+      - name: Skia source
+        run: |
+          git clone --depth 1 --branch "$SKIA_BRANCH" https://skia.googlesource.com/skia.git "$RUNNER_TEMP/skia"
+          echo "SKIA=$RUNNER_TEMP/skia" >> "$GITHUB_ENV"
+          echo "SKIA_REV=$(git -C "$RUNNER_TEMP/skia" rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - name: Cache Skia build
+        id: skia-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.SKIA }}/out/linux-x64
+          key: skia-linux-${{ env.SKIA_REV }}-${{ hashFiles('a380-displays/tools/skia/args.linux.gn') }}
+
+      - name: Build Skia
+        if: steps.skia-cache.outputs.cache-hit != 'true'
+        working-directory: ${{ env.SKIA }}
+        run: |
+          python3 tools/git-sync-deps
+          python3 bin/fetch-gn
+          mkdir -p out/linux-x64
+          cp "$GITHUB_WORKSPACE/a380-displays/tools/skia/args.linux.gn" out/linux-x64/args.gn
+          bin/gn gen out/linux-x64
+          ninja -C out/linux-x64 skia
+
+      - name: Build library
+        run: |
+          # the build folder must be outside the source tree
+          cmake -S a380-displays -B "$RUNNER_TEMP/build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DA380_GPU=ON \
+            -DA380_SKIA_ROOT="$SKIA" -DA380_SKIA_LIB_DIR_LINUX="$SKIA/out/linux-x64"
+          cmake --build "$RUNNER_TEMP/build" --target a380_displays
+          cp "$RUNNER_TEMP/build/liba380_displays.so" liba380_displays-linux-x64.so
+
+      - name: Check library
+        run: |
+          file liba380_displays-linux-x64.so
+          nm -D --defined-only liba380_displays-linux-x64.so | grep -q " a380d_gpu_init$"
+          # the version script should keep Skia and the C++ runtime to itself
+          test "$(nm -D --defined-only liba380_displays-linux-x64.so | grep -c ' _Z')" -eq 0
+          python3 -c 'import ctypes; ctypes.CDLL("./liba380_displays-linux-x64.so").a380d_gpu_init; print("dlopen ok")'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: liba380_displays-linux-x64
+          path: liba380_displays-linux-x64.so
+
+      - name: Attach to release
+        if: github.event_name != 'workflow_dispatch' || inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
+        run: |
+          # a push to main goes on the latest release, the one the plugin workflow downloads from
+          [ -n "$TAG" ] || TAG=$(gh release view --json tagName -q .tagName)
+          gh release upload "$TAG" liba380_displays-linux-x64.so --clobber
