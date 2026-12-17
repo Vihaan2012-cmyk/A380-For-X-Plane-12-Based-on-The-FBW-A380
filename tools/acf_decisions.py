@@ -206,6 +206,7 @@ OWNED = [
     ('acf/_o2_bottle_liter', 'the plugin runs the oxygen'),
     ('acf/_bleed_', 'the plugin runs the bleed'),
     ('acf/_tank_psi/', 'the plugin runs the fuel pumps'),
+    ('acf/_tank_role/', 'the plugin runs its own fuel network (src/fuel.rs, src/fuel_transfer.rs); X-Plane never moves this fuel'),
     ('acf/_dump_altitude', 'the plugin runs the jettison'),
     ('acf/_tat_probes/', 'the plugin runs the air data'),
     ('acf/_fadec_', 'the plugin is the FADEC'),
