@@ -1111,8 +1111,17 @@ void draw_control_panel(SkCanvas& c, const json& panel) {
                 panel_text(c, "BTV STOP DISTANCE", fbw, 20.f, kWhite, 466.75f, 200, 2);
                 rect(476.75f, 176, 120, 37, border);
                 rect(478.75f, 178, 116, 33, SK_ColorBLACK);
+                // While the crew is typing, the box shows what they have typed.
+                auto en = md.find("stoppingDistanceEntry");
+                bool typing = en != md.end() && en->is_string();
                 auto it = md.find("reqStoppingDistance");
-                std::string sd = it != md.end() && it->is_number() ? std::to_string((int)std::lround(it->get<double>())) : "----";
+                std::string sd = typing ? en->get<std::string>()
+                                        : it != md.end() && it->is_number() ? std::to_string((int)std::lround(it->get<double>()))
+                                                                            : "----";
+                if (typing) {
+                    rect(478.75f, 178, 116, 33, SkColorSetRGB(0x2a, 0x2a, 0x2a));
+                    sd += "\xe2\x96\x88";
+                }
                 panel_text(c, sd, fbw, 27.f, cyan, 580.f, 204, 2);
                 panel_text(c, "M", fbw, 20.f, unit_blue, 582.f, 204, 0);
             } else {

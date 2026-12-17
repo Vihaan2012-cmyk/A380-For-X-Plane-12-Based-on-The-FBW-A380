@@ -180,3 +180,46 @@ fn performance_mode_hides_after_sixty_seconds() {
     cp.on_real_time(&db, t, 1.0, 0.0, false);
     assert_eq!(topics(&cp, "oans_performance_mode_hide").last().unwrap(), &json!({"side": "L", "hide": false}));
 }
+
+/// The BTV STOP DISTANCE box of the fallback panel. FlyByWire types into it
+/// through an InputField; the C++ panel had no way to enter anything, so the
+/// value could only ever be the computed one (#119).
+#[test]
+fn typing_into_the_btv_stop_distance_box_files_a_manual_distance() {
+    let mut cp = ControlPanel::new("L");
+    assert!(!cp.key_stopping_distance('1'), "keys are ignored until the box is tapped");
+
+    cp.focus_stopping_distance();
+    for ch in "1250".chars() {
+        assert!(cp.key_stopping_distance(ch));
+    }
+    assert_eq!(cp.stopping_distance_entry.as_deref(), Some("1250"));
+    assert!(cp.key_stopping_distance('\u{8}'), "backspace");
+    assert_eq!(cp.stopping_distance_entry.as_deref(), Some("125"));
+
+    assert!(cp.key_stopping_distance('\r'));
+    assert_eq!(cp.stopping_distance_entry, None, "the box gives the keyboard back");
+    assert_eq!(topics(&cp, "oansManualStoppingDistance").last().unwrap(), &json!(125.0));
+
+    // Over FlyByWire's 4000 m limit: refused, and nothing is filed.
+    let before = topics(&cp, "oansManualStoppingDistance").len();
+    cp.focus_stopping_distance();
+    for ch in "9999".chars() {
+        cp.key_stopping_distance(ch);
+    }
+    cp.key_stopping_distance('\r');
+    assert_eq!(topics(&cp, "oansManualStoppingDistance").len(), before, "4000 m is the most it takes");
+
+    // An empty entry clears it back to the computed distance.
+    cp.focus_stopping_distance();
+    cp.key_stopping_distance('\r');
+    assert_eq!(topics(&cp, "oansManualStoppingDistance").last().unwrap(), &json!(null));
+
+    // ESC gives up without filing anything.
+    let before = topics(&cp, "oansManualStoppingDistance").len();
+    cp.focus_stopping_distance();
+    cp.key_stopping_distance('7');
+    assert!(cp.key_stopping_distance('\u{1b}'));
+    assert_eq!(cp.stopping_distance_entry, None);
+    assert_eq!(topics(&cp, "oansManualStoppingDistance").len(), before);
+}

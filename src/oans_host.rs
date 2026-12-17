@@ -501,6 +501,10 @@ impl OansHost {
         if let Some(exit) = action.strip_prefix("PICKEXIT_") {
             return self.pick_btv_exit(i, exit);
         }
+        if action == "STOPDIST" {
+            self.sides[i].cp.focus_stopping_distance();
+            return true;
+        }
         let src = self.cache.clone();
         let s = &mut self.sides[i];
         let num = |p: &str| action.strip_prefix(p).and_then(|n| n.parse::<usize>().ok());
@@ -592,6 +596,10 @@ impl OansHost {
                     hits.push(json!({"r": [391.0, y(52.0), 171.5, 44.0], "ev": ev("FLAG")}));
                     hits.push(json!({"r": [326.75, y(106.0), 300.0, 44.0], "ev": ev("CENTER")}));
                 }
+                // The BTV STOP DISTANCE box, drawn only on the fallback panel (nd/oans.cpp).
+                if !cp.oans_available() && !cp.fms_landing_runway_not_selected_in_fallback() {
+                    hits.push(json!({"r": [476.75, y(176.0), 120.0, 37.0], "ev": ev("STOPDIST")}));
+                }
             } else if cp.active_tab_index == 1 {
                 hits.push(json!({"r": [21.33, y(52.0), 215.8, 44.0], "ev": ev("MENU_AIRPORT")}));
                 for k in 0..3 {
@@ -673,6 +681,7 @@ impl OansHost {
                 "fallback": !cp.oans_available(),
                 "selectLandingRunway": cp.fms_landing_runway_not_selected_in_fallback(),
                 "reqStoppingDistance": cp.req_stopping_distance(),
+                "stoppingDistanceEntry": cp.stopping_distance_entry.clone(),
             },
             "menu": menu,
             "markers": s.markers.crosses().iter().map(|m| json!({"k": "c", "p": m.position})).chain(s.markers.flags().iter().map(|m| json!({"k": "f", "p": m.position}))).collect::<Vec<_>>(),
@@ -872,6 +881,34 @@ pub mod live {
         bus: BusSink,
     }
 
+    /// The NDs' screens, in the order OansHost keeps its sides.
+    pub const SCREENS: [&str; 2] = ["SCREEN_DU_NDL", "SCREEN_DU_NDR"];
+    static KEYS: std::sync::Mutex<Vec<(usize, char)>> = std::sync::Mutex::new(Vec::new());
+
+    /// A key typed at an ND. Only taken while a field on the OANS control
+    /// panel has the keyboard, so the ND behaves as before otherwise.
+    pub fn key(screen: &str, ch: u32, vkey: u32) -> bool {
+        let Some(i) = SCREENS.iter().position(|s| *s == screen) else { return false };
+        if FOCUSED.load(std::sync::atomic::Ordering::Relaxed) & (1 << i) == 0 {
+            return false;
+        }
+        let c = match (char::from_u32(ch), vkey) {
+            (Some(c), _) if !c.is_control() || c == '\r' || c == '\u{8}' || c == '\u{1b}' => c,
+            (_, 8) => '\u{8}',
+            (_, 13) => '\r',
+            (_, 27) => '\u{1b}',
+            _ => return false,
+        };
+        let Ok(mut q) = KEYS.lock() else { return false };
+        q.push((i, c));
+        true
+    }
+
+    /// One bit a side: whether a field on that ND's panel has the keyboard.
+    /// `key` refuses everything while it is clear, so an ND behaves exactly as
+    /// it did unless the crew has tapped a field.
+    static FOCUSED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
     impl Default for Live {
         fn default() -> Self {
             let mut feed = LiveInputs::with_read_set(ReadSet::default());
@@ -918,6 +955,18 @@ pub mod live {
     impl Live {
         /// Call once per tick after `native_displays::input::apply`, only while the NDs are native.
         pub fn tick(&mut self, vars: &mut crate::Vars, delta_s: f64, sim_time_s: f64, h_events: &[String]) {
+            for (i, ch) in KEYS.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default() {
+                if let Some(side) = self.host.sides.get_mut(i) {
+                    side.cp.key_stopping_distance(ch);
+                }
+            }
+            let mut focused = 0u8;
+            for (i, side) in self.host.sides.iter().enumerate() {
+                if side.cp.stopping_distance_entry.is_some() {
+                    focused |= 1 << i;
+                }
+            }
+            FOCUSED.store(focused, std::sync::atomic::Ordering::Relaxed);
             self.feed.update(&mut NoVars, &mut self.bus, sim_time_s * 1000.0, 1.0);
             let mut io = Io { vars, bus: &self.bus.0, key: 0 };
             self.host.tick(&mut io, delta_s * 1000.0, sim_time_s * 1000.0, sim_time_s, h_events);

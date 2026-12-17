@@ -1676,6 +1676,10 @@ impl Displays {
             return true;
         }
         #[cfg(feature = "native-displays")]
+        if matches!(self.screens[screen].def.id, "SCREEN_DU_NDL" | "SCREEN_DU_NDR") && flags & 16 == 0 && crate::oans_host::live::key(self.screens[screen].def.id, ch, vkey) {
+            return true;
+        }
+        #[cfg(feature = "native-displays")]
         if crate::native_displays::input::key(self.screens[screen].def.id, if ch != 0 { ch } else { vkey }, flags & 7, flags & 16 == 0) == crate::native_displays::input::Route::Native {
             return true;
         }
@@ -2514,7 +2518,7 @@ pub fn start(xplm: &'static Xplm) {
             // Typed-into screens only (keyboard_callback's doc comment): the
             // MFD through the KCCU, and the two OITs, which are
             // keyboard-and-trackball terminals rather than touchscreens.
-            keyboard: HAS_KEYBOARD.contains(&def.id).then_some(keyboard_callback as xp::AvionicsKey),
+            keyboard: TAKES_KEYS.contains(&def.id).then_some(keyboard_callback as xp::AvionicsKey),
             brightness: Some(brightness_callback),
             device_id: id.as_ptr(),
             device_name: title.as_ptr(),
@@ -2891,6 +2895,13 @@ unsafe extern "C" fn brightness_callback(_rheo: f32, _ambient: f32, _bus: f32, _
 /// the lateral console rather than by touch (docs/oit.md). Every other
 /// screen is a display, not an input device.
 const HAS_KEYBOARD: &[&str] = &["SCREEN_DU_MFD", "SCREEN_OIT_LEFT", "SCREEN_OIT_RIGHT", "SCREEN_EFB"];
+
+/// The screens X-Plane offers keys to. The two NDs are here but not in
+/// [`HAS_KEYBOARD`]: the OANS control panel's BTV STOP DISTANCE field takes
+/// the keyboard when the crew taps it, and the OANS host refuses every key
+/// while no field has it, so an ND keeps its right-click gesture and its
+/// behaviour otherwise.
+const TAKES_KEYS: &[&str] = &["SCREEN_DU_MFD", "SCREEN_OIT_LEFT", "SCREEN_OIT_RIGHT", "SCREEN_EFB", "SCREEN_DU_NDL", "SCREEN_DU_NDR"];
 
 /// The KCCU types into the MFD — and the console keyboard into an OIT —
 /// through this: `XPLMAvionicsKeyboard_f`

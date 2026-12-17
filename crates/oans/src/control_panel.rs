@@ -196,6 +196,9 @@ pub struct ControlPanel {
     pub threshold_shift: Option<f64>,
     pub end_shift: Option<f64>,
     pub ldg_shift_panel_visible: bool,
+    /// BTV STOP DISTANCE being typed into, as `MfdFmsFpln`'s InputField: the
+    /// digits so far, or None when the field does not have the keyboard.
+    pub stopping_distance_entry: Option<String>,
 }
 
 fn truthy(s: &Option<String>) -> bool {
@@ -252,6 +255,7 @@ impl ControlPanel {
             threshold_shift: None,
             end_shift: None,
             ldg_shift_panel_visible: false,
+            stopping_distance_entry: None,
         };
         s.update_airport_search_data();
         s.on_selected_entity_index();
@@ -645,6 +649,40 @@ impl ControlPanel {
                 }
             }
         }
+    }
+
+    /// The crew tapped the BTV STOP DISTANCE box: it takes the keyboard, or
+    /// gives it back when it already had it.
+    pub fn focus_stopping_distance(&mut self) {
+        self.stopping_distance_entry = match self.stopping_distance_entry {
+            Some(_) => None,
+            None => Some(String::new()),
+        };
+    }
+
+    /// A key while the box has the keyboard. Returns whether it meant anything
+    /// here; ENTER files the distance (`oansManualStoppingDistance`), an empty
+    /// entry clears it back to the computed one, and ESC gives up.
+    pub fn key_stopping_distance(&mut self, ch: char) -> bool {
+        let Some(entry) = self.stopping_distance_entry.as_mut() else { return false };
+        match ch {
+            '0'..='9' if entry.len() < 5 => entry.push(ch),
+            '\u{8}' => {
+                entry.pop();
+            }
+            '\u{1b}' => self.stopping_distance_entry = None,
+            '\r' | '\n' => {
+                let typed = entry.clone();
+                self.stopping_distance_entry = None;
+                // FBW's LengthFormat for this field: 0 to 4000 m.
+                let metres = typed.parse::<f64>().ok().filter(|v| *v <= 4000.);
+                if typed.is_empty() || metres.is_some() {
+                    self.enter_manual_stopping_distance(metres);
+                }
+            }
+            _ => return false,
+        }
+        true
     }
 
     pub fn show_ldg_shift_panel(&mut self, show: bool) {
