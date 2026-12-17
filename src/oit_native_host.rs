@@ -30,6 +30,9 @@ use serde_json::{json, Value};
 
 pub const SCREENS: [&str; 2] = ["SCREEN_OIT_LEFT", "SCREEN_OIT_RIGHT"];
 pub const DOM_PREFIX: &str = "a380.oit.dom.";
+pub const SCROLL_PREFIX: &str = "a380.oit.scroll.";
+/// CSS pixels a wheel notch scrolls, as the EFB uses.
+pub const WHEEL_STEP_PX: f64 = 48.0;
 /// GENERIC: FlyByWire waits 0.25 + random(0.2) s.
 const BOOTUP_S: f64 = 0.35;
 /// GENERIC: rebuild cadence when nothing was touched.
@@ -804,6 +807,8 @@ pub struct Side {
     pub published: String,
     pub dirty: bool,
     since_build: f64,
+    /// How far each scrolling box is scrolled, by its id, for oitx.
+    pub scroll: BTreeMap<String, f64>,
 }
 
 fn dd(values: &[&str], idx: Option<usize>, digits: usize, opened: bool) -> Dropdown {
@@ -872,6 +877,7 @@ impl Side {
             published: String::new(),
             dirty: true,
             since_build: 0.0,
+            scroll: BTreeMap::new(),
         };
         s.flt.navigate("flt-ops");
         s.avn.navigate("nss-avncs");
@@ -1796,6 +1802,28 @@ impl Side {
         true
     }
 
+    /// A wheel step over a scrolling box, in CSS pixels down. The browser did
+    /// this itself while the pages were HTML; nothing did once they were drawn
+    /// natively (GitHub #125).
+    pub fn wheel(&mut self, x: f64, y: f64, dy: f64) -> bool {
+        let Some((idx, id)) = hit::scroller_at(&self.nodes, &self.boxes, x, y) else { return false };
+        let max = hit::max_scroll(&self.nodes, &self.boxes, idx);
+        let now = self.scroll.get(&id).copied().unwrap_or(0.0);
+        let next = (now + dy).clamp(0.0, max);
+        if (next - now).abs() < 1e-9 {
+            return false;
+        }
+        self.scroll.insert(id, next);
+        true
+    }
+
+    /// The scroll offsets oitx applies, `{ id: { top } }`.
+    pub fn scroll_json(&self) -> String {
+        let m: serde_json::Map<String, Value> =
+            self.scroll.iter().filter(|(_, v)| **v > 0.0).map(|(k, v)| (k.clone(), json!({ "top": v }))).collect();
+        Value::Object(m).to_string()
+    }
+
     fn close_menus(&mut self) {
         self.menu_open = false;
         self.functions_open = false;
@@ -2689,7 +2717,7 @@ mod plugin {
     use oit_native::hit::Rect;
     use serde_json::{json, Value};
 
-    use super::{key_of, side_of_topic, Oit, DOM_PREFIX, SCREENS};
+    use super::{key_of, side_of_topic, Oit, DOM_PREFIX, SCREENS, SCROLL_PREFIX};
     use crate::js_bridge::{EnvRefs, HostState, Resolved, VarsHost};
 
     struct PluginBackend<'a> {
@@ -2783,9 +2811,16 @@ mod plugin {
     }
     static BOXES: Mutex<[Option<Vec<Rect>>; 2]> = Mutex::new([None, None]);
     static POINTERS: Mutex<Vec<(usize, f64, f64)>> = Mutex::new(Vec::new());
+    static WHEELS: Mutex<Vec<(usize, f64, f64, f64)>> = Mutex::new(Vec::new());
     static KEYS: Mutex<Vec<(usize, u32, u32)>> = Mutex::new(Vec::new());
     static FMS: Mutex<Option<FmsInfo>> = Mutex::new(None);
     static FOCUSED: Mutex<[bool; 2]> = Mutex::new([false, false]);
+
+    fn publish_scroll(side: usize, json_text: &str) {
+        let data: Value = serde_json::from_str(json_text).unwrap_or(Value::Null);
+        let batch = json!({ "events": [{ "topic": format!("{SCROLL_PREFIX}{}", side + 1), "data": data }] });
+        crate::native_displays::inputs::tap_generic_data("xplane-js.bus", &batch.to_string());
+    }
 
     fn publish(side: usize, html: &str) {
         let batch = json!({ "events": [{ "topic": format!("{DOM_PREFIX}{}", side + 1), "data": Value::String(html.to_string()) }] });
@@ -2818,6 +2853,7 @@ mod plugin {
             return;
         }
         let pointers = POINTERS.lock().map(|mut p| std::mem::take(&mut *p)).unwrap_or_default();
+        let wheels = WHEELS.lock().map(|mut w| std::mem::take(&mut *w)).unwrap_or_default();
         let keys = KEYS.lock().map(|mut k| std::mem::take(&mut *k)).unwrap_or_default();
         let boxes = BOXES.lock().map(|mut b| [b[0].take(), b[1].take()]).unwrap_or([None, None]);
         let _ = GLUE.try_with(|cell| {
@@ -2843,13 +2879,23 @@ mod plugin {
                     g.oit.sides[i].boxes = bx;
                 }
             }
-            if !first && pointers.is_empty() && keys.is_empty() && g.pending < TICK_S {
+            if !first && pointers.is_empty() && wheels.is_empty() && keys.is_empty() && g.pending < TICK_S {
                 return;
             }
             let dt = std::mem::take(&mut g.pending).min(1.0);
             let mut b = PluginBackend { host: VarsHost::new(vars, &mut g.state, &g.env, time), resolved: &mut g.resolved };
             for (i, x, y) in pointers {
                 g.oit.sides[i].pointer(&mut b, x, y);
+            }
+            // A wheel step only moves the offsets oitx applies; the page itself does not change.
+            let mut scrolled = [false; 2];
+            for (i, x, y, dy) in wheels {
+                scrolled[i] |= g.oit.sides[i].wheel(x, y, dy);
+            }
+            for (i, moved) in scrolled.into_iter().enumerate() {
+                if moved {
+                    publish_scroll(i, &g.oit.sides[i].scroll_json());
+                }
             }
             for (i, ch, vkey) in keys {
                 if let Some(k) = key_of(ch, vkey) {
@@ -2890,6 +2936,15 @@ mod plugin {
         true
     }
 
+    /// A wheel step on an OIT, in CSS pixels down; handled on the next flight loop.
+    pub fn wheel(screen: &str, x: f64, y: f64, dy: f64) -> bool {
+        let Some(i) = side_of(screen) else { return false };
+        if let Ok(mut w) = WHEELS.lock() {
+            w.push((i, x, y, dy));
+        }
+        true
+    }
+
     /// A console keystroke; `false` while no OIT field has the keyboard.
     pub fn key(screen: &str, ch: u32, vkey: u32) -> bool {
         let Some(i) = side_of(screen) else { return false };
@@ -2925,11 +2980,47 @@ mod plugin {
     }
 }
 
-pub use plugin::{fms_due, key, observe_cef, pointer, set_boxes, set_fms, tick};
+pub use plugin::{fms_due, key, observe_cef, pointer, set_boxes, set_fms, tick, wheel};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The OIS panes scrolled themselves while the pages were HTML in a
+    /// browser; nothing did once they were drawn natively (GitHub #125).
+    #[test]
+    fn a_wheel_step_scrolls_the_pane_under_it_and_stops_at_the_end() {
+        let node = |parent, scroller: Option<&str>, clips| NodeInfo {
+            parent,
+            tag: "div".into(),
+            act: None,
+            clips,
+            hidden: false,
+            layer: 0,
+            scroller: scroller.map(str::to_string),
+        };
+        let mut side = Side::new(true, true);
+        // A 200 px tall pane holding 500 px of rows: 300 px of travel.
+        side.nodes = vec![node(None, None, false), node(Some(0), Some("oefb-tree"), true), node(Some(1), None, false)];
+        side.boxes = vec![Rect::new(0., 0., 400., 1000.), Rect::new(0., 100., 300., 200.), Rect::new(0., 100., 300., 500.)];
+
+        assert!(side.wheel(150., 150., 48.), "a step over the pane scrolls it");
+        assert_eq!(side.scroll.get("oefb-tree").copied(), Some(48.));
+        assert!(side.scroll_json().contains("oefb-tree"), "the offset is published for oitx");
+
+        for _ in 0..20 {
+            side.wheel(150., 150., 48.);
+        }
+        assert_eq!(side.scroll.get("oefb-tree").copied(), Some(300.), "stops at the bottom of the content");
+        assert!(!side.wheel(150., 150., 48.), "and reports nothing more to publish");
+
+        for _ in 0..20 {
+            side.wheel(150., 150., -48.);
+        }
+        assert_eq!(side.scroll.get("oefb-tree").copied(), Some(0.), "and back to the top");
+
+        assert!(!side.wheel(150., 900., 48.), "a step outside the pane scrolls nothing");
+    }
 
     #[derive(Default)]
     struct Fake {

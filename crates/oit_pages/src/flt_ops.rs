@@ -147,8 +147,8 @@ fn has_body(s: &OfpSection) -> bool {
 
 pub fn flt_folder_page(m: &FltFolderModel) -> Node {
     let mut summary = String::new();
-    let mut tree = div("oefb-tree");
-    let mut view = div("oefb-view");
+    let mut tree = div("oefb-tree").id("oefb-tree");
+    let mut view = div("oefb-view").id("oefb-view");
     let mut first: Option<usize> = None;
     if let Some(ofp) = &m.ofp {
         let route = if !ofp.origin.is_empty() && !ofp.destination.is_empty() {
@@ -192,11 +192,11 @@ pub fn flt_folder_page(m: &FltFolderModel) -> Node {
         }
     }
     if let Some(msg) = &m.message {
-        let mut v = div("oefb-view");
+        let mut v = div("oefb-view").id("oefb-view");
         v = v.child(div(if msg.warn { "oefb-msg warn" } else { "oefb-msg" }).text(&msg.text));
         view = v;
         if msg.warn {
-            tree = div("oefb-tree");
+            tree = div("oefb-tree").id("oefb-tree");
             summary.clear();
         }
     }
@@ -346,7 +346,7 @@ pub fn charts_page(m: &ChartsModel) -> Node {
     if terminal_hidden {
         input = input.style("display: none;");
     }
-    let mut tree = div("oefb-tree");
+    let mut tree = div("oefb-tree").id("oefb-tree");
     match &m.list {
         ChartList::Message { text } => tree = tree.child(div("oefb-msg small").text(text)),
         ChartList::Groups { groups, selected } => {

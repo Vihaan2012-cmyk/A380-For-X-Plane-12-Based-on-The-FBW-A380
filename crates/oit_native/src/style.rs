@@ -21,6 +21,8 @@ pub struct NodeInfo {
     pub clips: bool,
     pub hidden: bool,
     pub layer: i32,
+    /// Set when this box scrolls: the id a scroll offset is published under.
+    pub scroller: Option<String>,
 }
 
 pub struct Built {
@@ -90,6 +92,12 @@ impl Styler {
                 clips: get("overflow") != "visible",
                 hidden: hidden_parent || get("display") == "none" || get("visibility") == "hidden",
                 layer,
+                // Only a box with an id can be scrolled: the offset is published under it.
+                scroller: get("overflow")
+                    .split_whitespace()
+                    .any(|v| v == "auto" || v == "scroll")
+                    .then(|| doc.attr(i, "id").map(str::to_string))
+                    .flatten(),
             });
         }
         let mut out = String::with_capacity(count(body) * 1200);

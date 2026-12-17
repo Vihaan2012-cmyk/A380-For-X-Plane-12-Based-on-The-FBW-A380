@@ -719,6 +719,96 @@ void gridTrack(SkCanvas& c, const State& s, float y) {
     c.restore();
 }
 
+// fbw-common ND/shared/BtvRunwayInfo.tsx: the selected landing runway and
+// BTV exit at the top left. The C++ port never drew any of it (#119); ROT and
+// TURNAROUND are left out, as nothing here computes them yet.
+void btvRunwayInfo(SkCanvas& c, const Inputs& in, const State& s) {
+    if (s.mode == 4) return;
+    auto bus_str = [&](const char* t) -> std::string {
+        const nlohmann::json* v = in.bus(t);
+        return v && v->is_string() ? v->get<std::string>() : std::string();
+    };
+    std::string rwy = bus_str("oansSelectedLandingRunway");
+    if (rwy.empty()) return;
+    auto pad = [](std::string v, size_t n) {
+        while (v.size() < n) v = " " + v;
+        return v;
+    };
+    bool metric = in.var("L:A32NX_EFB_USING_METRIC_UNIT", "bool", 0) != 0;
+    const char* unit = metric ? "M" : "FT";
+    auto in_unit = [&](double m) { return metric ? m : m * 3.280839895; };
+    auto whole = [&](double v) {
+        char b[24];
+        std::snprintf(b, sizeof b, "%.0f", v);
+        return std::string(b);
+    };
+
+    Word len = arinc(in.var("L:A32NX_OANS_RWY_LENGTH"));
+    Word brg = arinc(in.var("L:A32NX_OANS_RWY_BEARING"));
+    std::string exit = bus_str("oansSelectedExit");
+    Word dist = arinc(in.var("L:A32NX_OANS_BTV_REQ_STOPPING_DISTANCE"));
+    bool disagree = in.var("L:A32NX_BTV_APPR_DIFFERENT_RUNWAY", {}, 0) != 0 && exit.empty();
+
+    c.save();
+    c.translate(2, 54);
+    text(c, "RWY", 0, 0, kFontSmallest, kWhite);
+    if (len.normal()) {
+        std::string ident = rwy.size() > 4 ? rwy.substr(4) : rwy;
+        text(c, pad(ident, 5) + pad(whole(in_unit(len.value)), 6), 50, 0, kFontSmallest, kGreen);
+    }
+    text(c, unit, 205, 0, kFontSmallest, kCyan);
+    text(c, "-", 225, 0, kFontSmallest, kWhite);
+    if (brg.normal()) {
+        std::string b = whole(brg.value);
+        while (b.size() < 3) b = "0" + b;
+        text(c, b, 245, 0, kFontSmallest, kGreen);
+    }
+    text(c, "\xc2\xb0", 283, 0, kFontSmallest, kCyan);
+    c.restore();
+
+    if (disagree) {
+        c.save();
+        c.translate(2, 82);
+        prim::rect(kPm, c, SkRect::MakeXYWH(0, -20, 280, 21), fillPaint(kBlack));
+        text(c, "BTV/FMS RWY DISAGREE", 0, 0, kFontSmallest, kAmber);
+        c.restore();
+    }
+
+    if (exit.empty()) {
+        c.save();
+        c.translate(2, disagree ? 111 : 82);
+        prim::rect(kPm, c, SkRect::MakeXYWH(0, -20, 266, 21), fillPaint(kBlack));
+        text(c, "FOR BTV:SELECT EXIT", 0, 0, kFontSmallest, kWhite);
+        c.restore();
+    } else if (dist.normal()) {
+        c.save();
+        c.translate(2, 82);
+        prim::rect(kPm, c, SkRect::MakeXYWH(0, -20, 64, 21), fillPaint(kBlack));
+        text(c, "EXIT", 0, 0, kFontSmallest, kWhite);
+        prim::rect(kPm, c, SkRect::MakeXYWH(64, -20, 154, 21), fillPaint(kBlack));
+        text(c, pad(exit, 4) + pad(whole(in_unit(dist.value)), 6), 64, 0, kFontSmallest, kGreen);
+        text(c, unit, 205, 0, kFontSmallest, kCyan);
+        c.restore();
+    }
+}
+
+// fbw-common ND/Chrono.tsx: the elapsed time the EFIS control panel's CHRONO
+// button starts, hidden until it is pressed and frozen when it is pressed again.
+void chrono(SkCanvas& c, const Inputs& in, const State& s) {
+    int state = (int)std::lround(in.var(sv(in, "L:A32NX_EFIS_%c_CHRONO_STATE", s.sc)));
+    if (state <= 0) return;
+    long secs = (long)std::lround(in.var(sv(in, "L:A32NX_EFIS_%c_CHRONO_ELAPSED", s.sc)));
+    if (secs < 0) secs = 0;
+    char b[32];
+    if (secs >= 3600) {
+        std::snprintf(b, sizeof b, "%02ldH%02ld'", secs / 3600, (secs % 3600) / 60);
+    } else {
+        std::snprintf(b, sizeof b, "%02ld'%02ld\"", secs / 60, secs % 60);
+    }
+    c.drawRect(SkRect::MakeXYWH(0, 632, 104, 30), fillPaint(kGrey));
+    text(c, b, 8, 652, 24.f, kGreen);
+}
+
 void topMessages(SkCanvas& c, const Inputs& in, const State& s) {
     std::string appr = apprMessage(in, s.sc);
     if (!s.oans) text(c, appr, 384, 25, kFontIntermediate, kGreen, Align::Middle);
@@ -1530,8 +1620,11 @@ private:
                 windIndicator(c, in, s);
                 speedIndicator(c, in, s);
                 topMessages(c, in, s);
+                chrono(c, in, s);
+                btvRunwayInfo(c, in, s);
             } else {
                 speedIndicator(c, in, s);
+                chrono(c, in, s);
             }
             tcasMessages(c, s);
             fmMessages(c, in, s);
@@ -1564,6 +1657,8 @@ private:
         speedIndicator(c, in, s);
         toWaypoint(c, in, s);
         topMessages(c, in, s);
+        chrono(c, in, s);
+        btvRunwayInfo(c, in, s);
         flags(c, in, s);
         terrainThresholds(c, in, s.sc);
         radioNavInfo(c, in, s);

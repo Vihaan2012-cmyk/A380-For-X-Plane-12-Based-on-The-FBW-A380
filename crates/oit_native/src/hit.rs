@@ -26,9 +26,8 @@ impl Rect {
     }
 }
 
-/// The `data-act` of the topmost visible element under (x, y) or of its
-/// nearest ancestor that has one.
-pub fn hit(nodes: &[NodeInfo], boxes: &[Rect], x: f64, y: f64) -> Option<String> {
+/// The topmost visible element under (x, y), honouring what clips it.
+fn topmost(nodes: &[NodeInfo], boxes: &[Rect], x: f64, y: f64) -> Option<usize> {
     let n = nodes.len().min(boxes.len());
     let screen = Rect::new(-1e7, -1e7, 2e7, 2e7);
     let mut clip: Vec<Rect> = Vec::with_capacity(n);
@@ -53,7 +52,13 @@ pub fn hit(nodes: &[NodeInfo], boxes: &[Rect], x: f64, y: f64) -> Option<String>
             best = Some(key);
         }
     }
-    let mut cur = best.map(|b| b.1);
+    best.map(|b| b.1)
+}
+
+/// The `data-act` of the topmost visible element under (x, y) or of its
+/// nearest ancestor that has one.
+pub fn hit(nodes: &[NodeInfo], boxes: &[Rect], x: f64, y: f64) -> Option<String> {
+    let mut cur = topmost(nodes, boxes, x, y);
     while let Some(i) = cur {
         if let Some(a) = &nodes[i].act {
             return Some(a.clone());
@@ -61,4 +66,44 @@ pub fn hit(nodes: &[NodeInfo], boxes: &[Rect], x: f64, y: f64) -> Option<String>
         cur = nodes[i].parent;
     }
     None
+}
+
+/// The nearest scrolling box over (x, y): the one a wheel step there moves.
+pub fn scroller_at(nodes: &[NodeInfo], boxes: &[Rect], x: f64, y: f64) -> Option<(usize, String)> {
+    let mut cur = topmost(nodes, boxes, x, y);
+    while let Some(i) = cur {
+        if let Some(s) = &nodes[i].scroller {
+            return Some((i, s.clone()));
+        }
+        cur = nodes[i].parent;
+    }
+    None
+}
+
+/// How far `idx` can scroll: the bottom of what it holds past its own bottom,
+/// with a nested clipping box counting as its own box (efb_native `hit.rs`).
+pub fn max_scroll(nodes: &[NodeInfo], boxes: &[Rect], idx: usize) -> f64 {
+    let Some(own) = boxes.get(idx) else { return 0.0 };
+    let mut bottom = own.y;
+    for j in idx + 1..nodes.len().min(boxes.len()) {
+        if nodes[j].hidden {
+            continue;
+        }
+        let mut p = nodes[j].parent;
+        let mut inside = false;
+        while let Some(pi) = p {
+            if pi == idx {
+                inside = true;
+                break;
+            }
+            if nodes[pi].clips {
+                break;
+            }
+            p = nodes[pi].parent;
+        }
+        if inside && boxes[j].h > 0.0 {
+            bottom = bottom.max(boxes[j].y + boxes[j].h);
+        }
+    }
+    (bottom - (own.y + own.h)).max(0.0)
 }

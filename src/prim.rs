@@ -1071,10 +1071,14 @@ impl Prims {
             let w1 = self.fcu_buses[i].efis_discrete_word_1;
             let w2 = self.fcu_buses[i].efis_discrete_word_2;
             let oans = oans_range([19, 20, 21, 22, 23].map(|bit| bit_or(w1, bit, false)));
-            let vv = self.fcus[i].discrete_outputs().efis_outputs.vv_light_on;
+            let efis_out = self.fcus[i].discrete_outputs().efis_outputs;
+            let vv = efis_out.vv_light_on;
             let n = &mut self.names;
-            n.set(vars, &format!("A32NX_EFIS_{side}_NAVAID_1_MODE"), navaid(bit_or(w2, 26, false), bit_or(w2, 28, true)));
-            n.set(vars, &format!("A32NX_EFIS_{side}_NAVAID_2_MODE"), navaid(bit_or(w2, 27, true), bit_or(w2, 29, false)));
+            // Straight from the FCU's own a380_efis_navaid_selection (NONE, ADF, VOR), which is
+            // already what the ND reads; picking the pair of discrete-word bits back apart by hand
+            // had ADF and VOR the wrong way round (GitHub #124).
+            n.set(vars, &format!("A32NX_EFIS_{side}_NAVAID_1_MODE"), efis_out.navaid_1_mode as f64);
+            n.set(vars, &format!("A32NX_EFIS_{side}_NAVAID_2_MODE"), efis_out.navaid_2_mode as f64);
             let nd_mode_val = nd_mode(bit_or(w1, 11, false), bit_or(w1, 12, false), bit_or(w1, 13, true), bit_or(w1, 14, false), bit_or(w1, 15, false));
             n.set(vars, &format!("A32NX_EFIS_{side}_ND_MODE"), nd_mode_val);
             let nd_range_val = nd_range(

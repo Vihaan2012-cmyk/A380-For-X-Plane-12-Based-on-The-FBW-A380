@@ -68,6 +68,7 @@ std::unique_ptr<Display> make_oitx(std::string_view variant) {
     cfg.width = 1333;
     cfg.height = 1000;
     cfg.topic = "a380.oit.dom." + v;
+    cfg.scroll_topic = "a380.oit.scroll." + v;
     cfg.sibling = "oit-" + v + ".dom.html";
     cfg.env = "OITX_DOM";
     cfg.lcd_text = true;

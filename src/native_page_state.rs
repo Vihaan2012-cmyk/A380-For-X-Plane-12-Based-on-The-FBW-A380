@@ -37,6 +37,12 @@ const BRIGHTNESS_MAX: f64 = 0.99;
 const BRIGHTNESS_REPEAT: f64 = 0.15;
 const BUGS_TIMEOUT: f64 = 15.;
 
+// `Chrono.tsx`: 99 h 59 min, and its three states.
+const ND_CHRONO_MAX: f64 = 359_940.;
+const CHRONO_HIDDEN: u8 = 0;
+const CHRONO_RUNNING: u8 = 1;
+const CHRONO_STOPPED: u8 = 2;
+
 const ET_ELAPSED: &str = "L:A32NX_CHRONO_ET_ELAPSED_TIME";
 const CHRONO_ELAPSED: &str = "L:A32NX_CHRONO_ELAPSED_TIME";
 const ET_SWITCH: &str = "L:A32NX_CHRONO_ET_SWITCH_POS";
@@ -143,6 +149,53 @@ impl Chrono {
             }
             self.et_prev_time = Some(now);
         }
+    }
+}
+
+/// The ND chronometer, fbw-common `ND/Chrono.tsx`: the EFIS control panel's
+/// CHRONO button cycles it hidden -> running -> stopped -> hidden, and it
+/// counts only while running.
+struct NdChrono {
+    side: char,
+    pushed: String,
+    state: u8,
+    elapsed: f64,
+    prev_time: Option<f64>,
+    written: Option<(u8, f64)>,
+}
+
+impl NdChrono {
+    fn new(side: char) -> Self {
+        Self { side, pushed: format!("A32NX_EFIS_{side}_CHRONO_PUSHED"), state: CHRONO_HIDDEN, elapsed: 0., prev_time: None, written: None }
+    }
+
+    fn event(&mut self, name: &str) {
+        if name != self.pushed {
+            return;
+        }
+        match self.state {
+            CHRONO_HIDDEN => {
+                self.elapsed = 0.;
+                self.prev_time = None;
+                self.state = CHRONO_RUNNING;
+            }
+            CHRONO_RUNNING => self.state = CHRONO_STOPPED,
+            _ => self.state = CHRONO_HIDDEN,
+        }
+    }
+
+    fn tick(&mut self, io: &mut dyn Io, now: f64) {
+        if self.state == CHRONO_RUNNING {
+            self.elapsed = (self.elapsed + Chrono::delta(now, self.prev_time)).min(ND_CHRONO_MAX);
+        }
+        self.prev_time = Some(now);
+        let shown = (self.state, self.elapsed.floor());
+        if self.written == Some(shown) {
+            return;
+        }
+        self.written = Some(shown);
+        io.set(&format!("L:A32NX_EFIS_{}_CHRONO_STATE", self.side), shown.0 as f64);
+        io.set(&format!("L:A32NX_EFIS_{}_CHRONO_ELAPSED", self.side), shown.1);
     }
 }
 
@@ -519,6 +572,7 @@ pub struct PageState {
     snd: Snd,
     sts: SdStatus,
     vd: [Vd; 2],
+    nd_chrono: [NdChrono; 2],
 }
 
 impl PageState {
@@ -532,6 +586,7 @@ impl PageState {
             snd: Snd::default(),
             sts: SdStatus::default(),
             vd: [Vd::new('L'), Vd::new('R')],
+            nd_chrono: [NdChrono::new('L'), NdChrono::new('R')],
         }
     }
 
@@ -551,6 +606,11 @@ impl PageState {
             if snd {
                 self.snd.event(name);
             }
+            for (chrono, stopped) in self.nd_chrono.iter_mut().zip(nd) {
+                if stopped {
+                    chrono.event(name);
+                }
+            }
         }
         if isis {
             self.isis.tick(io, now);
@@ -564,6 +624,11 @@ impl PageState {
         for (vd, stopped) in self.vd.iter_mut().zip(nd) {
             if stopped {
                 vd.tick(io, &self.bus);
+            }
+        }
+        for (chrono, stopped) in self.nd_chrono.iter_mut().zip(nd) {
+            if stopped {
+                chrono.tick(io, now);
             }
         }
     }
@@ -706,6 +771,43 @@ mod tests {
 
     fn events(names: &[&str]) -> Vec<String> {
         names.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// fbw-common `ND/Chrono.tsx`: hidden -> running -> stopped -> hidden,
+    /// counting only while it runs (GitHub #126).
+    #[test]
+    fn the_nd_chronometer_runs_stops_and_hides_on_the_efis_button() {
+        let mut c = NdChrono::new('L');
+        let mut io = Fake::default();
+
+        c.tick(&mut io, 100.);
+        assert_eq!(io.at("L:A32NX_EFIS_L_CHRONO_STATE"), 0., "hidden until it is pressed");
+
+        c.event("A32NX_EFIS_L_CHRONO_PUSHED");
+        c.tick(&mut io, 101.);
+        c.tick(&mut io, 131.);
+        assert_eq!(io.at("L:A32NX_EFIS_L_CHRONO_STATE"), 1.);
+        assert_eq!(io.at("L:A32NX_EFIS_L_CHRONO_ELAPSED"), 30., "counts while running");
+
+        c.event("A32NX_EFIS_L_CHRONO_PUSHED");
+        c.tick(&mut io, 161.);
+        assert_eq!(io.at("L:A32NX_EFIS_L_CHRONO_STATE"), 2.);
+        assert_eq!(io.at("L:A32NX_EFIS_L_CHRONO_ELAPSED"), 30., "frozen once stopped");
+
+        c.event("A32NX_EFIS_L_CHRONO_PUSHED");
+        c.tick(&mut io, 162.);
+        assert_eq!(io.at("L:A32NX_EFIS_L_CHRONO_STATE"), 0., "a third press hides it");
+
+        // The other side's button is not this one's.
+        c.event("A32NX_EFIS_R_CHRONO_PUSHED");
+        c.tick(&mut io, 163.);
+        assert_eq!(io.at("L:A32NX_EFIS_L_CHRONO_STATE"), 0.);
+
+        // A time jump is not counted (`debouncedTimeDelta`).
+        c.event("A32NX_EFIS_L_CHRONO_PUSHED");
+        c.tick(&mut io, 164.);
+        c.tick(&mut io, 9_000.);
+        assert_eq!(io.at("L:A32NX_EFIS_L_CHRONO_ELAPSED"), 0., "a forward time shift adds nothing");
     }
 
     fn all() -> PageState {

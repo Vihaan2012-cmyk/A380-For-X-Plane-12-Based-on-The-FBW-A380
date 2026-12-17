@@ -1647,6 +1647,9 @@ impl Displays {
         if matches!(id, "SCREEN_OIT_LEFT" | "SCREEN_OIT_RIGHT") && matches!(kind, Pointer::Down) && crate::oit_native_host::pointer(id, cx, cy) {
             return true;
         }
+        if matches!(id, "SCREEN_OIT_LEFT" | "SCREEN_OIT_RIGHT") && matches!(kind, Pointer::Wheel) && crate::oit_native_host::wheel(id, cx, cy, -bridge_wheel_clicks(delta) * crate::oit_native_host::WHEEL_STEP_PX) {
+            return true;
+        }
         input::pointer(id, cx, cy, kind, button) == Route::Native
     }
 

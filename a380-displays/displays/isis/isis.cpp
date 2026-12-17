@@ -192,23 +192,32 @@ void draw_bug_setup(SkCanvas& canvas, const a380::Inputs& in) {
     a380::draw_text(canvas, "SET/SELECT\xe2\x86\x92", 170.f, 450.f, f, cyan);
 }
 
+// ISISlegacy/PressureIndicator.tsx: STD, the QNH in hPa, or both units when
+// the flyPad's ISIS_BARO_UNIT_INHG is set, which nothing here read (#127).
+std::string baro_text(const a380::Inputs& in, double baro_mode, double hpa, float& px, float& fs) {
+    const std::string nb = "\xc2\xa0";
+    if (baro_mode == 1) {
+        px = 250.f;
+        fs = 36.f;
+        return "STD";
+    }
+    char b[16];
+    std::snprintf(b, sizeof b, "%ld", (long)std::lround(hpa));
+    std::string s = b;
+    while (s.size() < 4) s = nb + s;
+    if (in.var("L:A32NX_ISIS_BARO_UNIT_INHG", "number", 0) != 0) {
+        char g[16];
+        std::snprintf(g, sizeof g, "%.2f", hpa / 33.8638866667);
+        return nb + nb + s + "/" + g;
+    }
+    return s + nb + nb + nb + nb;
+}
+
 void draw_baro(SkCanvas& canvas, const a380::Inputs& in) {
     double baro_mode = in.var("L:A32NX_ISIS_BARO_MODE", "enum", 0);
     double hpa = in.var("A:KOHLSMAN SETTING MB:3", "millibars", 0);
-    std::string text;
     float px = 256.f, fs = 28.f;
-    const std::string nb = " ";
-    if (baro_mode == 1) {
-        text = "STD";
-        px = 250.f;
-        fs = 36.f;
-    } else {
-        char b[16];
-        std::snprintf(b, sizeof b, "%ld", (long)std::lround(hpa));
-        std::string s = b;
-        while (s.size() < 4) s = nb + s;
-        text = s + nb + nb + nb + nb;
-    }
+    std::string text = baro_text(in, baro_mode, hpa, px, fs);
     a380::draw_text(canvas, text, px, 450.f, a380::font("ISISFont", fs), fill(kCyan), Align::Center);
 }
 
@@ -604,20 +613,8 @@ public:
         }
 
         {
-            std::string text;
             float px = 256.f, fs = 28.f;
-            const std::string nb = "\xc2\xa0";
-            if (baro_mode == 1) {
-                text = "STD";
-                px = 250.f;
-                fs = 36.f;
-            } else {
-                char b[16];
-                std::snprintf(b, sizeof b, "%ld", (long)std::lround(hpa));
-                std::string s = b;
-                while (s.size() < 4) s = nb + s;
-                text = s + nb + nb + nb + nb;
-            }
+            std::string text = baro_text(in, baro_mode, hpa, px, fs);
             SkFont f = a380::font("ISISFont", fs);
             a380::draw_text(canvas, text, px, 450.f, f, fill(kCyan), Align::Center);
         }
