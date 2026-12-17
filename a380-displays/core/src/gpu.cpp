@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <atomic>
 #include "a380/gpu.h"
 #include "a380/env.h"
 #include "a380/raster.h"
@@ -930,13 +931,27 @@ void host_restore() {
 #endif
 }
 
+// Set when a driver's fences never signal in the context that waits on them
+// (AMD RDNA4 does this even with textures shared): the drawing is finished
+// here instead, so the consumer needs no fence and copies a complete frame.
+static std::atomic<bool> g_finish_instead{false};
+
+void gpu_finish_instead(bool on) {
+    g_finish_instead.store(on, std::memory_order_relaxed);
+}
+
 void* gpu_fence() {
 #if defined(A380_GPU) && defined(_WIN32)
+    if (g_finish_instead.load(std::memory_order_relaxed)) {
+        glFinish();
+        return nullptr;
+    }
     if (!sync_procs()) return nullptr;
     void* f = t_fence_sync(0x9117, 0);
     glFlush();
     return f;
 #else
+    (void)g_finish_instead;
     return nullptr;
 #endif
 }

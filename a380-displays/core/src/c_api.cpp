@@ -377,6 +377,13 @@ int a380d_gpu_share(int n) {
     });
 }
 
+int a380d_gpu_finish_instead(int on) {
+    return guarded([&] {
+        a380::gpu_finish_instead(on != 0);
+        return 0;
+    });
+}
+
 int a380d_gpu_shared(void) {
     return guarded([&] { return a380::gpu_shared() ? 1 : 0; });
 }

@@ -131,6 +131,10 @@ int a380d_boxes(const a380d_display* display, float* xywh, int cap);
 int a380d_gpu_share(int n);
 
 /* 1 when this thread's GPU context shares objects with the host's. */
+/* Finish the drawing on the render thread rather than handing back a fence,
+   for drivers whose fences never signal in the waiting context. */
+int a380d_gpu_finish_instead(int on);
+
 int a380d_gpu_shared(void);
 
 /* a380d_draw_layers into a GL texture the host's context can read (one of three per display,

@@ -27,6 +27,7 @@ EXPORTS
     a380d_input_native
     a380d_boxes
     a380d_gpu_share
+    a380d_gpu_finish_instead
     a380d_gpu_shared
     a380d_draw_layers_gpu
     a380d_gpu_wait

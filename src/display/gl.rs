@@ -241,6 +241,31 @@ impl NativeSync {
     }
 }
 
+/// Whether the render threads have been asked to finish their drawing rather
+/// than hand back a fence this context can never see signalled.
+static FINISHING_INSTEAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn finishing_instead() -> bool {
+    FINISHING_INSTEAD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Once, when a fence has failed for seconds on end: this driver does not
+/// signal them where we wait, so the drawing is finished on the render thread
+/// and the copy that follows is of a complete frame.
+fn set_finishing_instead() {
+    if FINISHING_INSTEAD.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    #[cfg(feature = "native-displays")]
+    {
+        let ok = crate::native_displays::gpu_finish_instead(true);
+        crate::log(&format!(
+            "display: this driver never signals a frame fence where we wait for it; the screens will finish their drawing instead{}",
+            if ok { "" } else { " (the display library would not take the request)" }
+        ));
+    }
+}
+
 /// How long the frame's fence is waited for before the copy is given up on.
 const FENCE_WITHIN_NS: u64 = 4_000_000;
 
@@ -271,6 +296,15 @@ unsafe fn wait_for_fence(sync: &NativeSync, ready: usize, within_ns: u64) -> boo
 /// screen a frame spent finding that out again is what made the instruments
 /// choppy (#110).
 const LATE_FENCES_BEFORE_POLLING: u32 = 8;
+
+/// Misses in a row after which the fence is given up on altogether and the
+/// render threads are asked to finish their drawing instead. Some drivers
+/// never signal a fence in the context that waits on it even with the
+/// textures shared (AMD's RDNA4 cards do this): polling such a fence costs
+/// nothing but tells us nothing either, so the copy was reading a frame that
+/// was still being drawn - torn pixels on every screen, and a hard freeze a
+/// minute or two later. About four seconds of failure at 60 fps.
+const LATE_FENCES_BEFORE_FINISHING: u32 = 240;
 
 struct SharedImport {
     generation: u64,
@@ -1235,6 +1269,9 @@ impl Renderer {
                     let n = LATE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                     if n == 1 || n % 3000 == 0 {
                         crate::log(&format!("display: a native frame fence did not signal within {} ms (x{n}); copying anyway", within / 1_000_000));
+                    }
+                    if gpu.late_fences == LATE_FENCES_BEFORE_FINISHING && !finishing_instead() {
+                        set_finishing_instead();
                     }
                 }
                 (sync.delete_sync)(ready as *mut c_void);
@@ -2361,5 +2398,31 @@ impl Renderer {
             }
             (gl.matrix_mode)(GL_MODELVIEW);
         }
+    }
+}
+
+#[cfg(test)]
+mod fence_tests {
+    use super::{finishing_instead, set_finishing_instead, LATE_FENCES_BEFORE_FINISHING, LATE_FENCES_BEFORE_POLLING};
+
+    /// A fence that never signals is first only polled, and then given up on
+    /// altogether so the render threads finish their drawing instead. Copying
+    /// a frame that is still being drawn is what tore the screens and froze
+    /// the simulator on AMD's RDNA4 cards.
+    #[test]
+    fn a_fence_that_never_signals_is_polled_first_and_then_abandoned() {
+        assert!(
+            LATE_FENCES_BEFORE_POLLING < LATE_FENCES_BEFORE_FINISHING,
+            "polling has to come first: giving up on the fence costs a stall on every frame, \
+             so it is only worth it once the fence has plainly failed for good"
+        );
+        // Long enough not to fire on a single stutter: seconds, not frames.
+        assert!(LATE_FENCES_BEFORE_FINISHING >= 120, "{LATE_FENCES_BEFORE_FINISHING} misses is too eager");
+
+        assert!(!finishing_instead(), "fences are trusted until one proves otherwise");
+        set_finishing_instead();
+        assert!(finishing_instead());
+        set_finishing_instead(); // latched: the second ask is a no-op
+        assert!(finishing_instead());
     }
 }

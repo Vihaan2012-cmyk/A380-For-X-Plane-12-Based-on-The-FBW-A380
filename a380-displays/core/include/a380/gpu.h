@@ -25,6 +25,10 @@ sk_sp<SkSurface> make_shared_surface(const SkImageInfo& info, const SkSurfacePro
 
 unsigned surface_texture(SkSurface* surface);
 
+/// Finish the drawing here rather than handing the consumer a fence, for
+/// drivers whose fences never signal in the waiting context.
+void gpu_finish_instead(bool on);
+
 void* gpu_fence();
 
 void gpu_wait(void* fence);

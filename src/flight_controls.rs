@@ -101,17 +101,17 @@ const SPOILER_SPANS_M: [f64; 8] = [1.785; 8];
 // `_semilen_SEG` over `_els`.
 // ---------------------------------------------------------------------------
 
-const WING1: [usize; 2] = [0, 1]; // _semilen_SEG 46.851937399 ft, 10 elements
-const WING2: [usize; 2] = [2, 3]; // 29.877354231 ft, 6 elements
-const WING3: [usize; 2] = [4, 5]; // 52.891496399 ft, 10 elements
-const WING4: [usize; 2] = [6, 7]; // 27.945241533 ft, 6 elements
+const WING1: [usize; 2] = [0, 1]; // _semilen_SEG 56.403995 ft, 10 elements
+const WING2: [usize; 2] = [2, 3]; // 26.968356 ft, 6 elements
+const WING3: [usize; 2] = [4, 5]; // 48.249751 ft, 10 elements
+const WING4: [usize; 2] = [6, 7]; // 26.074179 ft, 6 elements
 const HSTAB: [usize; 2] = [8, 9]; // _elev1 on elements 0-8
 const VSTAB: usize = 10; // _rudd1 on elements 0-9
 
-const WING1_ELEMENT_FT: f64 = 46.851937399 / 10.;
-const WING2_ELEMENT_FT: f64 = 29.877354231 / 6.;
-const WING3_ELEMENT_FT: f64 = 52.891496399 / 10.;
-const WING4_ELEMENT_FT: f64 = 27.945241533 / 6.;
+const WING1_ELEMENT_FT: f64 = 56.403995 / 10.;
+const WING2_ELEMENT_FT: f64 = 26.968356 / 6.;
+const WING3_ELEMENT_FT: f64 = 48.249751 / 10.;
+const WING4_ELEMENT_FT: f64 = 26.074179 / 6.;
 
 /// X-Plane's aileron sets, inboard to outboard: `_ailn1` on wing 3 elements
 /// 6-9, `_ailn2` on wing 4 elements 0-4.
@@ -1044,8 +1044,8 @@ mod tests {
         a.ailerons[LEFT] = [(-10. + 20.) / 50., 0.4, (20. + 20.) / 50.];
         let s = Surfaces::from_fbw(&a);
         let fbw_total = 2.26 + 2.9 + 4.06;
-        let xp_in = 4. * 52.891496399 / 10.;
-        let xp_out = 5. * 27.945241533 / 6.;
+        let xp_in = 4. * 48.249751 / 10.;
+        let xp_out = 5. * 26.074179 / 6.;
         let split = xp_in / (xp_in + xp_out);
         let (inward_end, middle_end) = (2.26 / fbw_total, (2.26 + 2.9) / fbw_total);
         // Aileron 1 covers the inward panel and part of the middle one;

@@ -166,6 +166,7 @@ api! {
     a380d_boxes(display: *const c_void, xywh: *mut f32, cap: c_int) -> c_int = 0;
     a380d_gpu_share(n: c_int) -> c_int = -100;
     a380d_gpu_shared() -> c_int = 0;
+    a380d_gpu_finish_instead(on: c_int) -> c_int = -100;
     a380d_draw_layers_gpu(
         displays: *const *mut c_void,
         inputs: *const *const c_void,
@@ -299,6 +300,12 @@ pub fn gpu_init() -> Result<GpuInit, String> {
 
 /// Main thread, X-Plane's GL context current: GL contexts for the next `n`
 /// render threads that share textures with it. How many were made.
+/// Ask the render threads to finish their drawing rather than hand back a
+/// fence, for drivers whose fences never signal in the waiting context.
+pub fn gpu_finish_instead(on: bool) -> bool {
+    unsafe { ffi::a380d_gpu_finish_instead(on as c_int) == 0 }
+}
+
 pub fn gpu_share(n: usize) -> Result<usize, String> {
     load().map_err(str::to_string)?;
     match unsafe { ffi::a380d_gpu_share(n as c_int) } {

@@ -50,6 +50,8 @@ INSTALLER_IN_ARCHIVE = "FlyByWire-A380X-XP-Installer.exe"
 TAKEOVER = {"kind": "run", "program": INSTALLER_IN_ARCHIVE, "args": ["--takeover", "{xplane}"]}
 DEFAULT_INSTALLER = Path(r"E:\A380\fbw-build\target\x86_64-pc-windows-msvc\release\a380x-xp-engine.exe")
 LAMINAR_A330 = "Aircraft/Laminar Research/Airbus A330-300"
+# The A330's own airfoils, which the wing no longer uses: left out of the package
+# and no longer fetched from the user's X-Plane, since the SC(2) sections ship with us.
 AIRFOILS = ["Airbus Root (high subsonic).afl", "Airbus Mid (high subsonic).afl", "Airbus Tip (high subsonic).afl"]
 SHIPPED_ACFS = ["A380.acf"]
 FCU_FONT = "html_ui/Fonts/fbw-a380x/A380X_FCU.ttf"
@@ -77,7 +79,6 @@ SND = "fmod/A380.snd"
 SND_ALSO: list[str] = []
 DEFAULT_SOUND_PACK = Path.home() / "Downloads" / "A380_Sp(RR)(P)(C).zip"
 FROM_XPLANE = [
-    {"kind": "from_xplane", "from": f"{LAMINAR_A330}/airfoils", "files": AIRFOILS, "to": "airfoils"},
     *[{"kind": "build_acf", "template": f"{LAMINAR_A330}/A330.acf", "patch": acf + "patch", "to": acf} for acf in SHIPPED_ACFS],
     {"kind": "download", "url": FCU_FONT_URL, "sha256": FCU_FONT_SHA256, "to": FCU_FONT},
     *FBW_SOUND_STEPS,
