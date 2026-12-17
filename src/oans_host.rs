@@ -306,6 +306,26 @@ impl OansHost {
         }
     }
 
+    /// A press on an exit label on the airport map picks that exit for BTV.
+    /// The renderer says which one, because only it knows where the labels
+    /// ended up on screen; FlyByWire's own map picked them the same way, and
+    /// nothing here could pick one at all (#119).
+    fn pick_btv_exit(&mut self, i: usize, exit: &str) -> bool {
+        let Some(icao) = self.shown[i].clone() else { return false };
+        let Some(features) = self.features_of(i) else { return false };
+        let line = features.iter().find_map(|f| match (&f.geometry, f.props.idlin.as_deref()) {
+            (Geometry::LineString(points), Some(name))
+                if f.feattype == oans::labels::feature_type::RUNWAY_EXIT_LINE && name.eq_ignore_ascii_case(exit) =>
+            {
+                Some(points.clone())
+            }
+            _ => None,
+        });
+        let Some(line) = line else { return false };
+        self.btv.select_exit_from_oans(exit, &line, NavDb::airport_location(&self.cache, &icao));
+        true
+    }
+
     fn features_of(&mut self, i: usize) -> Option<Rc<Vec<Feature>>> {
         let icao = self.shown[i].clone()?;
         if let Some(f) = self.marker_features.get(&icao) {
@@ -478,6 +498,9 @@ impl OansHost {
             Some(("R", a)) => (1, a),
             _ => return false,
         };
+        if let Some(exit) = action.strip_prefix("PICKEXIT_") {
+            return self.pick_btv_exit(i, exit);
+        }
         let src = self.cache.clone();
         let s = &mut self.sides[i];
         let num = |p: &str| action.strip_prefix(p).and_then(|n| n.parse::<usize>().ok());
@@ -1003,6 +1026,21 @@ mod tests {
         assert_eq!(last(&io, "a380.oans.panel.1").unwrap()["active"], 1);
         assert_eq!(last(&io, "a380.oans.panel.2").unwrap()["open"], false);
         assert!(!host.handle_event("A380D_OANS_X_TOGGLE", 0.0) && !host.handle_event("A32NX_KCCU_L_UP", 0.0));
+    }
+
+    /// A press on an exit label reaches the BTV selection. Nothing could pick
+    /// an exit before: select_exit_from_oans had no caller (#119).
+    #[test]
+    fn an_exit_label_press_is_routed_to_the_btv_selection() {
+        let mut host = OansHost::new();
+        let mut io = FakeIo::default();
+        zoom(&mut io);
+        host.tick(&mut io, 50.0, 0.0, 0.0, &[]);
+        // Routed, and safe with no airport shown: there is no exit to find.
+        assert!(!host.handle_event("A380D_OANS_L_PICKEXIT_B7", 0.0));
+        // Still only ours, and the side still has to parse.
+        assert!(!host.handle_event("A380D_OANS_X_PICKEXIT_B7", 0.0));
+        assert!(!host.handle_event("A32NX_OANS_L_PICKEXIT_B7", 0.0));
     }
 
     #[test]

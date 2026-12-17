@@ -230,6 +230,25 @@ pub fn fpln_line_data(plan: Option<&FlightPlan>, preds: Preds, pwps: &[fms_host:
     out
 }
 
+/// `MfdFmsFpln`: the ND's PLAN centre is the top line of the list, backed up to
+/// the last real waypoint when that line is a pseudo waypoint. Returns the
+/// plan, the leg and whether it is in the alternate.
+pub fn fpln_plan_centre(ui: &UiState, src: &Sources) -> Option<(usize, usize, bool)> {
+    let idx = plan_index(ui, src);
+    let plan = src.plan(idx);
+    let all = fpln_line_data(plan, preds(idx, src), pwps(idx, src));
+    let mut k = ui.fpln_scroll.unwrap_or(0).min(all.len().saturating_sub(1));
+    loop {
+        let d = all.get(k)?;
+        if !d.is_pseudo {
+            if let Some(leg) = d.original_leg_index {
+                return Some((idx, leg, d.is_altn));
+            }
+        }
+        k = k.checked_sub(1)?;
+    }
+}
+
 pub fn fpln_visible_lines(ui: &UiState, src: &Sources) -> (Vec<LineData>, usize, usize) {
     let idx = plan_index(ui, src);
     let plan = src.plan(idx);

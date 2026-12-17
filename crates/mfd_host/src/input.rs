@@ -683,7 +683,7 @@ pub fn kccu_command(ui: &mut UiState, src: &Sources, key: &str) -> (bool, Vec<Ou
         "UP" | "DOWN" if ui.page() == Page::Fpln => {
             let (_, start, total) = model::fpln_visible_lines(ui, src);
             ui.fpln_scroll = Some(if key == "UP" { start.saturating_sub(1) } else { (start + 1).min(total.saturating_sub(1)) });
-            return (true, Vec::new());
+            return (true, plan_centre(ui, src));
         }
         _ => return (false, Vec::new()),
     };
@@ -692,8 +692,17 @@ pub fn kccu_command(ui: &mut UiState, src: &Sources, key: &str) -> (bool, Vec<Ou
         // FBW `f-pln/dest`: the last page of lines, the destination at the bottom.
         let (_, _, total) = model::fpln_visible_lines(ui, src);
         ui.fpln_scroll = Some(total.saturating_sub(model::FPLN_PAGE_LINES));
+        return (true, plan_centre(ui, src));
     }
     (true, Vec::new())
+}
+
+/// `MfdFmsFpln` moves the ND's PLAN centre with the top of the list, so the map
+/// steps one waypoint at a time as the crew scrolls (#118). Nothing issued this
+/// before, and the centre never moved.
+fn plan_centre(ui: &UiState, src: &Sources) -> Vec<Out> {
+    let Some((fp_index, index, in_alternate)) = model::fpln_plan_centre(ui, src) else { return Vec::new() };
+    vec![Out::Fms(HostCommand::SetPlanCentre { side: usize::from(!ui.captain), fp_index, index, in_alternate })]
 }
 
 pub fn key(ui: &mut UiState, src: &Sources, db: Option<&dyn NavDatabase>, k: Key) -> (bool, Vec<Out>) {

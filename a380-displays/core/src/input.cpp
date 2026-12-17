@@ -13,6 +13,8 @@ namespace nd {
 /// Pans a side's OANS map by a screen-space drag (nd/oans.cpp, which owns the
 /// map transform).
 void oans_drag_by(int side, float dx, float dy);
+/// The name of the OANS exit label under a point, "" if none (nd/oans.cpp).
+std::string oans_exit_at(int side, float x, float y);
 }  // namespace nd
 namespace {
 
@@ -169,6 +171,13 @@ public:
         // Started only by a press on the map itself: the control panel sits
         // below it, and a press that landed on a button is that button's.
         if (kind == PointerKind::Down && hit < 0 && y < MAP_BOTTOM) {
+            // A press on an exit label picks that exit for BTV rather than
+            // dragging the map; nothing could pick one before (#119).
+            std::string exit = a380::nd::oans_exit_at(side_, (float)x, (float)y);
+            if (!exit.empty()) {
+                out.push_back({'H', std::string("H:A380D_OANS_") + (side_ == 1 ? "R" : "L") + "_PICKEXIT_" + exit, 1.0, 0.0});
+                return true;
+            }
             dragging_ = true;
             last_ = {x, y};
             return true;

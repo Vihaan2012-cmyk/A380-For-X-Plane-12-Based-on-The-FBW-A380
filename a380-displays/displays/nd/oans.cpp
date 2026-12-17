@@ -50,6 +50,43 @@ void oans_drag_by(int side, float dx, float dy) {
     p.fY += dy;
 }
 
+// The exit labels drawn this frame, per side, so a press on one can pick it for
+// BTV: only the renderer knows where a label ended up on screen.
+struct ExitSpot {
+    std::string name;
+    SkPoint at;
+};
+static std::mutex g_exits_mu;
+static std::map<int, std::vector<ExitSpot>> g_exits;
+
+static void oans_exits_begin(int side) {
+    std::lock_guard<std::mutex> lock(g_exits_mu);
+    g_exits[side].clear();
+}
+
+static void oans_note_exit(int side, const std::string& name, float x, float y) {
+    std::lock_guard<std::mutex> lock(g_exits_mu);
+    g_exits[side].push_back({name, {x, y}});
+}
+
+std::string oans_exit_at(int side, float x, float y) {
+    std::lock_guard<std::mutex> lock(g_exits_mu);
+    auto it = g_exits.find(side);
+    if (it == g_exits.end()) return {};
+    // A finger's width: the labels are small and sit close together.
+    float best = 32.f * 32.f;
+    std::string name;
+    for (const auto& e : it->second) {
+        float dx = e.at.fX - x, dy = e.at.fY - y;
+        float d = dx * dx + dy * dy;
+        if (d < best) {
+            best = d;
+            name = e.name;
+        }
+    }
+    return name;
+}
+
 void oans_drag_clear(int side) {
     std::lock_guard<std::mutex> lock(g_drag_mu);
     g_drag.erase(side);
@@ -1327,6 +1364,7 @@ void draw_oans(SkCanvas& canvas, const Inputs& in, const Frame& f) {
         std::string btv_rwy = rwy_of("oansSelectedLandingRunway");
         if (btv_rwy == "-") btv_rwy.clear();
         std::string fms_dep = rwy_of("fmsDepartureRunway"), fms_ldg = rwy_of("fmsLandingRunway");
+        oans_exits_begin(f.side);
         for (auto& l : ap->labels) {
             const bool vis = label_visible(l, arc, zoom, btv_rwy);
             if (!vis && l.style != 4) continue;
@@ -1346,6 +1384,7 @@ void draw_oans(SkCanvas& canvas, const Inputs& in, const Frame& f) {
             float x = m.getScaleX() * l.pos.fX + m.getSkewX() * l.pos.fY + m.getTranslateX();
             float y = m.getSkewY() * l.pos.fX + m.getScaleY() * l.pos.fY + m.getTranslateY();
             if (x < 0 || x > 768 || y < 0 || y > 768) continue;
+            if (l.exit_line && vis) oans_note_exit(f.side, l.text, x, y);
             if (l.style == 4) {
                 float hd = (float)(f.mode == 4 ? 0.0 : f.up_true_deg);
                 const SkPoint sp = snap_device(canvas, {x, y});

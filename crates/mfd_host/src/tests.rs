@@ -230,6 +230,33 @@ fn a_kccu_types_only_into_its_own_sides_focused_field() {
 }
 
 #[test]
+/// `MfdFmsFpln` moves the ND's PLAN centre with the top of the list. The
+/// command existed and the EFIS interface handled it, but nothing issued it,
+/// so the map never stepped through the waypoints (#118).
+#[test]
+fn scrolling_the_fpln_steps_the_nd_plan_centre_one_waypoint_at_a_time() {
+    use fms_host::command::HostCommand;
+    let s = snapshot();
+    let src = Sources::from_snapshot(&s, sources::NO_VARS, &[]);
+    let mut m = Mfd::default();
+    assert!(m.kccu_command(false, &src, "FPLN").0);
+    m.build(&src);
+
+    let centre = |out: &[crate::Out]| {
+        out.iter().find_map(|o| match o {
+            crate::Out::Fms(HostCommand::SetPlanCentre { side, index, .. }) => Some((*side, *index)),
+            _ => None,
+        })
+    };
+
+    let first = centre(&m.kccu_command(false, &src, "DOWN").1).expect("a plan centre on the first step");
+    assert_eq!(first.0, 0, "the captain's KCCU moves the captain's ND");
+    let second = centre(&m.kccu_command(false, &src, "DOWN").1).expect("and on the next");
+    assert!(second.1 >= first.1, "stepping down never walks back up the plan");
+    let back = centre(&m.kccu_command(false, &src, "UP").1).expect("and coming back up");
+    assert!(back.1 <= second.1, "stepping up never walks forward");
+}
+
 fn kccu_page_keys_open_fbws_pages_and_arrows_scroll_the_fpln() {
     let s = snapshot();
     let src = Sources::from_snapshot(&s, sources::NO_VARS, &[]);
