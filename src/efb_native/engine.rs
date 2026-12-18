@@ -1536,7 +1536,18 @@ impl<B: Backend> Efb<B> {
             "refuel" => {
                 self.study_action(json!({ "kind": "efbPress", "name": "refuel/start_stop" }));
             }
-            "simbrief" => self.simbrief_load(),
+            "simbrief" => {
+                self.simbrief_load();
+            }
+            // The flight plan page's own button: take the OFP figures and start loading with them (#122).
+            "loadnow" => {
+                if self.simbrief_load() {
+                    self.study_action(json!({ "kind": "efbSet", "name": "payload/boarding_started", "value": 1.0 }));
+                    if efb_value("refuel/started") != Some(1.0) {
+                        self.study_action(json!({ "kind": "efbPress", "name": "refuel/start_stop" }));
+                    }
+                }
+            }
             other => {
                 if let Some((name, v)) = other.rsplit_once(':') {
                     if let Ok(v) = v.parse::<f64>() {
@@ -1547,10 +1558,10 @@ impl<B: Backend> Efb<B> {
         }
     }
 
-    fn simbrief_load(&mut self) {
+    fn simbrief_load(&mut self) -> bool {
         let Some(ofp) = self.ofp.clone() else {
             self.show("Fetch the OFP on the Flight Plan page first");
-            return;
+            return false;
         };
         let f = |v: &Value| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())).unwrap_or(0.0);
         let to_kg = if ofp["params"]["units"].as_str() == Some("lbs") { 0.453_592_37 } else { 1.0 };
@@ -1564,9 +1575,11 @@ impl<B: Backend> Efb<B> {
             "freightKg": f(&w["freight_added"]) * to_kg,
             "blockFuelKg": f(&ofp["fuel"]["plan_ramp"]) * to_kg,
         });
-        if self.study_action(body) {
+        let sent = self.study_action(body);
+        if sent {
             self.show("Loading the SimBrief payload and fuel");
         }
+        sent
     }
 
     fn fail_act(&mut self, arg: &str) {

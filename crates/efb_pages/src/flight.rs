@@ -259,7 +259,7 @@ pub fn flight_plan_content(m: &EfbModel, view: &FlightPlanView) -> Node {
         .child(
             el("div", "row")
                 .style("margin-top:6px")
-                .child(button("", "Load passengers, cargo and fuel now").attr("type", "button"))
+                .child(button("", "Load passengers, cargo and fuel now").attr("type", "button").act("efb:loadnow"))
                 .child(span("label dim", &view.loaded).style("margin-left:8px")),
         )
         .child(label("label dim", "The route goes into the FMS with INIT > CPNY F-PLN REQUEST on the MFD.").style("margin-top:4px"))
@@ -270,6 +270,15 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// #122: the button was built with no action, so pressing it did nothing.
+    #[test]
+    fn the_load_now_button_carries_an_action() {
+        let mut m = EfbModel::default();
+        m.ofp = Some(json!({ "general": {}, "origin": {}, "destination": {}, "fuel": {}, "weights": {}, "times": {}, "params": {} }));
+        let page = flight_plan_content(&m, &FlightPlanView::default());
+        let json = serde_json::to_string(&page).unwrap();
+        assert!(json.contains("efb:loadnow"), "the load button lost its action: {json}");
+    }
     #[test]
     fn js_number_semantics() {
         assert_eq!(js_num(&json!(""), 0), "--");
