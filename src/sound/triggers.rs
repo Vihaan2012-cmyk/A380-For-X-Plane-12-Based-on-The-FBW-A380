@@ -119,6 +119,17 @@ fn variable_of(el: &xml::Element) -> Option<(String, bool)> {
     }
 }
 
+/// A ground roll gated only on the gear being down keeps rumbling in the air, where GROUND VELOCITY is the ground speed (#59).
+fn ground_roll_needs_wheels(continuous: bool, rtpcs: &[RtpcInput], mut requires: Vec<Require>) -> Vec<Require> {
+    let ground_roll = continuous && !rtpcs.is_empty() && rtpcs.iter().all(|r| r.name == "SIMVAR_GROUND_VELOCITY");
+    if ground_roll && !requires.iter().any(|r| r.variable == ON_GROUND) {
+        requires.push(Require { variable: ON_GROUND.to_owned(), is_local: false, lower: Some(1.), upper: None });
+    }
+    requires
+}
+
+const ON_GROUND: &str = "SIM ON GROUND";
+
 fn rtpc_inputs(sound: &xml::Element) -> Vec<RtpcInput> {
     sound
         .children
@@ -222,6 +233,8 @@ pub fn parse(text: &str) -> Result<SoundXml, String> {
                             Some(Require { variable, is_local, lower: bound("LowerBound"), upper: bound("UpperBound") })
                         })
                         .collect();
+                    let rtpcs = rtpc_inputs(sound);
+                    let requires = ground_roll_needs_wheels(continuous, &rtpcs, requires);
                     let outside = sound.attr("ViewPoint").is_some_and(|v| v.trim().eq_ignore_ascii_case("Outside"));
                     let inside_only = sound.attr("ViewPoint").is_some_and(|v| v.trim().eq_ignore_ascii_case("Inside"));
                     out.triggers.push(Trigger {
@@ -234,7 +247,7 @@ pub fn parse(text: &str) -> Result<SoundXml, String> {
                         requires,
                         outside,
                         inside_only,
-                        rtpcs: rtpc_inputs(sound),
+                        rtpcs,
                         node: sound.attr("NodeName").unwrap_or_default(),
                         fade_out_s: number(sound, "FadeOutTime").unwrap_or(0.),
                         stop_delay_s: number(sound, "ContinuousStopDelay").unwrap_or(0.),
@@ -537,5 +550,32 @@ mod tests {
         .unwrap();
         let outside: Vec<(&str, bool)> = s.triggers.iter().map(|t| (t.event.as_str(), t.outside)).collect();
         assert_eq!(outside, [("apuwhineext", true), ("yoke", false), ("V1", false)]);
+    }
+
+    /// #59: the nose-wheel roll is gated only on the gear being down, so with
+    /// the gear extended in the air it kept rumbling, driven by the aircraft's
+    /// own ground speed.
+    #[test]
+    fn a_ground_roll_only_plays_with_weight_on_the_wheels() {
+        const XML: &str = r#"<SoundInfo><SimVarSounds>
+            <Sound WwiseEvent="noseroll380" Continuous="true" SimVar="GEAR ANIMATION POSITION" Index="0">
+                <Range LowerBound="51" />
+                <Requires SimVar="GEAR TOTAL PCT EXTENDED" Index="0"><Range LowerBound="1" /></Requires>
+                <WwiseRTPC SimVar="GROUND VELOCITY" Units="KNOTS" Index="0" RTPCName="SIMVAR_GROUND_VELOCITY" />
+            </Sound>
+            <Sound WwiseEvent="380Geardownwind" Continuous="true" SimVar="GEAR TOTAL PCT EXTENDED" Index="0">
+                <Range LowerBound="0.01" />
+                <WwiseRTPC SimVar="AIRSPEED INDICATED" Units="KNOTS" Index="0" RTPCName="SIMVAR_AIRSPEED_INDICATED" />
+            </Sound>
+        </SimVarSounds></SoundInfo>"#;
+        let s = parse(XML).unwrap();
+        let roll = s.triggers.iter().find(|t| t.event == "noseroll380").unwrap();
+        assert!(roll.requires.iter().any(|r| r.variable == ON_GROUND && r.lower == Some(1.)));
+        let wind = s.triggers.iter().find(|t| t.event == "380Geardownwind").unwrap();
+        assert!(!wind.requires.iter().any(|r| r.variable == ON_GROUND));
+        let mut state = TriggerState::default();
+        assert_eq!(state.step(roll, 100., false), Action::None);
+        assert_eq!(state.step(roll, 100., true), Action::StartLoop);
+        assert_eq!(state.step(roll, 100., false), Action::StopLoop);
     }
 }
