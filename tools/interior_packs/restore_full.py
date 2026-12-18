@@ -46,8 +46,8 @@ class Obj:
                 yield i, int(off), int(cnt)
 
 
-def point_triangle_distance(p, a, b, c):
-    """Distance from each point to its triangle (Ericson's closest point), vectorised."""
+def closest_point_on_triangle(p, a, b, c):
+    """The point on each triangle nearest its own point (Ericson), vectorised."""
     ab, ac, ap = b - a, c - a, p - a
     d1, d2 = (ab * ap).sum(1), (ac * ap).sum(1)
     bp = p - b
@@ -72,7 +72,36 @@ def point_triangle_distance(p, a, b, c):
     bc = c - b
     t_bc = (va <= 0) & ((d4 - d3) >= 0) & ((d5 - d6) >= 0)
     q = e(t_bc, b + bc * ((d4 - d3) / np.where((d4 - d3) + (d5 - d6) == 0, 1, (d4 - d3) + (d5 - d6)))[:, None], q)
-    return np.linalg.norm(p - q, axis=1)
+    return q
+
+
+def point_triangle_distance(p, a, b, c):
+    """Distance from each point to its triangle."""
+    return np.linalg.norm(p - closest_point_on_triangle(p, a, b, c), axis=1)
+
+
+def surface_uv(p, tri_pos, tri_uv):
+    """The UV the target triangle carries at the point on it nearest `p`."""
+    a, b, c = tri_pos[:, 0], tri_pos[:, 1], tri_pos[:, 2]
+    q = closest_point_on_triangle(p, a, b, c)
+    v0, v1, v2 = b - a, c - a, q - a
+    d00, d01, d11 = (v0 * v0).sum(1), (v0 * v1).sum(1), (v1 * v1).sum(1)
+    d20, d21 = (v2 * v0).sum(1), (v2 * v1).sum(1)
+    denom = d00 * d11 - d01 * d01
+    # A target triangle with no area has no barycentric frame; its corners share a UV anyway.
+    scale = d00 * d11
+    flat = (scale <= 0) | (np.abs(denom) <= 1e-10 * scale)
+    v = (d11 * d20 - d01 * d21) / np.where(flat, 1.0, denom)
+    w = (d00 * d21 - d01 * d20) / np.where(flat, 1.0, denom)
+    # q lies on the triangle, so these belong in the simplex; clamp off the rounding.
+    v = np.clip(np.where(flat, 0.0, v), 0.0, 1.0)
+    w = np.clip(np.where(flat, 0.0, w), 0.0, 1.0)
+    total = v + w
+    over = total > 1.0
+    v = np.where(over, v / np.where(over, total, 1.0), v)
+    w = np.where(over, w / np.where(over, total, 1.0), w)
+    u = 1.0 - v - w
+    return u[:, None] * tri_uv[:, 0] + v[:, None] * tri_uv[:, 1] + w[:, None] * tri_uv[:, 2]
 
 
 def assign(full_tris, targets, tol, k=12):
@@ -168,15 +197,17 @@ def write(obj, out_path, new_vt, new_idx, new_tris):
 
 def restore(installed, full, sinks, tol):
     """installed, full: lists of Obj sharing one texture. Returns {path: (vt, idx, tris)} and stats."""
-    tgt_pos, tgt_block = [], []
+    tgt_pos, tgt_uv, tgt_block = [], [], []
     for oi, o in enumerate(installed + sinks):
         for ci, off, cnt in o.blocks():
             tri = o.idx[off:off + cnt].reshape(-1, 3)
             tgt_pos.append(o.vt[tri][:, :, :3])
+            tgt_uv.append(o.vt[tri][:, :, 6:8])
             tgt_block.extend([(oi, ci)] * len(tri))
     if not tgt_pos:
         return {}, None
     targets = np.concatenate(tgt_pos)
+    target_uvs = np.concatenate(tgt_uv)
     f_tris, f_block = [], []
     for o in full:
         for _, off, cnt in o.blocks():
@@ -190,6 +221,17 @@ def restore(installed, full, sinks, tol):
     tgt_id = {b: i for i, b in enumerate(dict.fromkeys(tgt_block))}
     owner, dist, orphans = assign_by_parent(full_tris[:, :, :3], np.array(f_block), targets,
                                             np.array([tgt_id[b] for b in tgt_block]), tol)
+    # The installed objects do not carry the full mesh's UVs: decal baking and the
+    # atlas moved them, so a restored triangle must take the UV of the surface it
+    # lands on rather than the one it arrived with (#95, #102).
+    placed = np.flatnonzero(owner >= 0)
+    for start in range(0, len(placed), 200_000):
+        rows = placed[start:start + 200_000]
+        own = owner[rows]
+        tri_pos, tri_uv = targets[own], target_uvs[own]
+        for corner in range(3):
+            full_tris[rows, corner, 6:8] = surface_uv(full_tris[rows, corner, :3], tri_pos, tri_uv)
+
     per_block = {}
     for t, own in enumerate(owner):
         if own >= 0:
