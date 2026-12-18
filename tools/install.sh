@@ -23,6 +23,8 @@ cd "$(dirname "$0")/.."
 # native-displays draws every screen (the browser screens are gone); set
 # A380_DISPLAYS_PREBUILT to a release's a380_displays.dll to skip building Skia.
 FEATURES="${FBW_FEATURES:-js,native-displays}"
+# Fat LTO bakes the builder's own paths into the binary; keep them out of what ships.
+export RUSTFLAGS="${RUSTFLAGS:--C target-cpu=x86-64-v2} --remap-path-prefix=${USERPROFILE:-$HOME}=~"
 CARGO_TARGET_DIR="$TARGET" cargo +stable-x86_64-pc-windows-gnu build --release --features "$FEATURES"
 case "$(echo "$STAGE" | tr 'A-Z' 'a-z')" in
   *x-plane\ 12/aircraft*) echo "install.sh: FAIL: the staging folder must not be inside X-Plane: $STAGE" >&2; exit 1 ;;
