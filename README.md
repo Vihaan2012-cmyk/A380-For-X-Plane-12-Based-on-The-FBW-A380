@@ -21,7 +21,7 @@ Open an [issue](https://github.com/Vihaan2012-cmyk/A380-For-X-Plane-12-Based-on-
 
 ## Credits
 
-Based on the FlyByWire A380X by [FlyByWire Simulations](https://flybywiresim.com/). The cockpit displays run on the JS Library for X-Plane ([xplane-js/](xplane-js/)), written independently for this port.
+Based on the FlyByWire A380X by [FlyByWire Simulations](https://flybywiresim.com/). The cockpit displays are drawn natively in C++ ([a380-displays/](a380-displays/)), written for this port.
 
 Not made, endorsed or supported by FlyByWire Simulations, Microsoft, Laminar Research or Airbus.
 

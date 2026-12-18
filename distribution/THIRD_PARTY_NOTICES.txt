@@ -25,8 +25,10 @@ supported by FlyByWire Simulations, Microsoft, Laminar Research or Airbus.
 2. Microsoft Flight Simulator
    FlyByWire's A380X is an add-on for Microsoft Flight Simulator. This port
    contains no Microsoft Flight Simulator models or textures: those are
-   FlyByWire's own. Its instruments run on the JS Library for X-Plane
-   (xplane-js/ in this repository), written independently for this port. A
+   FlyByWire's own. Its instruments are drawn by this port's own native
+   display library (a380-displays/ in this repository), which uses no part
+   of that framework. The JS library the instruments ran on before it
+   (xplane-js/) was written independently for this port as well: a
    file-by-file similarity check against Microsoft's MSFS avionics framework
    found no copied code; the report is xplane-js/lib/gate_all.json. Earlier
    releases used xp-kit, which a
