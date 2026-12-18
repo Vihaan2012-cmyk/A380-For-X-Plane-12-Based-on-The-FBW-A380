@@ -193,6 +193,22 @@ fn text_field_focus_keyboard_and_commit() {
     let _ = std::fs::remove_file(&efb.backend.path);
 }
 
+/// #125: the failures and breakers lists must sit inside a scroll container,
+/// or the wheel has nothing to move and `failures_scroll_top` stays at zero.
+#[test]
+fn the_failures_and_breakers_pages_scroll() {
+    let _g = crate::failures::tests::serial();
+    for tab in ["failures", "breakers"] {
+        let mut efb = Efb::new(FileBackend::new(tab));
+        efb.locked = false;
+        efb.activate(&format!("tab:{tab}"));
+        page(&mut efb);
+        let nodes = efb.nodes().to_vec();
+        let scrollers = nodes.iter().filter(|n| n.scroller.is_some()).count();
+        assert!(scrollers > 0, "{tab} has no scroll container at all");
+    }
+}
+
 #[test]
 fn drag_scrolls_instead_of_tapping_and_wheel_scrolls() {
     let mut efb = Efb::new(FileBackend::new("drag"));

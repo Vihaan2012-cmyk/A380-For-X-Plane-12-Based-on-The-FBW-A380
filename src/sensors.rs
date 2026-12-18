@@ -783,6 +783,8 @@ pub struct Sensors {
     on_noisy: Option<DataRef>,
     fires: Option<DataRef>,
     baro_stby: Option<DataRef>,
+    alt_stby: Option<DataRef>,
+    pressure_alt: Option<DataRef>,
     // hpath, psi, mag_psi, alpha, longitude, beacon, pushback
     scalars: Vec<Option<DataRef>>,
     // Variables.
@@ -898,6 +900,8 @@ impl Sensors {
             on_noisy: find("sim/flightmodel2/gear/on_noisy"),
             fires: find("sim/cockpit2/annunciators/engine_fires"),
             baro_stby: find("sim/cockpit2/gauges/actuators/barometer_setting_in_hg_stby"),
+            alt_stby: find("sim/cockpit2/gauges/indicators/altitude_ft_stby"),
+            pressure_alt: find("sim/flightmodel2/position/pressure_altitude"),
             scalars: find_all(
                 xplm,
                 &[
@@ -1019,7 +1023,12 @@ impl Sensors {
         }
         // KOHLSMAN SETTING MB:3: the standby altimeter's own baro setting.
         if let Some(d) = self.baro_stby {
-            vars.write_from_xplane(&self.kohlsman_mb_3, kohlsman_mb_from_inhg(xplm.get_f(d) as f64));
+            let hpa = kohlsman_mb_from_inhg(xplm.get_f(d) as f64);
+            vars.write_from_xplane(&self.kohlsman_mb_3, hpa);
+            // The ISIS reads INDICATED ALTITUDE:3, which X-Plane leaves at zero (#127).
+            if let (Some(alt), Some(pa)) = (self.alt_stby, self.pressure_alt) {
+                xplm.set_f(alt, indicated_altitude_ft(xplm.get_d(pa), hpa) as f32);
+            }
         }
         if let (Some(g), Some(grass), Some(noisy)) = (ints(self.on_ground), ints(self.on_grass), ints(self.on_noisy)) {
             vars.write_from_xplane(&self.surface, surface_type(&g, &grass, &noisy));
@@ -1241,6 +1250,23 @@ const INHG_TO_MBAR: f64 = 33.863_886_666_67;
 /// ISISlegacy/PressureIndicator.tsx:16-17, the standby altimeter). X-Plane's
 /// `barometer_setting_in_hg_stby` is the standby instrument's own baro
 /// setting, in inches of mercury; MSFS wants millibars.
+/// What an altimeter set to `setting_hpa` reads at this pressure altitude, by the ISA
+/// relation an altimeter itself follows. X-Plane leaves the standby altimeter's own
+/// indicator at zero, so the ISIS had nothing to show (#127).
+pub fn indicated_altitude_ft(pressure_altitude_ft: f64, setting_hpa: f64) -> f64 {
+    const ISA_FT: f64 = 145_366.45;
+    const ISA_EXP: f64 = 0.190_284;
+    const STD_HPA: f64 = 1013.25;
+    if !setting_hpa.is_finite() || setting_hpa <= 0. || !pressure_altitude_ft.is_finite() {
+        return pressure_altitude_ft;
+    }
+    let ratio = 1. - pressure_altitude_ft / ISA_FT;
+    if ratio <= 0. {
+        return pressure_altitude_ft;
+    }
+    let static_hpa = STD_HPA * ratio.powf(1. / ISA_EXP);
+    ISA_FT * (1. - (static_hpa / setting_hpa).powf(ISA_EXP))
+}
 pub fn kohlsman_mb_from_inhg(in_hg: f64) -> f64 {
     in_hg * INHG_TO_MBAR
 }
@@ -1638,6 +1664,27 @@ mod tests {
         assert!((accel_body_z_m_s2(-0.5) - (-0.5 * G_TO_M_S2)).abs() < 1e-9);
     }
 
+    /// #127: the ISIS altitude tape sat at zero. The standby altimeter now reads
+    /// pressure altitude through its own baro setting, the way an altimeter does.
+    #[test]
+    fn the_standby_altimeter_reads_its_own_baro_setting() {
+        // Standard setting: the altimeter reads pressure altitude exactly.
+        for pa in [0., 1_500., 10_000., 37_000.] {
+            assert!((indicated_altitude_ft(pa, 1013.25) - pa).abs() < 0.5, "{pa} ft at STD");
+        }
+        // About 27 ft per hPa near sea level, and the altimeter reads higher on a higher setting.
+        let up = indicated_altitude_ft(0., 1023.25);
+        assert!((up - 271.).abs() < 6., "+10 hPa at sea level gave {up} ft");
+        assert!(indicated_altitude_ft(0., 1003.25) < -250.);
+        // A higher setting always reads higher, at any altitude.
+        for pa in [0., 10_000., 30_000.] {
+            let (lo, mid, hi) = (indicated_altitude_ft(pa, 990.), indicated_altitude_ft(pa, 1013.25), indicated_altitude_ft(pa, 1030.));
+            assert!(lo < mid && mid < hi, "{pa} ft: {lo} < {mid} < {hi}");
+        }
+        // Nonsense in, pressure altitude out.
+        assert_eq!(indicated_altitude_ft(5_000., 0.), 5_000.);
+        assert_eq!(indicated_altitude_ft(5_000., f64::NAN), 5_000.);
+    }
     #[test]
     fn kohlsman_mb_from_inhg_converts_standby_baro_to_millibars() {
         // 29.92 inHg standard is ~1013.25 mbar.
