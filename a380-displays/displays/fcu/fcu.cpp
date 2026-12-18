@@ -204,7 +204,7 @@ private:
         static const char* bot[5] = {"", "WX", "TERR", "TRAF", ""};
         auto navaid = [&](int n) {
             int m = (int)in.var(p + "NAVAID_" + std::to_string(n) + "_MODE");
-            static const char* kind[3] = {"POINTER", "VOR", "ADF"};
+            static const char* kind[3] = {"POINTER", "ADF", "VOR"};
             return std::string(kind[std::clamp(m, 0, 2)]) + std::to_string(n);
         };
         for (int row = 0; row < 2; row++)

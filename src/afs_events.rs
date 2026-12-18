@@ -99,6 +99,23 @@ pub enum Event {
 
 /// A pushbutton on an EFIS control panel, as `A32NX.FCU_EFIS_<side>_<name>_PUSH`
 /// names it (SimConnectInterface.cpp:2633-2725).
+/// Events the cockpit panel raises that no FCU input carries, waiting for the
+/// next tick to hand them to the pages (`native_page_state`).
+static PANEL_HEVENTS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn push_panel_hevent(name: String) {
+    if let Ok(mut q) = PANEL_HEVENTS.lock() {
+        if q.len() < 64 {
+            q.push(name);
+        }
+    }
+}
+
+/// The panel's own H events since the last tick.
+pub fn take_panel_hevents() -> Vec<String> {
+    PANEL_HEVENTS.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum EfisButton {
     Vv,
@@ -778,6 +795,9 @@ enum ButtonWatch {
     Pressed(EfisButton),
     Filter,
     Overlay,
+    /// The glareshield CHRONO button, which the FCU knows nothing about: it
+    /// starts and stops the chronometer on that side's ND instead.
+    Chrono,
 }
 
 impl ButtonWatch {
@@ -791,6 +811,7 @@ impl ButtonWatch {
             ButtonWatch::Pressed(b) => (was == 0.).then_some(b),
             ButtonWatch::Filter => [EfisButton::Wpt, EfisButton::Vord, EfisButton::Ndb].get((selected as usize).checked_sub(1)?).copied(),
             ButtonWatch::Overlay => [EfisButton::Wx, EfisButton::Terr].get((selected as usize).checked_sub(1)?).copied(),
+            ButtonWatch::Chrono => None,
         }
     }
 }
@@ -813,6 +834,14 @@ impl ButtonVar {
 
     fn poll(&mut self, xplm: &Xplm) {
         let Some(value) = self.read(xplm) else { return };
+        if matches!(self.watch, ButtonWatch::Chrono) {
+            if self.baseline == Some(0.) && value != 0. {
+                let side = if self.side == 0 { "L" } else { "R" };
+                push_panel_hevent(format!("A32NX_EFIS_{side}_CHRONO_PUSHED"));
+            }
+            self.baseline = Some(value);
+            return;
+        }
         if let Some(button) = self.baseline.and_then(|was| self.watch.pushed(was, value)) {
             crate::diag::event("efis", &format!("{} {:?} -> {value}: {button:?} pushed on side {}", self.path, self.baseline, self.side));
             send_from_panel(Event::FcuEfisButton(self.side, button));
@@ -876,6 +905,9 @@ impl EfisButtons {
             add(format!("fbw/A32NX_EFIS_{s}_NAVAID_1_MODE"), ButtonWatch::Toggle(EfisButton::Navaid1));
             add(format!("fbw/A32NX_EFIS_{s}_NAVAID_2_MODE"), ButtonWatch::Toggle(EfisButton::Navaid2));
             add(format!("fbw/cockpit/PUSH_EFIS_{cockpit}_TAXI"), ButtonWatch::Pressed(EfisButton::Taxi));
+            // The ND chronometer. FlyByWire's ND listens for an H event that the
+            // A380's panel never sends, so pressing this did nothing at all (#126).
+            add(format!("fbw/cockpit/PUSH_GLARESHIELD_{cockpit}_CHRONO"), ButtonWatch::Chrono);
         }
         Self { vars, metric_alt: MetricAltButton { dataref: None, baseline: None } }
     }
@@ -1394,5 +1426,36 @@ mod tests {
         let mut inputs = EventInputs::default();
         inputs.apply(Event::AutoThrottleToGa);
         assert!(!inputs.throttles.athr_push && !inputs.throttles.athr_disconnect);
+    }
+}
+
+#[cfg(test)]
+mod chrono_button_tests {
+    use super::*;
+
+    /// The ND chronometer is started by the glareshield CHRONO button. It
+    /// listens for an H event, and the A380's panel does not send one, so
+    /// until this was wired the button did nothing whatever (#126).
+    #[test]
+    fn the_glareshield_chrono_button_is_watched_on_both_sides() {
+        let b = EfisButtons::new();
+        for (side, cockpit) in [(0usize, "CS"), (1, "FO")] {
+            let path = format!("fbw/cockpit/PUSH_GLARESHIELD_{cockpit}_CHRONO");
+            let v = b.vars.iter().find(|v| v.path == path).unwrap_or_else(|| panic!("nothing watches {path}"));
+            assert_eq!(v.side, side);
+            assert!(matches!(v.watch, ButtonWatch::Chrono));
+        }
+        // It is not one of the FCU's EFIS buttons, so it carries none of them.
+        assert!(ButtonWatch::Chrono.pushed(0., 1.).is_none());
+    }
+
+    /// What the button raises reaches the pages through the same queue the
+    /// JavaScript bridge's events use.
+    #[test]
+    fn a_panel_event_is_handed_over_once() {
+        let _ = take_panel_hevents();
+        push_panel_hevent("A32NX_EFIS_L_CHRONO_PUSHED".into());
+        assert_eq!(take_panel_hevents(), vec!["A32NX_EFIS_L_CHRONO_PUSHED".to_string()]);
+        assert!(take_panel_hevents().is_empty(), "taken twice would press it twice");
     }
 }

@@ -2882,6 +2882,7 @@ impl Plugin {
         #[cfg(feature = "js")]
         {
             let mut h_events = js_bridge::take_hevents();
+            h_events.extend(afs_events::take_panel_hevents());
             let provider_events = js_bridge::take_provider_events();
             let mut events: Vec<(String, f64)> = Vec::new();
             #[cfg(feature = "native-displays")]
