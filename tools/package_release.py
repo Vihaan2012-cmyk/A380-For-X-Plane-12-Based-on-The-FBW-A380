@@ -77,7 +77,7 @@ SASL_SHA256 = "f48d71adde3244e091c561ac6f9892b1dead3d98508d779ffb538224a50cceec"
 SOUND_PACK_URL = "https://mega.nz/file/a4IUHByK#0a5HymbXbkhJYQfphs9SYyTBduyRgXJI36C3UiRtlJQ"
 SND = "fmod/A380.snd"
 SND_ALSO: list[str] = []
-DEFAULT_SOUND_PACK = Path.home() / "Downloads" / "A380_Sp(RR)(P)(C).zip"
+DEFAULT_SOUND_PACK = Path(os.environ.get("FBW_SOUND_PACK") or Path.home() / "Downloads" / "A380_Sp(RR)(P)(C).zip")
 FROM_XPLANE = [
     *[{"kind": "build_acf", "template": f"{LAMINAR_A330}/A330.acf", "patch": acf + "patch", "to": acf} for acf in SHIPPED_ACFS],
     {"kind": "download", "url": FCU_FONT_URL, "sha256": FCU_FONT_SHA256, "to": FCU_FONT},
