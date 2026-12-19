@@ -204,8 +204,24 @@ fn the_failures_and_breakers_pages_scroll() {
         efb.activate(&format!("tab:{tab}"));
         page(&mut efb);
         let nodes = efb.nodes().to_vec();
-        let scrollers = nodes.iter().filter(|n| n.scroller.is_some()).count();
-        assert!(scrollers > 0, "{tab} has no scroll container at all");
+        let id = if tab == "failures" { "failures-content" } else { "breakers-content" };
+        let Some(mut at) = nodes.iter().position(|n| n.id.as_deref() == Some(id)) else {
+            panic!("{tab}: no {id} node");
+        };
+        // What `failures_scroll_top` walks: the list only moves if one of its own
+        // ancestors is a scroll container (#125).
+        let mut found = None;
+        loop {
+            if nodes[at].scroller.is_some() {
+                found = nodes[at].scroller.clone();
+                break;
+            }
+            match nodes[at].parent {
+                Some(p) => at = p,
+                None => break,
+            }
+        }
+        assert!(found.is_some(), "{tab}: {id} has no scroll container above it, so the wheel has nothing to move");
     }
 }
 
