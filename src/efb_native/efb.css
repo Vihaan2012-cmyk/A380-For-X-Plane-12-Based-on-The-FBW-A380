@@ -134,12 +134,14 @@
   #tab-study.active { display: flex; }
   .study-offline { margin: 20px 56px; }
   .study-layout { flex: 1; min-height: 0; display: grid; grid-template-columns: clamp(140px, 16vw, 210px) minmax(0, 1fr); gap: 0; padding: 0 var(--gutter); }
-  .study-nav { overflow-y: auto; border-right: 2px solid var(--line-dim); padding-right: 10px; }
+  .study-nav { min-height: 0; overflow-y: auto; border-right: 2px solid var(--line-dim); padding-right: 10px; }
   .study-nav-group { color: var(--heading); text-transform: uppercase; font-size: 12px; margin: 14px 0 4px; letter-spacing: 0.5px; }
   .study-nav button { display: block; width: 100%; text-align: left; background: transparent; border: 0; color: var(--text-dim); padding: 6px 8px; font: clamp(11px, 0.85vw, 13px) "Segoe UI"; text-transform: none; cursor: pointer; min-width: 0; overflow-wrap: anywhere; }
   .study-nav button:hover { color: var(--text); background: rgba(255,255,255,0.05); }
   .study-nav button.active { color: var(--accent); font-weight: 700; }
-  .study-main { min-width: 0; overflow-y: auto; padding: 10px 16px 30px; }
+  /* A grid item's automatic minimum is its content, so without min-height a scroll
+     container grows to fit instead of scrolling: the failures list would not move (#125). */
+  .study-main { min-width: 0; min-height: 0; overflow-y: auto; padding: 10px 16px 30px; }
   .study-toolbar { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }
   .study-toolbar input[type=text] { width: auto; flex: 1; min-width: 160px; }
   .study-groups { display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-start; }

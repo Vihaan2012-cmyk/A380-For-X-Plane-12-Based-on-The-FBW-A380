@@ -280,8 +280,11 @@ void compute_style(Node& n) {
     s->nowrap = ws == "nowrap" || ws == "pre";
     s->pre = ws == "pre" || ws == "pre-wrap";
     s->pre_newlines = ws == "pre" || ws == "pre-wrap" || ws == "pre-line";
-    std::string ov = g("overflow");
-    s->overflow_clip = ov == "hidden" || ov == "clip" || ov == "auto" || ov == "scroll";
+    // overflow-y is what almost every scroll container in the EFB stylesheet
+    // declares; reading only the shorthand left them sized to their content, so
+    // nothing could scroll (#125, #104).
+    auto scrolls = [](const std::string& v) { return v == "hidden" || v == "clip" || v == "auto" || v == "scroll"; };
+    s->overflow_clip = scrolls(g("overflow")) || scrolls(g("overflow-y")) || scrolls(g("overflow-x"));
     s->grid_cols = parse_tracks(n.get("grid-template-columns"));
     n.st = s;
 }
