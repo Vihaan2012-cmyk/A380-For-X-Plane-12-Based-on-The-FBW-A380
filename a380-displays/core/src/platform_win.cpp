@@ -18,12 +18,11 @@ sk_sp<SkFontMgr> font_manager() {
     return SkFontMgr_New_DirectWrite();
 }
 
-std::string default_font_dir() {
-    return "D:/Steam Games/steamapps/common/X-Plane 12/Aircraft/A380 for X-Plane 12/html_ui/Fonts";
-}
+// Relative to X-Plane's own folder, as every other platform already is: the
+// plugin passes A380_FONT_DIR and A380_AMDB_DIR anyway, and a build machine's
+// install path has no business shipping inside the library.
+std::string default_font_dir() { return "html_ui/Fonts"; }
 
-std::string default_amdb_dir() {
-    return "D:/Steam Games/steamapps/common/X-Plane 12/Output/fbw-a380x/amdb";
-}
+std::string default_amdb_dir() { return "Output/fbw-a380x/amdb"; }
 
 }  // namespace a380::platform

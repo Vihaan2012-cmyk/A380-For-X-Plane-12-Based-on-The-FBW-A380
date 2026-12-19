@@ -170,7 +170,18 @@ private:
             if (s != stems_.end())
                 if (auto tf = load(s->second)) return tf;
         }
-        if (!mgr_) return nullptr;
+        // Every platform but Windows builds an empty font manager, so a family it
+        // does not ship - Segoe UI, system-ui, sans-serif - resolved to nothing and
+        // the text drew no glyphs at all (#133). Fall back on a bundled face.
+        auto bundled = [&]() -> sk_sp<SkTypeface> {
+            for (auto& fam : split_families(css)) {
+                std::string l = lower(fam);
+                if (l == "monospace" || l == "ui-monospace" || l == "consolas" || l == "cascadia mono")
+                    if (auto tf = from_table("jetbrains mono", weight)) return tf;
+            }
+            return from_table("manrope", weight);
+        };
+        if (!mgr_) return bundled();
         SkFontStyle style(weight, SkFontStyle::kNormal_Width, SkFontStyle::kUpright_Slant);
         for (auto& fam : split_families(css)) {
             std::string name = fam;
@@ -181,6 +192,7 @@ private:
             if (auto tf = mgr_->matchFamilyStyle(name.c_str(), style)) return tf;
         }
         if (auto tf = mgr_->matchFamilyStyle("Arial", style)) return tf;
+        if (auto tf = bundled()) return tf;
         return mgr_->legacyMakeTypeface(nullptr, style);
     }
 
