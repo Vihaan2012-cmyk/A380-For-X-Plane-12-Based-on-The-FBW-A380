@@ -137,6 +137,36 @@ pub fn max_scroll(nodes: &[NodeInfo], boxes: &[Rect], idx: usize) -> f64 {
     (bottom + nodes[idx].padding_bottom - own.bottom()).max(0.0)
 }
 
+/// What `max_scroll` saw: how many boxed nodes counted as inside this scroller,
+/// and the furthest bottom among them. A scroller that cannot move while rows sit
+/// below it is why a list will not scroll (#125), and these two say which it is:
+/// nothing counted as inside, or everything counted and still fitted.
+pub fn scroll_extent(nodes: &[NodeInfo], boxes: &[Rect], idx: usize) -> (usize, f64) {
+    let Some(own) = boxes.get(idx) else { return (0, 0.0) };
+    let (mut counted, mut bottom) = (0usize, own.y);
+    for j in idx + 1..nodes.len().min(boxes.len()) {
+        if nodes[j].hidden || nodes[j].fixed {
+            continue;
+        }
+        let mut p = nodes[j].parent;
+        let mut inside = false;
+        while let Some(pi) = p {
+            if pi == idx {
+                inside = true;
+                break;
+            }
+            if nodes[pi].clips || nodes[pi].fixed {
+                break;
+            }
+            p = nodes[pi].parent;
+        }
+        if inside && boxes[j].h > 0.0 {
+            counted += 1;
+            bottom = bottom.max(boxes[j].bottom());
+        }
+    }
+    (counted, bottom)
+}
 pub fn find_id(nodes: &[NodeInfo], id: &str) -> Option<usize> {
     nodes.iter().position(|n| n.id.as_deref() == Some(id) || n.scroller.as_deref() == Some(id))
 }

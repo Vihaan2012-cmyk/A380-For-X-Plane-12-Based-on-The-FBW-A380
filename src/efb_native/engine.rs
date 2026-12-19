@@ -305,6 +305,8 @@ pub struct Efb<B: Backend> {
     saves_name: String,
     modal: Option<Modal>,
     pub scrolls: Scrolls,
+    /// Scrollers already reported as stuck, so the line appears once each.
+    scroll_zero_logged: std::collections::BTreeSet<String>,
     press: Option<Press>,
     boxes: Vec<Rect>,
     built: Option<Built>,
@@ -435,6 +437,7 @@ impl<B: Backend> Efb<B> {
             saves_name: String::new(),
             modal: None,
             scrolls: Scrolls::default(),
+            scroll_zero_logged: Default::default(),
             press: None,
             boxes: Vec::new(),
             built: None,
@@ -705,6 +708,20 @@ impl<B: Backend> Efb<B> {
             if let Some(id) = &n.scroller {
                 let max = hit::max_scroll(&nodes, &self.boxes, i);
                 self.scrolls.set_max(id, max);
+                // A scroller stuck at max 0 is a list that will not move however
+                // it is dragged or wheeled (#125). Say what it measured, once per
+                // scroller per tab, so a report pins it without a debugger.
+                if max <= 0.0 && !self.scroll_zero_logged.contains(id) {
+                    let (counted, bottom) = hit::scroll_extent(&nodes, &self.boxes, i);
+                    if counted > 0 {
+                        self.scroll_zero_logged.insert(id.clone());
+                        let own = self.boxes.get(i).copied().unwrap_or_default();
+                        crate::log(&format!(
+                            "efb: {} on tab {} cannot scroll: box {:.0}x{:.0} at y {:.0}, {counted} boxes inside reaching y {bottom:.0}",
+                            id, self.tab, own.w, own.h, own.y
+                        ));
+                    }
+                }
             }
         }
     }
@@ -1788,6 +1805,7 @@ impl<B: Backend> Efb<B> {
             return;
         }
         self.tab = tab.to_string();
+        self.scroll_zero_logged.clear();
         self.last_poll = f64::NEG_INFINITY;
         if tab == "flightplan" && self.fp_user.is_empty() {
             self.fp_user = self.setting("CONFIG_OVERRIDE_SIMBRIEF_USERID");
