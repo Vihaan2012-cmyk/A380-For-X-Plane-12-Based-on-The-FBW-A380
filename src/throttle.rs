@@ -494,6 +494,8 @@ pub struct Throttles {
     /// What drove each lever last tick, logged on change (a lever "stuck in CL" shows its source).
     source: [&'static str; 4],
     source_quiet: [f64; 4],
+    /// Seconds each reverser has been selecting reverse from its own read-back alone.
+    held_by_lever: [f64; 2],
     /// Seconds until the cockpit datarefs are looked for again.
     retry: f64,
 }
@@ -551,6 +553,7 @@ impl Throttles {
             source: [""; 4],
             source_quiet: [0.; 4],
             retry: 0.,
+            held_by_lever: [0.; 2],
         }
     }
 
@@ -608,9 +611,24 @@ impl Throttles {
                     if let Some(v) = self.reversers[r].moved(xplm) {
                         if v > 0.001 {
                             angle = Some(TLA_REVERSE * (v as f64).clamp(0., 1.));
+                            // A deployed reverser lever selects reverse from its own position. With
+                            // the reverse command let go, that is the only thing still asking for it
+                            // and nothing can stow it: the tester's "they open but do not close".
+                            if reverse & (1 << i) == 0 {
+                                self.held_by_lever[r] += delta;
+                                if self.held_by_lever[r] >= 2. {
+                                    self.held_by_lever[r] = 0.;
+                                    let written = self.reversers[r].last_written;
+                                    crate::log(&format!("throttle: engine {} held in reverse by its own lever ({v:.3}, written {written:?}) with no reverse command", i + 1));
+                                }
+                            } else {
+                                self.held_by_lever[r] = 0.;
+                            }
                         } else if angle.is_none() {
                             angle = Some(TLA_IDLE);
                         }
+                    } else {
+                        self.held_by_lever[r] = 0.;
                     }
                 }
             }
