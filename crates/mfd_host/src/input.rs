@@ -405,7 +405,7 @@ fn perf_dropdown(ui: &UiState, src: &Sources, name: &str, i: usize) -> Vec<Out> 
         "initCostIndexModeDropdown" | "clbCostIndexModeDropdown" | "crzCostIndexModeDropdown" | "desCostIndexModeDropdown" => {
             Entry::CostIndexMode(if i == 0 { CostIndexMode::Lrc } else { CostIndexMode::Econ })
         }
-        "flapDropdown" if i < 3 => Entry::TakeoffFlaps(Some(i as u8 + 1)),
+        "flapDropdown" if mfd_pages_b::perf::takeoff_flaps_setting(i).is_some() => Entry::TakeoffFlaps(mfd_pages_b::perf::takeoff_flaps_setting(i)),
         "deratedDropdown" => Entry::TakeoffDerated(match i {
             1 => TakeoffDerated::D02,
             2 => TakeoffDerated::D03,

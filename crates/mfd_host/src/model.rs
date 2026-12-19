@@ -633,7 +633,9 @@ pub fn perf(ui: &UiState, src: &Sources) -> PerfModel {
         v1: d(|p| p.v1),
         vr: d(|p| p.vr),
         v2: d(|p| p.v2),
-        takeoff_flaps_index: pd.and_then(|p| p.takeoff_flaps).map(|f| f as usize),
+        // The dropdown lists "1", "2", "3", so flaps 2 is index 1. Handing it the
+        // flaps setting itself showed one notch more than was selected (#136).
+        takeoff_flaps_index: pd.and_then(|p| p.takeoff_flaps).map(mfd_pages_b::perf::takeoff_flaps_index),
         takeoff_power_setting: pd.map(|p| p.takeoff_power_setting as usize),
         takeoff_derated: pd.map(|p| p.takeoff_derated_setting as usize),
         takeoff_ths_for: d(|p| p.takeoff_ths_for),

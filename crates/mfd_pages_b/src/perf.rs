@@ -13,6 +13,20 @@ const ROW_CENTER: &str = "display: flex; flex-direction: row; justify-content: c
 const CELL: &str = "mfd-fms-perf-speed-table-cell";
 const PRESEL_CELL: &str = "mfd-fms-perf-speed-presel-managed-table-cell";
 
+/// The take-off flap settings the dropdown offers, in the order it lists them.
+pub const TAKEOFF_FLAPS: [&str; 3] = ["1", "2", "3"];
+
+/// Where a flap setting sits in [`TAKEOFF_FLAPS`]. Setting 2 is index 1: handing
+/// the dropdown the setting itself showed one notch more than was selected (#136).
+pub fn takeoff_flaps_index(setting: u8) -> usize {
+    (setting as usize).saturating_sub(1)
+}
+
+/// The flap setting at that index, or `None` past the end of the list.
+pub fn takeoff_flaps_setting(index: usize) -> Option<u8> {
+    (index < TAKEOFF_FLAPS.len()).then(|| index as u8 + 1)
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
 pub struct PerfModel {
@@ -625,7 +639,7 @@ fn to_tab(c: &Ctx) -> Node {
         .child(div("").child(span_c("mfd-label", "ANTI ICE")))
         .child(
             div(mt15).child(
-                Dropdown::new(&format!("{}_MFD_flapDropdown", c.side), &["1", "2", "3"], m.takeoff_flaps_index)
+                Dropdown::new(&format!("{}_MFD_flapDropdown", c.side), &TAKEOFF_FLAPS, m.takeoff_flaps_index)
                     .inactive(c.to_inactive)
                     .cstyle("width: 75px;")
                     .digits(1)
@@ -1529,4 +1543,22 @@ pub fn perf_page(m: &PerfModel) -> Node {
                 .child(ga_tab(&c)),
         )
         .child(footer(&c))
+}
+
+#[cfg(test)]
+mod takeoff_flaps_tests {
+    use super::*;
+
+    /// #136: the page showed one notch more than was selected, because the two
+    /// sides each wrote the mapping out and one of them left the -1 off.
+    #[test]
+    fn the_dropdown_index_and_the_flap_setting_are_inverses() {
+        for (index, label) in TAKEOFF_FLAPS.iter().enumerate() {
+            let setting = takeoff_flaps_setting(index).expect("every listed index is a setting");
+            assert_eq!(setting.to_string(), *label, "index {index} lists {label}");
+            assert_eq!(takeoff_flaps_index(setting), index);
+        }
+        assert_eq!(takeoff_flaps_setting(TAKEOFF_FLAPS.len()), None, "past the end is not a setting");
+        assert_eq!(takeoff_flaps_index(0), 0, "an impossible setting does not wrap round");
+    }
 }

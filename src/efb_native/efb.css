@@ -57,6 +57,10 @@
   .ef-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 0 18px; }
   .ef-box { margin-bottom: 14px; padding: 10px 14px 12px; }
   .ef-row { display: grid; grid-template-columns: 180px 130px auto 1fr; align-items: center; gap: 10px; margin: 6px 0; }
+  /* A grid item's automatic minimum is its content, and an input's is about twenty
+     characters: without this the 130px track grew to fit and every field box ran
+     past its column. The same guard .ef-grid spells as minmax(0, 1fr). */
+  .ef-row > *, .ef-detent > * { min-width: 0; }
   .ef-row input[type=range] { grid-column: 2 / span 3; }
   .ef-detent { grid-template-columns: 140px 110px 14px 100px auto; }
   .ef-unit, .ef-now { color: var(--text-dim); font-size: 14px; }
