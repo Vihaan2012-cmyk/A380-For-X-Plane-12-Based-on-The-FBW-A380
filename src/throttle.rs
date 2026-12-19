@@ -879,6 +879,36 @@ mod tests {
         assert_eq!(raw_levers(&v, [false; 4]), [None; 4]);
     }
 
+    /// A tester on 1.0.28: the reversers "open but don't close on retarding" the
+    /// hold command. X-Plane sends a command in three phases, and a hold has to
+    /// let go on the end one or the reversers never stow.
+    #[test]
+    fn the_reverse_hold_command_lets_go_on_its_end_phase() {
+        let run = |code: usize, phase: std::ffi::c_int| unsafe {
+            reverse_command(std::ptr::null_mut(), phase, code as *mut std::ffi::c_void)
+        };
+        REVERSE_TOGGLED.store(0, Ordering::Relaxed);
+        REVERSE_HELD.store(0, Ordering::Relaxed);
+        let hold = HOLD | 0x0f;
+        run(hold, 0);
+        assert_eq!(REVERSE_HELD.load(Ordering::Relaxed), 0x0f, "the press selects reverse");
+        run(hold, 1);
+        assert_eq!(REVERSE_HELD.load(Ordering::Relaxed), 0x0f, "holding keeps it");
+        run(hold, 2);
+        assert_eq!(REVERSE_HELD.load(Ordering::Relaxed), 0, "releasing stows them");
+        // One engine's own hold leaves the others alone.
+        run(HOLD | 0b0100, 0);
+        assert_eq!(REVERSE_HELD.load(Ordering::Relaxed), 0b0100);
+        run(HOLD | 0b0100, 2);
+        assert_eq!(REVERSE_HELD.load(Ordering::Relaxed), 0);
+        // The toggle is not a hold: it latches on the press and ignores the rest.
+        run(0x0f, 0);
+        assert_eq!(REVERSE_TOGGLED.load(Ordering::Relaxed), 0x0f);
+        run(0x0f, 2);
+        assert_eq!(REVERSE_TOGGLED.load(Ordering::Relaxed), 0x0f, "the end phase does not clear a toggle");
+        run(0x0f, 0);
+        assert_eq!(REVERSE_TOGGLED.load(Ordering::Relaxed), 0, "pressing again stows");
+    }
     #[test]
     fn x_planes_reverse_command_turns_the_forward_travel_into_reverse() {
         assert!(close(reverse_angle(TLA_IDLE, true), TLA_REVERSE_IDLE));
