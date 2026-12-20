@@ -32,7 +32,7 @@ IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTI
 USE OR OTHER DEALINGS IN THE SOFTWARE.'''
 CRATES = (
     ('the systems plugin (win.xpl, fbw_a380_systems_server.exe)', ROOT, 'x86_64-pc-windows-gnu', ['--features', 'js,native-displays']),
-    ('the installer and updater', ROOT / 'installer', 'x86_64-pc-windows-msvc', []),
+    ('the installer and updater', ROOT / 'installer' / 'native', 'x86_64-pc-windows-msvc', []),
 )
 
 
