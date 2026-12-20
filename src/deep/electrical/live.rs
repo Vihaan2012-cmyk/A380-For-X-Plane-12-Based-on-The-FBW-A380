@@ -950,6 +950,8 @@ struct Names {
     bat_charge: Vec<String>,
     bat_temp: Vec<String>,
     bat_resistance: Vec<String>,
+    bat_potential: Vec<String>,
+    bat_current: Vec<String>,
     breaker_current: Vec<String>,
     breaker_closed: Vec<String>,
     load_powered: Vec<String>,
@@ -1052,6 +1054,8 @@ pub struct ElectricalLive {
     bat_charge: [f64; 4],
     bat_temp_c: [f64; 4],
     bat_resistance_ohm: [f64; 4],
+    /// Each battery's terminal voltage under this tick's own measured current.
+    bat_potential_v: [f64; 4],
     galley_shed: bool,
     commercial_shed: bool,
     galley_shed_commanded: bool,
@@ -1430,6 +1434,8 @@ impl ElectricalLive {
             bat_charge: BATTERY_TAGS.iter().map(|n| format!("ELEC_BAT_{n}_CHARGE_FRACTION")).collect(),
             bat_temp: BATTERY_TAGS.iter().map(|n| format!("ELEC_BAT_{n}_TEMPERATURE")).collect(),
             bat_resistance: BATTERY_TAGS.iter().map(|n| format!("ELEC_BAT_{n}_INTERNAL_RESISTANCE")).collect(),
+            bat_potential: (1..=4).map(|n| format!("ELEC_BAT_{n}_POTENTIAL")).collect(),
+            bat_current: (1..=4).map(|n| format!("ELEC_BAT_{n}_CURRENT")).collect(),
             breaker_current: net.breakers.iter().map(|b| format!("ELEC_BKR_{}_CURRENT_A", b.id)).collect(),
             breaker_closed: net.breakers.iter().map(|b| format!("ELEC_BKR_{}_CLOSED", b.id)).collect(),
             load_powered: net.loads.iter().map(|l| format!("ELEC_LOAD_{}_POWERED", l.spec.id)).collect(),
@@ -1475,6 +1481,7 @@ impl ElectricalLive {
             bat_charge: [1.0; 4],
             bat_temp_c: [15.0; 4],
             bat_resistance_ohm: [0.031; 4],
+            bat_potential_v: [0.0; 4],
             galley_shed: false,
             commercial_shed: false,
             galley_shed_commanded: false,
@@ -2205,7 +2212,8 @@ impl Area for ElectricalLive {
             self.tr_fault[i] = ac_powered && self.net.bus(TR_DC_OUTPUT[i]).voltage < dc_trip;
         }
         for i in 0..4 {
-            let (v, _r) = self.wiring.battery[i].terminal(sf.battery[i]);
+            let (v, r) = self.wiring.battery[i].terminal(sf.battery[i]);
+            self.bat_potential_v[i] = (v - self.measured_battery_current_a[i] * r).max(0.0);
             let runaway = self.wiring.battery[i].temperature_c() > BATTERY_RUNAWAY_C;
             self.bat_fault[i] = runaway || (self.net.contactors[self.contactor.bat_direct[i]].closed && v < dc_trip);
             self.bat_charge[i] = self.wiring.battery[i].charge_fraction(sf.battery[i]);
@@ -2353,6 +2361,8 @@ impl Area for ElectricalLive {
             out(&self.names.bat_charge[i], self.bat_charge[i]);
             out(&self.names.bat_temp[i], self.bat_temp_c[i]);
             out(&self.names.bat_resistance[i], self.bat_resistance_ohm[i]);
+            out(&self.names.bat_potential[i], self.bat_potential_v[i]);
+            out(&self.names.bat_current[i], -self.measured_battery_current_a[i]);
         }
         // The registry's own ECAM trigger names one APU GEN fault, not two.
         out("ELEC_APU_GEN_FAULT", if self.apu_gen_fault[0] || self.apu_gen_fault[1] { 1.0 } else { 0.0 });
@@ -2545,6 +2555,25 @@ mod tests {
         let published = run(&mut live, &truth, &Faults::default(), 1200);
         assert!(published["ELEC_BAT_1_TEMPERATURE"] > 15.0, "battery 1 at {} C", published["ELEC_BAT_1_TEMPERATURE"]);
         assert!(published["ELEC_BAT_2_INTERNAL_RESISTANCE"] < 0.036, "{}", published["ELEC_BAT_2_INTERNAL_RESISTANCE"]);
+    }
+
+    #[test]
+    fn every_batterys_terminal_voltage_reaches_the_bat_display() {
+        let mut live = ElectricalLive::new();
+        let published = run(&mut live, &Truth { dt_s: 0.25, ..flying_truth() }, &Faults::default(), 400);
+        for n in 1..=4 {
+            let v = published[&format!("ELEC_BAT_{n}_POTENTIAL")];
+            assert!((20.0..32.0).contains(&v), "battery {n} reads {v} V on the overhead BAT display");
+        }
+    }
+
+    #[test]
+    fn a_charging_battery_publishes_a_positive_current_as_the_sd_elec_dc_page_reads_it() {
+        let mut live = ElectricalLive::new();
+        live.wiring.battery[1].restore([12.0, 20.0]);
+        let published = run(&mut live, &Truth { dt_s: 0.25, ..flying_truth() }, &Faults::default(), 400);
+        assert!(live.measured_battery_current_a[1] < 0.0, "the model charges battery 2 with a negative current");
+        assert!(published["ELEC_BAT_2_CURRENT"] > 0.0, "charging must publish positive: {}", published["ELEC_BAT_2_CURRENT"]);
     }
 
     #[test]
