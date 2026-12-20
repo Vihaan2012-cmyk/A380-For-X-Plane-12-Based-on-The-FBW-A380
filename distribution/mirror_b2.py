@@ -55,6 +55,13 @@ def manifest_of(release, name):
     return json.loads(http(a["browser_download_url"], headers={"User-Agent": "a380-b2-mirror"})) if a else None
 
 
+def pack_names(by_tag, version, pack):
+    """What one release calls its files for a pack component."""
+    r = by_tag.get(f"v{version}")
+    pm = manifest_of(r, "manifest.json") if r else None
+    return [f["name"] for f in (pm or {}).get("files", []) if f.get("component") == pack]
+
+
 def wanted(rels):
     """(tag, name) pairs the current installer can ask for, the same walk install.rs makes."""
     by_tag = {r["tag_name"]: r for r in rels}
@@ -77,10 +84,14 @@ def wanted(rels):
         for pack in TEXTURE_PACKS:
             if any(f.get("component") == pack for f in m["files"]):
                 continue
+            # The same order install.rs takes: the release the manifest names, then the chain.
+            source = m.get("packs_from")
+            found = pack_names(by_tag, source, pack) if source and source != m["version"] else []
+            if found:
+                need.update((f"v{source}", n) for n in found)
+                continue
             for v in reversed([c for c in chain if c != m["version"]]):
-                r = by_tag.get(f"v{v}")
-                pm = manifest_of(r, "manifest.json") if r else None
-                found = [f["name"] for f in (pm or {}).get("files", []) if f.get("component") == pack]
+                found = pack_names(by_tag, v, pack)
                 if found:
                     need.update((f"v{v}", n) for n in found)
                     break
