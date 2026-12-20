@@ -1022,6 +1022,9 @@ impl Prims {
         n.set(vars, "A32NX_FCU_LOC_LIGHT_ON", or(a1.loc_light_on, a2.loc_light_on));
         n.set(vars, "A32NX_FCU_ALT_LIGHT_ON", or(a1.alt_light_on, a2.alt_light_on));
         n.set(vars, "A32NX_FCU_APPR_LIGHT_ON", or(a1.appr_light_on, a2.appr_light_on));
+        // The FCU's own APPR and LOC lamps read these two names, not the _LIGHT_ON pair.
+        n.set(vars, "A32NX_FCU_LOC_MODE_ACTIVE", or(a1.loc_light_on, a2.loc_light_on));
+        n.set(vars, "A32NX_FCU_APPR_MODE_ACTIVE", or(a1.appr_light_on, a2.appr_light_on));
         let s = if a1.afs_cp_active != 0 { a1 } else { a2 };
         n.set(vars, "A32NX_FCU_AFS_DISPLAY_TRK_FPA_MODE", s.trk_fpa_mode as f64);
         n.set(vars, "A32NX_PUSH_TRUE_REF", s.true_mode as f64);
@@ -2490,6 +2493,19 @@ pub(crate) mod tests {
         assert!(!rig.prims.prims[0].health_diagnostics().self_test_in_progress);
         rig.run(10);
         assert_eq!(mach_display(&mut rig), 1.);
+    }
+
+    #[test]
+    fn the_fcu_appr_and_loc_lamps_track_their_light_on_pair() {
+        let mut rig = Rig::new(false, 250., 2_500.);
+        rig.run(40);
+        for name in ["APPR", "LOC"] {
+            assert_eq!(
+                rig.vars.value(&format!("A32NX_FCU_{name}_MODE_ACTIVE")),
+                rig.vars.value(&format!("A32NX_FCU_{name}_LIGHT_ON")),
+                "the {name} lamp reads _MODE_ACTIVE, so it must follow _LIGHT_ON"
+            );
+        }
     }
 
     #[test]
