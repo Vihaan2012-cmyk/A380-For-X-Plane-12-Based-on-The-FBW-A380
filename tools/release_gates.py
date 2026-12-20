@@ -1,4 +1,4 @@
-"""python -I tools/release_gates.py <staged aircraft folder> [--native-only]"""
+"""python -I tools/release_gates.py <staged aircraft folder>"""
 import argparse
 import csv
 import fnmatch
@@ -74,7 +74,6 @@ def scrub(gates, roots):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("aircraft", type=Path)
-    ap.add_argument("--native-only", action="store_true")
     ap.add_argument("--out", type=Path, required=True, help="folder for the reports and PROVENANCE.csv (a staged release, never an X-Plane install)")
     args = ap.parse_args()
     aircraft = args.aircraft
@@ -95,7 +94,7 @@ def main():
             pr = package_release()
             served = [LIBRARY / "data/src"]
             for p in sorted((aircraft / "html_ui").rglob("*")):
-                if p.is_file() and p.suffix in (".js", ".mjs") and not pr.excluded(p.relative_to(aircraft).as_posix(), args.native_only):
+                if p.is_file() and p.suffix in (".js", ".mjs") and not pr.excluded(p.relative_to(aircraft).as_posix()):
                     served.append(p)
             listed = gates / "b-candidates.txt"
             listed.write_text("\n".join(map(str, served)) + "\n", encoding="utf-8")
@@ -117,7 +116,7 @@ def main():
         for dirpath, _, files in os.walk(aircraft):
             for name in sorted(files):
                 rel = (Path(dirpath) / name).relative_to(aircraft).as_posix()
-                if pr.excluded(rel, args.native_only):
+                if pr.excluded(rel):
                     continue
                 hit = next((why for rx, why in forbidden if rx.match(rel)), None)
                 if hit:
@@ -143,7 +142,7 @@ def main():
                 rel = (Path(dirpath) / name).relative_to(aircraft).as_posix()
                 if name.endswith(".map"):
                     maps.append(rel)
-                elif name.endswith((".js", ".css", ".mjs")) and not pr.excluded(rel, args.native_only):
+                elif name.endswith((".js", ".css", ".mjs")) and not pr.excluded(rel):
                     if "sourceMappingURL=" in (Path(dirpath) / name).read_text(encoding="utf-8", errors="replace"):
                         refs.append(rel)
         (gates / "e-source-maps.json").write_text(json.dumps({"map_files": maps, "files_referencing_maps": refs}, indent=1), encoding="utf-8")
@@ -155,7 +154,7 @@ def main():
         for dirpath, _, files in os.walk(aircraft):
             for name in sorted(files):
                 rel = (Path(dirpath) / name).relative_to(aircraft).as_posix()
-                if pr.excluded(rel, args.native_only):
+                if pr.excluded(rel):
                     continue
                 data = (Path(dirpath) / name).read_bytes()
                 hits = len(MS_NOTICE.findall(data)) + len(MS_NOTICE_WIDE.findall(data))

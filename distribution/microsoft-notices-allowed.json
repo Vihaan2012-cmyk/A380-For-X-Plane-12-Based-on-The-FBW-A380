@@ -1,0 +1,9 @@
+{
+  "note": "Gate (f): shipped files that may carry a Microsoft copyright notice, with the most notices each may hold. Nothing under html_ui/ or XPHFBW/js or XPHFBW/ui may be listed.",
+  "allowed": [
+    { "path": "plugins/fbw_a380_systems/XPHFBW/d3dcompiler_47.dll", "notices": 1, "why": "Microsoft's shader compiler, part of the CEF runtime (Chromium's ANGLE renders through Direct3D)" },
+    { "path": "plugins/fbw_a380_systems/XPHFBW/dxcompiler.dll", "notices": 1, "why": "Microsoft's DirectX shader compiler, part of the CEF runtime" },
+    { "path": "plugins/fbw_a380_systems/XPHFBW/dxil.dll", "notices": 1, "why": "Microsoft's DXIL validator, part of the CEF runtime" },
+    { "path": "THIRD_PARTY_LICENSES.txt", "notices": 4, "why": "the licence notices of Microsoft's Rust windows crates, which the plugin and XPHFBW are built with; their licences require them" }
+  ]
+}
