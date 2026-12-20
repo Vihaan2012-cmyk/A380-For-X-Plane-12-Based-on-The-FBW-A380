@@ -43,6 +43,7 @@ def main() -> None:
         if z is not None:
             z.close()
         manifest["files"] += [{"name": p.name, "size": p.stat().st_size, "sha256": sha256(p), "component": component} for p in parts]
+        manifest["packs_from"] = version
         print(f"{component}: {len(files)} files in {len(parts)} part(s), {sum(p.stat().st_size for p in parts) / 1e6:.0f} MB", flush=True)
     (out / manifest_path.name).write_text(json.dumps(manifest, indent=1), encoding="utf-8")
     print(f"wrote {out / manifest_path.name}")

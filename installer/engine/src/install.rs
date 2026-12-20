@@ -145,6 +145,9 @@ struct Manifest {
     files: Vec<ReleaseFile>,
     #[serde(default)]
     chain: Vec<ChainEntry>,
+    /// The release whose pack assets this one wants, when it carries none itself.
+    #[serde(default)]
+    packs_from: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -178,6 +181,7 @@ pub struct Release {
     pub notes: String,
     pub files: Vec<ReleaseFile>,
     pub chain: Vec<ChainEntry>,
+    pub packs_from: String,
 }
 
 #[derive(Deserialize)]
@@ -275,7 +279,7 @@ pub fn release_from(manifest_json: &str, assets: &[(String, String)], repo: &str
             }
         }
     }
-    Ok(Release { version: manifest.version, notes: manifest.notes, files, chain })
+    Ok(Release { version: manifest.version, notes: manifest.notes, files, chain, packs_from: manifest.packs_from })
 }
 
 /// Which releases to apply: `(wipe, first)`. An install whose version is in
@@ -575,24 +579,46 @@ pub const PACK_2K: &str = "textures-2k";
 pub const PACK_4K: &str = "textures-4k";
 pub const PACK_8K: &str = "textures-8k";
 
+/// One release's files for a pack component, addressed at that release.
+fn packs_in_release(repo: &str, version: &str, component: &str, fetch: &impl Fn(&str) -> Result<String, String>) -> Vec<ReleaseFile> {
+    let url = crate::mirror::file_url(repo, &format!("v{version}"), "manifest.json");
+    let Ok(text) = fetch(&url) else { return Vec::new() };
+    let Ok(manifest) = serde_json::from_str::<Manifest>(&text) else { return Vec::new() };
+    manifest
+        .files
+        .into_iter()
+        .filter(|f| f.component == component)
+        .map(|mut f| {
+            f.url = crate::mirror::file_url(repo, &format!("v{version}"), &f.name);
+            f
+        })
+        .collect()
+}
+
+/// Where a release's pack files come from: its own, the release its manifest
+/// names, then the newest release in its chain that has them.
+///
+/// The chain walk alone is what a release's packs fall back to when nothing
+/// names them, and it is only ever as new as that release's own base. An
+/// experimental or dev build patches a stable release and keeps its chain, so
+/// packs rebuilt on a later stable - as the full interior packs were, to fix
+/// UVs welded across seams - stayed out of reach of every build on those
+/// channels, which silently served the pre-fix ones instead. `packs_from`
+/// names the release the packs were last staged on, so a build that carries
+/// none of its own still takes the current ones (#138, #95, #102).
 pub fn pack_files(repo: &str, latest: &Release, component: &str, fetch: impl Fn(&str) -> Result<String, String>) -> Result<Vec<ReleaseFile>, String> {
     let own: Vec<ReleaseFile> = latest.files.iter().filter(|f| f.component == component).cloned().collect();
     if !own.is_empty() {
         return Ok(own);
     }
+    if !latest.packs_from.is_empty() && latest.packs_from != latest.version {
+        let named = packs_in_release(repo, &latest.packs_from, component, &fetch);
+        if !named.is_empty() {
+            return Ok(named);
+        }
+    }
     for entry in latest.chain.iter().rev().filter(|e| e.version != latest.version) {
-        let url = crate::mirror::file_url(repo, &format!("v{}", entry.version), "manifest.json");
-        let Ok(text) = fetch(&url) else { continue };
-        let Ok(manifest) = serde_json::from_str::<Manifest>(&text) else { continue };
-        let found: Vec<ReleaseFile> = manifest
-            .files
-            .into_iter()
-            .filter(|f| f.component == component)
-            .map(|mut f| {
-                f.url = crate::mirror::file_url(repo, &format!("v{}", entry.version), &f.name);
-                f
-            })
-            .collect();
+        let found = packs_in_release(repo, &entry.version, component, &fetch);
         if !found.is_empty() {
             return Ok(found);
         }
@@ -2269,7 +2295,7 @@ mod tests {
     fn a_patch_release_takes_its_texture_packs_from_the_newest_release_that_has_them() {
         let file = |name: &str, component: &str| ReleaseFile { name: name.into(), size: 1, sha256: "ab".into(), component: component.into(), url: String::new() };
         let entry = |v: &str| ChainEntry { version: v.into(), kind: "patch".into(), files: vec![file("a.zip", "aircraft")], deleted: Vec::new() };
-        let latest = Release { version: "0.0.4".into(), notes: String::new(), files: vec![file("p.zip", "aircraft")], chain: vec![entry("0.0.1"), entry("0.0.2"), entry("0.0.4")] };
+        let latest = Release { version: "0.0.4".into(), notes: String::new(), files: vec![file("p.zip", "aircraft")], chain: vec![entry("0.0.1"), entry("0.0.2"), entry("0.0.4")], packs_from: String::new() };
         let fetched = std::cell::RefCell::new(Vec::new());
         let fetch = |url: &str| {
             fetched.borrow_mut().push(url.to_owned());
@@ -2285,6 +2311,41 @@ mod tests {
         assert_eq!(*fetched.borrow(), ["https://github.com/me/repo/releases/download/v0.0.2/manifest.json", "https://github.com/me/repo/releases/download/v0.0.1/manifest.json"]);
         let own = Release { files: vec![file("x.zip", PACK_4K)], ..latest };
         assert_eq!(pack_files("me/repo", &own, PACK_4K, |_| Err("no".into())).unwrap()[0].name, "x.zip");
+    }
+
+    #[test]
+    fn a_build_whose_chain_predates_a_rebuilt_pack_still_takes_the_one_its_manifest_names() {
+        let file = |name: &str, component: &str| ReleaseFile { name: name.into(), size: 1, sha256: "ab".into(), component: component.into(), url: String::new() };
+        let entry = |v: &str| ChainEntry { version: v.into(), kind: "patch".into(), files: vec![file("a.zip", "aircraft")], deleted: Vec::new() };
+        // An experimental build patching 1.0.20, whose chain stops there, while
+        // the interior packs were built again on 1.0.30.
+        let fetch = |url: &str| {
+            if url.contains("/v1.0.30/") {
+                Ok(r#"{"version":"1.0.30","files":[{"name":"cabin-1.0.30-part1.zip","size":5,"sha256":"new","component":"cabin-full"}]}"#.to_owned())
+            } else if url.contains("/v1.0.20/") {
+                Ok(r#"{"version":"1.0.20","files":[{"name":"cabin-1.0.20-part1.zip","size":5,"sha256":"old","component":"cabin-full"}]}"#.to_owned())
+            } else {
+                Err("no".into())
+            }
+        };
+        let chain = vec![entry("1.0.2"), entry("1.0.20"), entry("1.0.20-exp1")];
+        let stale = Release { version: "1.0.20-exp1".into(), notes: String::new(), files: vec![file("p.zip", "aircraft")], chain: chain.clone(), packs_from: String::new() };
+        let got = pack_files("me/repo", &stale, PACK_CABIN_FULL, fetch).unwrap();
+        assert_eq!(got[0].name, "cabin-1.0.20-part1.zip", "with nothing naming them the chain walk reaches only as far back as the build's own base");
+
+        let named = Release { packs_from: "1.0.30".into(), ..stale };
+        let got = pack_files("me/repo", &named, PACK_CABIN_FULL, fetch).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].name, "cabin-1.0.30-part1.zip", "the named release wins over the chain");
+        assert_eq!(got[0].url, "https://github.com/me/repo/releases/download/v1.0.30/cabin-1.0.30-part1.zip");
+
+        // A release that carries the pack itself never looks further.
+        let own = Release { files: vec![file("x.zip", PACK_CABIN_FULL)], packs_from: "1.0.30".into(), version: "1.0.31".into(), notes: String::new(), chain };
+        assert_eq!(pack_files("me/repo", &own, PACK_CABIN_FULL, |_| Err("no".into())).unwrap()[0].name, "x.zip");
+
+        // A name that leads nowhere falls back to the chain rather than nothing.
+        let missing = Release { packs_from: "9.9.9".into(), ..named };
+        assert_eq!(pack_files("me/repo", &missing, PACK_CABIN_FULL, fetch).unwrap()[0].name, "cabin-1.0.20-part1.zip");
     }
 
     #[test]

@@ -107,6 +107,28 @@ OURS_IN_SASL = {
 # itself writes into every install.
 INSTALLER_OWNED = {"fbw_xp_installed_version.txt", "FlyByWire A380X Updater.exe"}
 
+# Components served as their own download, which most releases do not rebuild.
+PACK_COMPONENTS = ("textures-1k", "textures-2k", "textures-4k", "textures-8k", "normals-4k", "cockpit-full", "cabin-full")
+
+
+def carries_packs(files: list) -> bool:
+    return any(f.get("component") in PACK_COMPONENTS for f in files)
+
+
+def packs_from(prev: dict | None, version: str, files: list) -> str:
+    """The release a build without pack files of its own should take them from.
+
+    An experimental or dev build patches a stable release and keeps its chain,
+    so without this it reaches only as far as its own base and serves whatever
+    packs were current then - which is how builds on those channels kept
+    handing out the interior packs from before the UV fix (#138).
+    """
+    if carries_packs(files):
+        return version
+    if prev is None:
+        return ""
+    return prev["version"] if carries_packs(prev.get("files", [])) else prev.get("packs_from", "")
+
 # Never in the release either: the converter's own notes, dev pages and test
 # fixtures, source maps, logs, backups, and the user's own X-Plane state.
 DEV_FILES = {"README.txt", "cockpit_bindings.txt", "xp11_build.json"}
@@ -292,6 +314,7 @@ def main() -> None:
 
     extra, sound_step = generated(a.aircraft, a.sound_pack, out_dir / "sound-pack", a.xp12_root if a.xp11 else None)
     tree = tree_of(a.aircraft, extra)
+    prev_manifest = None
     if a.patch_from:
         prev_tree, prev_manifest = previous(a.patch_from, suffix, stable_suffix)
         ship = {rel for rel, f in tree.items() if prev_tree.get(rel, {}).get("sha256") != f["sha256"]}
@@ -394,6 +417,10 @@ def main() -> None:
     manifest = {"version": a.version, "kind": kind, "notes": a.notes, "files": files, "deleted": deleted, "chain": chain}
     if a.patch_from:
         manifest["from"] = a.patch_from
+    source = packs_from(prev_manifest, a.version, files)
+    if source:
+        manifest["packs_from"] = source
+        print(f"packs: from {source}" + ("" if carries_packs(files) else " (this release carries none of its own)"))
     (out_dir / f"tree{suffix}.json").write_text(json.dumps(tree, indent=0, sort_keys=True))
     (out_dir / f"manifest{suffix}.json").write_text(json.dumps(manifest, indent=1))
     total = sum(p.stat().st_size for p in parts)
