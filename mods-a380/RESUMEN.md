@@ -92,5 +92,33 @@ Enabled X-Plane's pitch artificial stability so the aircraft stops porpoising ("
 
 *(Also present in the file from its baseline: `acf/_AShi_beta_k` = `0.006`, `_AShi_max_beta` = `10` deg for lateral SAS.)*
 
+## 9. Main bogies stow into the fuselage (retraction geometry)
+**Goal:** make the main (body) bogies fold **inwards and into the fuselage** when retracting. In the official file, the left and right main gears carried the **same positive sign** on the lateral retraction angle, so the right-hand gear was not mirrored and rotated the wrong way. These values fix the fold direction and angle.
+
+### Body gear (`_gear/1` left, `_gear/2` right)
+
+| Parameter | Mod | Official (compared earlier) |
+|---|---|---|
+| `_latR` (lateral retraction angle) | **+130° (left) / −130° (right)** — mirrored, folds inboard into the fuselage | `100°` on **both** sides (same sign, not mirrored) |
+| `_lonR` (longitudinal retraction angle) | `0°` | `7°` |
+| `_lonE` (longitudinal extension angle) | `0°` | `−10°` |
+| `_axiR` (strut axial twist on retraction) | `16°` (both sides, in mod file) | — |
+| `_gear_type` | `6` (six-wheel bogie; matches current `acf_decisions.py`) | `5` at the time |
+
+### Wing gear (`_gear/3` left, `_gear/4` right)
+
+| Parameter | Mod | Official (compared earlier) |
+|---|---|---|
+| `_latR` (lateral retraction angle) | **+100° (left) / −100° (right)** — mirrored | `80°` on **both** sides (same sign) |
+| `_lonR` | `7°` | `7°` |
+| `_lonE` | `0°` | `−10°` |
+| `_leg_len` | `12.3` ft | `11.08` ft |
+
+### Supporting nose/gear values in the same file
+- Nose gear `_gear/0`: `_lonR` = `133°` (official `113°`), `_leg_len` = `9.7` ft (official `8.04` ft), `_gear_y` = `−3.5` ft (official `−5.03` ft), `_steerdeg_hispeed` = `20°` (official `6°`).
+- Retraction cycle times `_gear/N/_cyc_time`: nose `17` s, body `19`/`17` s, wing `18`/`21` s.
+- `acf/_use_cus_gear_defs` = `0` in this file (official had `1`), and `_gear/N/_gear_renders_geo` = `0` — the project's own objects/plugin draw the gear, so X-Plane's retraction mesh rendering stays off.
+- Note: retraction angles (`_latR`, `_lonR`, `_axiR`) are **not** currently set in `tools/acf_decisions.py` (it only decides `_cyc_time`, `_tire_psi`, `_gear_type`, `_steerdeg_hispeed`, `_truck_*`), so these would need to be added there if you want them in the build.
+
 ---
 *Documented together with Kimi (AI) to make integration easier. Tested in X-Plane 12 by Robb. Happy to answer questions or test a build!*
