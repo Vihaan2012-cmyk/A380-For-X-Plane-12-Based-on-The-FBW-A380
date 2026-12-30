@@ -213,6 +213,8 @@ pub struct FmsCore {
     check_speed_mode: bool,
     zfw_init_displayed: u32,
     zfw_init_settable: bool,
+    /// The zero fuel weight (t) and CG (%) `update_weights` last filled in.
+    zfw_filled_in: Option<(f64, f64)>,
     plan_file: Option<PlanFileResult>,
 }
 
@@ -298,6 +300,7 @@ impl FmsCore {
             check_speed_mode: false,
             zfw_init_displayed: 0,
             zfw_init_settable: false,
+            zfw_filled_in: None,
             plan_file: None,
         }
     }
@@ -1113,9 +1116,14 @@ impl FmsCore {
         self.sink.set("A32NX_FM_GROSS_WEIGHT", gw.unwrap_or(0.));
         if !inputs.cold_and_dark_spawn && inputs.airframe_zfw_kg > 0. && inputs.airframe_zfw_cg_percent > 0. {
             let pd = self.fms.perf.ensure(0);
-            if pd.zero_fuel_weight.is_none_or(|z| z == 0.) && pd.zero_fuel_weight_center_of_gravity.is_none_or(|c| c == 0.) {
-                pd.zero_fuel_weight = Some(inputs.airframe_zfw_kg / 1_000.);
-                pd.zero_fuel_weight_center_of_gravity = Some(inputs.airframe_zfw_cg_percent);
+            let entered = (pd.zero_fuel_weight, pd.zero_fuel_weight_center_of_gravity);
+            let empty = entered.0.is_none_or(|z| z == 0.) && entered.1.is_none_or(|c| c == 0.);
+            let airframe = (inputs.airframe_zfw_kg / 1_000., inputs.airframe_zfw_cg_percent);
+            // The figures filled in here follow the loading; a crew entry is never replaced.
+            let ours = self.zfw_filled_in.is_some_and(|(z, c)| entered == (Some(z), Some(c)));
+            if empty || (ours && self.zfw_filled_in != Some(airframe)) {
+                (pd.zero_fuel_weight, pd.zero_fuel_weight_center_of_gravity) = (Some(airframe.0), Some(airframe.1));
+                self.zfw_filled_in = Some(airframe);
             }
         }
     }
@@ -1840,6 +1848,20 @@ mod tests {
         let v = core.snapshot().navaids;
         assert!(v.deselected.is_empty());
         assert_eq!((v.vor[1].ident.as_deref(), v.vor[1].frequency, v.vor[1].freq_manual), (None, Some(110.3), true));
+    }
+
+    #[test]
+    fn the_filled_in_zero_fuel_weight_follows_the_loading_until_the_crew_enters_one() {
+        let mut core = FmsCore::default();
+        let zfw = |core: &FmsCore| core.fms.perf.get(0).and_then(|d| d.zero_fuel_weight.zip(d.zero_fuel_weight_center_of_gravity));
+        let load = |kg: f64, cg: f64| Inputs { airframe_zfw_kg: kg, airframe_zfw_cg_percent: cg, ..Inputs::default() };
+        core.update_weights(&load(300_000., 29.));
+        assert_eq!(zfw(&core), Some((300., 29.)));
+        core.update_weights(&load(362_000., 34.));
+        assert_eq!(zfw(&core), Some((362., 34.)));
+        core.fms.perf.ensure(0).zero_fuel_weight = Some(355.);
+        core.update_weights(&load(320_000., 31.));
+        assert_eq!(zfw(&core), Some((355., 34.)));
     }
 
     #[test]

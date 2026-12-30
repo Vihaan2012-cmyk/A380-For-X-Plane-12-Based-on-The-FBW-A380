@@ -275,7 +275,8 @@ impl WeightBalance {
                     stations_lb.iter().map(|v| v.round() as i64).collect::<Vec<_>>()
                 ));
             }
-            let applied = self.applied_offset_m.map_or(offset, |was| slew_toward(was, offset, CG_SLEW_M_S * delta));
+            let was = self.applied_offset_m.unwrap_or_else(|| xplm.get_f(d) as f64);
+            let applied = slew_toward(was, offset, CG_SLEW_M_S * delta);
             self.applied_offset_m = Some(applied);
             xplm.set_f(d, applied as f32);
         }
