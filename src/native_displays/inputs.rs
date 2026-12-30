@@ -291,6 +291,14 @@ impl InputLog {
         bus.max(generic).max(fetched)
     }
 
+    fn push_topic(&self, topic: &str, sink: &mut (impl InputSink + ?Sized)) {
+        match lock(&self.inner).bus.get(topic) {
+            Some(e) if e.text => sink.set_bus_string(topic, &e.json),
+            Some(e) => sink.set_bus(topic, &e.json),
+            None => {}
+        }
+    }
+
     fn push_since(&self, seen: u64, sink: &mut (impl InputSink + ?Sized), changes: &mut Changes, skip_dom: bool, own_dom: &str) -> u64 {
         let g = lock(&self.inner);
         for (topic, e) in &g.bus {
@@ -385,7 +393,14 @@ pub struct LiveInputs {
     counted: bool,
     skip_dom: bool,
     own_dom: String,
+    /// An ND's own range variable, and whether that ND last showed the airport map (range 0).
+    nd_range: Option<&'static str>,
+    airport_map: bool,
 }
+
+/// The runway picked for BTV. FBW's ND writes it at the top left on the airport map only; the display library also does on the
+/// other ranges, over the wind.
+const BTV_RUNWAY_TOPIC: &str = "oansSelectedLandingRunway";
 
 impl LiveInputs {
     pub fn new(display: &str) -> Self {
@@ -407,6 +422,8 @@ impl LiveInputs {
             counted: false,
             skip_dom: false,
             own_dom: String::new(),
+            nd_range: None,
+            airport_map: true,
         }
     }
 
@@ -418,6 +435,14 @@ impl LiveInputs {
 
     pub fn own_dom_topic(&mut self, topic: String) {
         self.own_dom = topic;
+    }
+
+    pub fn hide_btv_runway_off_the_airport_map(&mut self, display: &str) {
+        self.nd_range = match display {
+            "nd-1" => Some("L:A32NX_EFIS_L_ND_RANGE"),
+            "nd-2" => Some("L:A32NX_EFIS_R_ND_RANGE"),
+            _ => None,
+        };
     }
 
     pub fn var_count(&self) -> usize {
@@ -475,9 +500,18 @@ impl LiveInputs {
                 sink.set_env_number(&e.path, value);
             }
         }
-        if log.seq() > self.seen {
+        let news = log.seq() > self.seen;
+        if news {
             self.seen = log.push_since(self.seen, sink, &mut changes, self.skip_dom, &self.own_dom);
         }
+        let range = self.nd_range.and_then(|name| self.vars.iter().find(|v| v.name == name)?.last).map(f64::from_bits);
+        let airport_map = range.is_none_or(|r| r.round() == 0.);
+        if airport_map && !self.airport_map {
+            log.push_topic(BTV_RUNWAY_TOPIC, sink);
+        } else if !airport_map && (news || self.airport_map) {
+            sink.set_bus(BTV_RUNWAY_TOPIC, "null");
+        }
+        self.airport_map = airport_map;
         sink.set_now(now_ms);
         sink.set_dpr(dpr);
         changes
@@ -761,6 +795,7 @@ impl LiveFeed {
         let mut live = LiveInputs::with_read_set(self.hub.keys.screens[i].read.clone());
         live.skip_mfd_dom(true);
         live.own_dom_topic(own_dom_topic(&self.hub.keys.screens[i].display));
+        live.hide_btv_runway_off_the_airport_map(&self.hub.keys.screens[i].display);
         self.screens[i] = Some(ScreenLive { live, dpr, css, ready: false, asked: None });
     }
 
@@ -1190,6 +1225,26 @@ mod tests {
             skipped[0], skipped[1], skipped[2], skipped[3]
         );
         assert_eq!(failures, 0);
+    }
+
+    #[test]
+    fn the_btv_runway_reaches_an_nd_only_on_the_airport_map() {
+        let log = InputLog::new();
+        log.set_bus_string(BTV_RUNWAY_TOPIC, "KEWR04L".into());
+        let range = ("L:A32NX_EFIS_L_ND_RANGE".to_string(), "enum".to_string());
+        let mut store = Store::default();
+        let mut live = LiveInputs::with_read_set(ReadSet { vars: vec![range.clone()], ..Default::default() });
+        live.hide_btv_runway_off_the_airport_map("nd-1");
+        let mut shown = |value: f64| {
+            store.vars.insert(range.clone(), value);
+            let mut sink = Recording::default();
+            live.update_from(&log, &mut store, &mut sink, 0., 1.);
+            (sink.bus_strings.len(), sink.bus.len())
+        };
+        assert_eq!(shown(1.), (1, 1), "sent, then cleared");
+        assert_eq!(shown(1.), (0, 0));
+        assert_eq!(shown(0.), (1, 0), "the airport map gets it back");
+        assert_eq!(shown(2.), (0, 1));
     }
 
     #[test]

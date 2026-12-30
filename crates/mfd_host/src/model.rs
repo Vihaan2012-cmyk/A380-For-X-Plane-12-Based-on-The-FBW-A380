@@ -152,11 +152,12 @@ fn legs_lines(plan: &FlightPlan, start: usize, altn: bool, preds: Preds, pwps: &
                 let p = preds.and_then(|(m, now)| m.get(&i).map(|p| (p, now)));
                 // FBW `MfdFmsFpln.update`: a pseudo waypoint is listed before the leg it lies on, and takes its share of the leg distance.
                 let mut dist = dist;
+                let mut prev_dfs = (0..i).rev().find_map(|j| preds.and_then(|(m, _)| m.get(&j)).map(|p| p.distance_from_start));
                 for w in pwps.iter().filter(|w| w.displayed_on_mcdu && w.along_leg_index == Some(i)) {
-                    let prev_dfs = (0..i).rev().find_map(|j| preds.and_then(|(m, _)| m.get(&j)).map(|p| p.distance_from_start));
                     let share = prev_dfs.map(|d| (w.distance_from_start - d).max(0.));
                     if let (Some(d), Some(s)) = (dist.as_mut(), share) {
                         *d = (*d - s).max(0.);
+                        prev_dfs = Some(w.distance_from_start);
                     }
                     out.push(LineData {
                         kind: "waypoint".into(),

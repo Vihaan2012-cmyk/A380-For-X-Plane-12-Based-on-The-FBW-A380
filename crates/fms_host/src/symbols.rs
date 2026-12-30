@@ -479,6 +479,8 @@ impl EfisSymbols {
         }
 
         let active_geometry = c.geometries.get(&(0, false));
+        // FBW sends the distance from the start of the path as the one from the aircraft, so the vertical display drew these too far ahead.
+        let flown = c.vnav.mcdu_profile().map_or(0., |m| m.distance_to_present_position);
         for p in c.pwps.iter().filter(|p| p.displayed_on_nd) {
             if (self.side == 0 && p.efis_symbol_flag & flags::RIGHT_SIDE_ONLY != 0) || (self.side == 1 && p.efis_symbol_flag & flags::LEFT_SIDE_ONLY != 0) {
                 continue;
@@ -496,7 +498,7 @@ impl EfisSymbols {
                 direction,
                 kind: p.efis_symbol_flag,
                 type_pwp: p.efis_pwp_symbol_flag,
-                distance_from_airplane: Some(p.distance_from_start),
+                distance_from_airplane: Some(p.distance_from_start - flown),
                 predicted_altitude: p.predicted_altitude,
                 ..Default::default()
             };

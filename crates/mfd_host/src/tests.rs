@@ -491,6 +491,25 @@ fn fpln_lists_the_top_of_descent_before_its_leg() {
     assert!(shown.iter().filter(|l| l.is_active_leg).all(|l| l.original_leg_index == Some(active)));
 }
 
+/// Two pseudo waypoints on one leg: each distance is from the line above, as on the photo of T/D and DECEL before EMBAY.
+#[test]
+fn fpln_pseudo_waypoints_share_out_their_leg_distance() {
+    let mut s = snapshot();
+    let dest = s.plans[0].as_ref().and_then(|p| p.destination_leg_index()).unwrap();
+    s.predictions.insert(dest - 1, fms_host::WaypointPrediction { distance_from_start: 11., ..Default::default() });
+    let distances = |s: &Snapshot| {
+        let src = Sources::from_snapshot(s, sources::NO_VARS, &[]);
+        let lines = model::fpln_line_data(src.plan(0), model::preds(0, &src), model::pwps(0, &src));
+        let at = lines.iter().position(|l| l.original_leg_index == Some(dest)).unwrap();
+        lines[..=at].iter().rev().take_while(|l| l.is_pseudo || l.original_leg_index == Some(dest)).map(|l| l.dist.unwrap()).collect::<Vec<_>>()
+    };
+    let whole = distances(&s)[0];
+    for (ident, distance_from_start) in [("(T/D)", 16.), ("(DECEL)", 18.)] {
+        s.pseudo_waypoints.push(fms_host::PseudoWaypointPrediction { ident: ident.into(), along_leg_index: Some(dest), displayed_on_mcdu: true, distance_from_start, ..Default::default() });
+    }
+    assert_eq!(distances(&s), [whole - 7., 2., 5.]);
+}
+
 #[test]
 fn fpln_dest_row_shows_the_destination_time_and_efob() {
     let mut s = snapshot();

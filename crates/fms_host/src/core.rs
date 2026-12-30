@@ -2297,6 +2297,11 @@ mod tests {
     /// DES engaged `push_nm` from the runway; it levels at the constraint the autopilot is given and resumes when that goes.
     /// Returns each second's distance to the runway and altitude.
     fn fly_newark(push_nm: f64, selected: f64) -> Vec<(f64, f64)> {
+        watch_newark(push_nm, selected, |_, _, _| ())
+    }
+
+    /// [`fly_newark`], handing each second's distance to the runway, inputs and outputs to `each`.
+    fn watch_newark(push_nm: f64, selected: f64, mut each: impl FnMut(f64, &Inputs, &Outputs)) -> Vec<(f64, f64)> {
         let db = MemoryNavDb::default();
         let mut inputs = Inputs {
             lat: 40.4723,
@@ -2373,7 +2378,8 @@ mod tests {
             inputs.pressure_altitude_ft = Some(altitude);
             inputs.inertial_vertical_speed = Some(vs);
             inputs.barometric_vertical_speed = Some(vs);
-            core.tick(&db, 1000., &inputs);
+            let out = core.tick(&db, 1000., &inputs);
+            each(to_go, &inputs, &out);
             flown.push((to_go, altitude));
         }
     }
@@ -2392,6 +2398,23 @@ mod tests {
     }
 
     /// 1,000 ft selected, below both limits: 2,800 ft holds to EMBAY and 2,000 ft to HOWYA.
+    /// The vertical display put DECEL as far ahead as it is from the start of the path: 7 nm on a photo where the ND had it at 3.5.
+    #[test]
+    fn the_vertical_display_and_the_nd_place_decel_at_the_same_distance() {
+        let mut checked = 0;
+        watch_newark(16.8, 2000., |to_go, inputs, out| {
+            // On the straight leg to EMBAY, 11 nm out.
+            let Some((_, Value::Array(symbols))) = out.bus.iter().find(|(t, _)| t == "vdSymbols_L") else { return };
+            let Some(decel) = symbols.iter().find(|s| s["ident"] == "(DECEL)").filter(|_| (12. ..19.).contains(&to_go)) else { return };
+            let at = |k: &str| decel["location"][k].as_f64().unwrap();
+            let on_nd = fms_lnav::geo::distance_to(Coord::new(inputs.lat, inputs.lon), Coord::new(at("lat"), at("long")));
+            let on_vd = decel["distanceFromAirplane"].as_f64().unwrap();
+            assert!((on_nd - on_vd).abs() < 0.5, "{to_go:.1} nm out: ND {on_nd:.1}, VD {on_vd:.1}");
+            checked += 1;
+        });
+        assert!(checked > 10, "{checked}");
+    }
+
     #[test]
     fn a_managed_descent_keeps_the_final_approach_fix_limit() {
         let flown = fly_newark(16.8, 1000.);
