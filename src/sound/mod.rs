@@ -590,6 +590,8 @@ pub struct Sound {
     plans: HashMap<u32, Arc<LoopPlan>>,
     stats_since: Option<Instant>,
     stats_frames: u32,
+    /// The EFB's sound setting, FlyByWire's or not, and the seconds until its next stats line.
+    stats_fbw: Option<(bool, u64)>,
     voice_pack: voice_pack::VoicePack,
 }
 
@@ -616,7 +618,7 @@ impl Sound {
         let anim_trigger_states = anim_triggers::fresh_states(&anim_triggers);
         let click_datarefs = ClickDatarefs::new(&anim_triggers);
         let sound_nodes = load_sound_nodes();
-        let mut sound = Self { load_rx, state: None, pending: Vec::new(), rng_state: seed | 1, logged_no_audio: false, anim_triggers, anim_trigger_states, click_datarefs, fired: std::collections::BTreeMap::new(), fired_since: None, view: ViewMix::default(), handoffs: Vec::new(), voices: Vec::new(), inputs: None, pending_stops: HashMap::new(), last_voice_tick: None, door_ids: Vec::new(), xp_muted: Vec::new(), xplm: None, sound_nodes: HashMap::new(), pose_refs: None, plans: HashMap::new(), stats_since: None, stats_frames: 0, voice_pack: voice_pack::VoicePack::default() };
+        let mut sound = Self { load_rx, state: None, pending: Vec::new(), rng_state: seed | 1, logged_no_audio: false, anim_triggers, anim_trigger_states, click_datarefs, fired: std::collections::BTreeMap::new(), fired_since: None, view: ViewMix::default(), handoffs: Vec::new(), voices: Vec::new(), inputs: None, pending_stops: HashMap::new(), last_voice_tick: None, door_ids: Vec::new(), xp_muted: Vec::new(), xplm: None, sound_nodes: HashMap::new(), pose_refs: None, plans: HashMap::new(), stats_since: None, stats_frames: 0, stats_fbw: None, voice_pack: voice_pack::VoicePack::default() };
         sound.sound_nodes = sound_nodes;
         if let Some(dir) = crate::sound_pack::plugin_dir().map(|d| d.join("sound").join("voices")) {
             sound.voice_pack = voice_pack::VoicePack::load(&dir);
@@ -658,22 +660,43 @@ impl Sound {
         self.stats_frames += 1;
         let now = Instant::now();
         let since = *self.stats_since.get_or_insert(now);
-        if now.duration_since(since) < Duration::from_secs(10) {
+        // Once a minute, and 10 s after the EFB's sound setting changes.
+        let fbw = crate::sound_pack::fbw_mode();
+        let period = match self.stats_fbw {
+            Some((was, period)) if was == fbw => period,
+            _ => {
+                (self.stats_fbw, self.stats_since, self.stats_frames) = (Some((fbw, 10)), Some(now), 0);
+                return;
+            }
+        };
+        let elapsed = now.duration_since(since).as_secs();
+        if elapsed < period {
             return;
         }
+        self.stats_fbw = Some((fbw, 60));
         let frames = self.stats_frames.max(1) as f64;
         let calls = xp::AUDIO_CALLS.swap(0, Ordering::Relaxed) as f64 / frames;
         let restarts = voices::RESTARTS.swap(0, Ordering::Relaxed);
         let failures = voices::RESTART_FAILURES.swap(0, Ordering::Relaxed);
         let audible = self.voices.iter().filter(|v| v.audible()).count();
-        let mut loudest: Vec<(f32, String)> = self.voices.iter().filter_map(|v| v.loudness()).collect();
-        loudest.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let loudest: Vec<String> = loudest.into_iter().take(6).map(|(_, d)| d).collect();
+        let triggers = self.state.as_ref().map(|s| &s.sound_xml.triggers);
+        let mut playing: Vec<(f32, String)> = self
+            .voices
+            .iter()
+            .filter_map(|v| {
+                let (db, speed) = v.loudness()?;
+                let name = triggers.and_then(|t| t.get(v.spec.trigger)).map_or("?", |t| t.event.as_str());
+                Some((db, format!("{name} {} {db:.0} dB x{speed:.2}", v.spec.media_id)))
+            })
+            .collect();
+        playing.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let playing: Vec<String> = playing.into_iter().take(8).map(|(_, d)| d).collect();
         crate::log(&format!(
-            "sound: {} voices ({audible} audible), {calls:.0} X-Plane audio calls a frame, {restarts} restarts ({failures} failed) and {} pending in the last 10 s; loudest: {}",
+            "sound: setting {}, {} voices ({audible} audible), {calls:.0} X-Plane audio calls a frame, {restarts} restarts ({failures} failed) and {} pending in the last {elapsed} s; loudest: {}",
+            if !fbw && crate::sound_pack::installed() { "FTSiM+" } else { "FlyByWire" },
             self.voices.len(),
             self.pending.len(),
-            loudest.join(", ")
+            playing.join(", ")
         ));
         self.stats_since = Some(now);
         self.stats_frames = 0;
@@ -1441,7 +1464,7 @@ fbw/cockpit/Y	Both	0.1	b
             return None;
         }
         let loaded = load(dir).expect("package loads");
-        let mut sound = Sound { load_rx: None, state: None, pending: Vec::new(), rng_state: 0xDEAD_BEEF_1234_5678, logged_no_audio: false, anim_triggers: Vec::new(), anim_trigger_states: Vec::new(), click_datarefs: ClickDatarefs::new(&[]), fired: std::collections::BTreeMap::new(), fired_since: None, view: ViewMix::default(), handoffs: Vec::new(), voices: Vec::new(), inputs: None, pending_stops: HashMap::new(), last_voice_tick: None, door_ids: Vec::new(), xp_muted: Vec::new(), xplm: None, sound_nodes: HashMap::new(), pose_refs: None, plans: HashMap::new(), stats_since: None, stats_frames: 0, voice_pack: voice_pack::VoicePack::default() };
+        let mut sound = Sound { load_rx: None, state: None, pending: Vec::new(), rng_state: 0xDEAD_BEEF_1234_5678, logged_no_audio: false, anim_triggers: Vec::new(), anim_trigger_states: Vec::new(), click_datarefs: ClickDatarefs::new(&[]), fired: std::collections::BTreeMap::new(), fired_since: None, view: ViewMix::default(), handoffs: Vec::new(), voices: Vec::new(), inputs: None, pending_stops: HashMap::new(), last_voice_tick: None, door_ids: Vec::new(), xp_muted: Vec::new(), xplm: None, sound_nodes: HashMap::new(), pose_refs: None, plans: HashMap::new(), stats_since: None, stats_frames: 0, stats_fbw: None, voice_pack: voice_pack::VoicePack::default() };
         sound.install(loaded);
         Some(sound)
     }
@@ -1592,7 +1615,7 @@ fbw/cockpit/Y	Both	0.1	b
             event: "new_retard".into(),
         };
         let states = anim_triggers::fresh_states(&[trigger.clone()]);
-        let mut sound = Sound { load_rx: None, state: None, pending: Vec::new(), rng_state: 0xDEAD_BEEF_1234_5678, logged_no_audio: false, click_datarefs: ClickDatarefs::new(std::slice::from_ref(&trigger)), anim_triggers: vec![trigger], anim_trigger_states: states, fired: std::collections::BTreeMap::new(), fired_since: None, view: ViewMix::default(), handoffs: Vec::new(), voices: Vec::new(), inputs: None, pending_stops: HashMap::new(), last_voice_tick: None, door_ids: Vec::new(), xp_muted: Vec::new(), xplm: None, sound_nodes: HashMap::new(), pose_refs: None, plans: HashMap::new(), stats_since: None, stats_frames: 0, voice_pack: voice_pack::VoicePack::default() };
+        let mut sound = Sound { load_rx: None, state: None, pending: Vec::new(), rng_state: 0xDEAD_BEEF_1234_5678, logged_no_audio: false, click_datarefs: ClickDatarefs::new(std::slice::from_ref(&trigger)), anim_triggers: vec![trigger], anim_trigger_states: states, fired: std::collections::BTreeMap::new(), fired_since: None, view: ViewMix::default(), handoffs: Vec::new(), voices: Vec::new(), inputs: None, pending_stops: HashMap::new(), last_voice_tick: None, door_ids: Vec::new(), xp_muted: Vec::new(), xplm: None, sound_nodes: HashMap::new(), pose_refs: None, plans: HashMap::new(), stats_since: None, stats_frames: 0, stats_fbw: None, voice_pack: voice_pack::VoicePack::default() };
 
         // No package loaded (`state` stays `None` throughout). A real
         // click happens: the dataref crosses 0.1 moving up.

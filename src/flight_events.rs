@@ -72,6 +72,8 @@ struct Frame {
     weight_t: f64,
     cg: f64,
     fuel_t: f64,
+    /// Tonnes in each tank, in the fuel system's own order ([`TANK_WEIGHTS`]).
+    tanks_t: [f64; 11],
     speeds: [f64; 3],
     /// Localizer received, its deviation, glide slope received, its deviation, degrees; frequency, 10 kHz.
     ils: [f64; 5],
@@ -113,6 +115,14 @@ impl Frame {
         format!(
             "weight {:.1} t, CG {:.1} %, fuel {:.1} t, flaps {:.0}, trim {:.2} | wind {:.0}/{:.0} kt, {:.0} C, {} | at {:.4} {:.4}",
             self.weight_t, self.cg, self.fuel_t, self.flaps, self.trim, self.wind[0], self.wind[1], self.sat, altimeter(self.fcu[5]), self.position[0], self.position[1]
+        )
+    }
+
+    /// Left before right; the feed tanks in engine order.
+    fn tanks(&self) -> String {
+        let [left_outer, feed_1, left_mid, left_inner, feed_2, feed_3, right_inner, right_mid, feed_4, right_outer, trim] = self.tanks_t;
+        format!(
+            "tanks t: feed {feed_1:.1}/{feed_2:.1}/{feed_3:.1}/{feed_4:.1} inner {left_inner:.1}/{right_inner:.1} mid {left_mid:.1}/{right_mid:.1} outer {left_outer:.1}/{right_outer:.1} trim {trim:.1}"
         )
     }
 
@@ -289,7 +299,7 @@ impl Recorder {
         };
         if self.state_s >= period {
             self.state_s = 0.;
-            out.push(format!("state: {:.0} ft, {:.0} kt, heading {:.0}, track {:.0} | {}", f.altitude_ft, f.ias, f.heading, f.track, f.state()));
+            out.push(format!("state: {:.0} ft, {:.0} kt, heading {:.0}, track {:.0} | {} | {}", f.altitude_ft, f.ias, f.heading, f.track, f.state(), f.tanks()));
         }
         out
     }
@@ -389,6 +399,11 @@ const VARS: [&str; 45] = [
 
 const SPEEDS: [&str; 3] = ["AIRLINER_V1_SPEED", "AIRLINER_VR_SPEED", "AIRLINER_V2_SPEED"];
 
+/// Pounds in left outer, feed 1, left mid, left inner, feed 2, feed 3, right inner, right mid, feed 4, right outer
+/// and trim, numbered from 1.
+const TANK_WEIGHTS: &str = "FUELSYSTEM TANK WEIGHT";
+const KG_PER_LB: f64 = 0.453_592_37;
+
 const DATAREFS: [&str; 16] = [
     "sim/flightmodel/position/y_agl",
     "sim/flightmodel/position/vh_ind_fpm",
@@ -411,6 +426,7 @@ const DATAREFS: [&str; 16] = [
 struct Refs {
     vars: [VariableIdentifier; 45],
     speeds: [VariableIdentifier; 3],
+    tanks: [VariableIdentifier; 11],
     floats: [Option<DataRef>; 16],
     position: [Option<DataRef>; 2],
     tyres: Option<DataRef>,
@@ -425,6 +441,7 @@ impl Refs {
         Self {
             vars: VARS.map(|n| vars.get(n.to_owned())),
             speeds: SPEEDS.map(|n| vars.get_unprefixed(n.to_owned())),
+            tanks: std::array::from_fn(|i| vars.get(format!("{TANK_WEIGHTS}:{}", i + 1))),
             floats: DATAREFS.map(|n| xplm.find(n)),
             position: ["sim/flightmodel/position/latitude", "sim/flightmodel/position/longitude"].map(|n| xplm.find(n)),
             tyres: xplm.find("sim/flightmodel2/gear/tire_vertical_deflection_mtr"),
@@ -458,6 +475,7 @@ impl Refs {
         f.ils = [v(), v(), v(), v(), 0.];
         f.sat = v();
         f.speeds = self.speeds.map(|id| vars.read(&id));
+        f.tanks_t = self.tanks.map(|id| vars.read(&id) * KG_PER_LB / 1000.);
         let x = self.floats.map(|d| d.map_or(0., |d| f64::from(xplm.get_f(d))));
         f.height_ft = x[0] * 3.280_84;
         [f.vs, f.pitch, f.pitch_rate, f.bank, f.heading, f.track, f.g, f.ias] = [x[1], x[2], x[3], x[4], x[5], x[6], x[7], x[8]];
@@ -570,6 +588,14 @@ mod tests {
         assert!(touchdown.contains("runway 04L: 13 ft right of the centreline, 3100 ft past the threshold of 9000, heading -3.0 track +0.0 to it, crosswind 20 kt from the left, touchdown zone NO"), "{touchdown}");
         let rollout = lines.iter().find(|l| l.starts_with("rollout: ")).unwrap();
         assert!(rollout.contains("furthest 17 ft left of the centreline and 0 ft right"), "{rollout}");
+    }
+
+    #[test]
+    fn the_state_line_gives_the_fuel_in_each_tank() {
+        let tanks_t = [4.9, 5.1, 0.3, 0.2, 5.2, 5.3, 0., 0.4, 5.4, 4.8, 1.2];
+        let lines = run(&mut Recorder::default(), &Frame { phase: 2., tanks_t, ..air(3_000.) }, 61.);
+        let state = lines.iter().find(|l| l.starts_with("state: ")).unwrap();
+        assert!(state.contains("| tanks t: feed 5.1/5.2/5.3/5.4 inner 0.2/0.0 mid 0.3/0.4 outer 4.9/4.8 trim 1.2"), "{state}");
     }
 
     #[test]

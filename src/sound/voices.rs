@@ -247,13 +247,13 @@ impl Voice {
         self.done = true;
     }
 
-    pub fn loudness(&self) -> Option<(f32, String)> {
+    /// Level in dB, and the playing speed X-Plane was given (1 is the recording's own).
+    pub fn loudness(&self) -> Option<(f32, f32)> {
         let sent = self.sent.get(self.live)?;
         if self.done || self.is_virtual || sent.gain.is_nan() || sent.gain <= 0. {
             return None;
         }
-        let db = 20. * sent.gain.log10();
-        Some((db, format!("media {} trigger {} {db:.0} dB pitch x{:.2}", self.spec.media_id, self.spec.trigger, sent.pitch)))
+        Some((20. * sent.gain.log10(), sent.pitch))
     }
 
     pub fn audible(&self) -> bool {
