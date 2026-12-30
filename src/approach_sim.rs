@@ -28,12 +28,33 @@ struct Airframe {
     cd: f64,
     cd_slope: f64,
     flaps_full: bool,
+    /// The runway's elevation, feet, in the standard atmosphere.
+    field_ft: f64,
+}
+
+impl Airframe {
+    /// Temperature, K, pressure, Pa, and the density relative to sea level at the runway.
+    fn air(&self) -> (f64, f64, f64) {
+        let t = 288.15 - 0.001_981_2 * self.field_ft;
+        let p = 101_325. * (t / 288.15).powf(5.255_88);
+        (t, p, p / 101_325. * 288.15 / t)
+    }
+
+    /// Indicated over true airspeed.
+    fn ias_per_tas(&self) -> f64 {
+        self.air().2.sqrt()
+    }
+
+    fn engine_inputs(&self, airspeed: f64, target_n1: f64, dt: f64) -> EngineInputs {
+        let (t, p, _) = self.air();
+        EngineInputs { ambient_pressure_pa: p, ambient_temp_k: t, mach: airspeed / (340.3 * (t / 288.15).sqrt()), true_airspeed_m_s: airspeed, target_n1_corrected_pct: target_n1, dt_s: dt, ..isa_sea_level() }
+    }
 }
 
 /// Landing configuration, matched to the 1 Hz approach lines of landings at KEWR 04L in X-Plane 12.4.5: the level
 /// swings, the glide slope and the flares to -878 and -818 fpm. The elevator is X-Plane's own; the moment adds [`crate::pitch_power`].
 /// The mass is X-Plane's own too: FlyByWire's figure was 62 t lower on the first two flights.
-const LANDING: Airframe = Airframe { mass_kg: 392_800., cm_alpha: -1.7, cm_q: -8., cm_elev: -XPLANE_CM_PER_RAD, cm_ths: 1., lift_slope: 4.51, cl: 1.17, cd: 0.205, cd_slope: 0.0095, flaps_full: true };
+const LANDING: Airframe = Airframe { mass_kg: 392_800., cm_alpha: -1.7, cm_q: -8., cm_elev: -XPLANE_CM_PER_RAD, cm_ths: 1., lift_slope: 4.51, cl: 1.17, cd: 0.205, cd_slope: 0.0095, flaps_full: true, field_ft: 0. };
 
 /// The same flight clean at 250 kt. It hardly moved in pitch there, so the pitch figures are the flaps' own, rounded.
 const CLEAN: Airframe = Airframe { cm_alpha: -1.3, cm_q: -8., cm_elev: -XPLANE_CM_PER_RAD, lift_slope: 3.05, cl: 0.473, cd: 0.0296, cd_slope: 0.0034, flaps_full: false, ..LANDING };
@@ -85,15 +106,15 @@ impl Level {
         rig.dt = DT;
         let mut engine = idle_engine();
         let mut out = EngineOutputs::default();
-        let v = ias_kt * KT;
-        let q = 0.6125 * v * v * WING_AREA_M2;
+        let v = ias_kt * KT / a.ias_per_tas();
+        let q = 0.6125 * a.air().2 * v * v * WING_AREA_M2;
         let alpha_deg = 5.1 + (a.mass_kg * G / q - a.cl) / a.lift_slope * 57.3f64;
         let trim_thrust_n = q * (a.cd + a.cd_slope * (alpha_deg - 5.1));
         let (mut lo, mut hi) = (20., 95.);
         for _ in 0..8 {
             let n1 = (lo + hi) / 2.;
             for _ in 0..600 {
-                out = engine.step(&EngineInputs { mach: v / 340.3, true_airspeed_m_s: v, target_n1_corrected_pct: n1, dt_s: 0.05, ..isa_sea_level() });
+                out = engine.step(&a.engine_inputs(v, n1, 0.05));
             }
             if 4. * out.net_thrust_n > trim_thrust_n { hi = n1 } else { lo = n1 }
         }
@@ -123,7 +144,7 @@ impl Level {
         let thrust = 4. * self.out.net_thrust_n * if levers_idle { 0.4 } else { 1. };
         let w = self.a.mass_kg * G;
         let airspeed = self.v + self.headwind;
-        let qs = 0.6125 * airspeed * airspeed * WING_AREA_M2;
+        let qs = 0.6125 * self.a.air().2 * airspeed * airspeed * WING_AREA_M2;
         let alpha = self.theta - self.gamma + self.gust_up / airspeed;
         let ad = alpha.to_degrees();
         let cl = (self.a.cl + self.a.lift_slope * (ad - 5.1) / 57.3) * (1. + self.ground_lift * (-self.alt_m / 10.).exp());
@@ -150,7 +171,7 @@ impl Level {
         }
         self.publish(events);
         let target = self.rig.fadec_out[0].output.N1_c_percent;
-        self.out = self.engine.step(&EngineInputs { mach: airspeed / 340.3, true_airspeed_m_s: airspeed, target_n1_corrected_pct: target, dt_s: DT, ..isa_sea_level() });
+        self.out = self.engine.step(&self.a.engine_inputs(airspeed, target, DT));
         let vars = &mut self.rig.vars;
         let order = vars.value("A32NX_LEFT_OUTBOARD_ELEV_GREEN_COMMANDED_POSITION");
         self.elev += ((order - self.elev) * DT / 0.1).clamp(-30. * DT, 30. * DT);
@@ -167,11 +188,13 @@ impl Level {
 
     fn publish(&mut self, events: &[Event]) {
         let ad = (self.theta - self.gamma).to_degrees();
-        let (ias, alt_ft) = (((self.v + self.headwind) / KT) as f32, (self.alt_m / 0.3048) as f32);
+        let tas = ((self.v + self.headwind) / KT) as f32;
+        let (ias, height_ft) = (tas * self.a.ias_per_tas() as f32, (self.alt_m / 0.3048) as f32);
+        let alt_ft = height_ft + self.a.field_ft as f32;
         let q_deg = self.q.to_degrees();
         self.ra_age_s += DT;
         if self.ra_age_s >= 0.08 {
-            (self.ra_ft, self.ra_age_s) = (alt_ft, self.ra_age_s - 0.08);
+            (self.ra_ft, self.ra_age_s) = (height_ft, self.ra_age_s - 0.08);
         }
         let ra_ft = self.ra_ft;
         let vars = &mut self.rig.vars;
@@ -181,7 +204,7 @@ impl Level {
             }
         }
         for n in 1..=3 {
-            for (name, value) in [("COMPUTED_AIRSPEED", ias), ("TRUE_AIRSPEED", ias), ("ALTITUDE", alt_ft), ("BARO_CORRECTED_ALTITUDE_1", alt_ft), ("BARO_CORRECTED_ALTITUDE_2", alt_ft), ("ANGLE_OF_ATTACK", ad as f32), ("MACH", ias / 661.)] {
+            for (name, value) in [("COMPUTED_AIRSPEED", ias), ("TRUE_AIRSPEED", tas), ("ALTITUDE", alt_ft), ("BARO_CORRECTED_ALTITUDE_1", alt_ft), ("BARO_CORRECTED_ALTITUDE_2", alt_ft), ("ANGLE_OF_ATTACK", ad as f32), ("MACH", ias / 661.)] {
                 vars.word(&format!("A32NX_ADIRS_ADR_{n}_{name}"), value);
             }
             let vs = (self.v * self.gamma.sin() * 196.85) as f32;
@@ -193,7 +216,7 @@ impl Level {
         }
         self.rig.readings.nz_g = self.nz;
         self.rig.readings.h_ind_ft = alt_ft as f64;
-        self.rig.readings.h_radio_ft = alt_ft as f64;
+        self.rig.readings.h_radio_ft = height_ft as f64;
         self.rig.readings.body_rotation_velocity_rad_s = (-self.q, 0., 0.);
         self.rig.readings.body_rotation_acceleration_rad_s2 = (-self.q_dot, 0., 0.);
         self.rig.ias = ias as f64;
@@ -213,7 +236,7 @@ impl Level {
     /// Autopilot 1 in altitude hold with the autothrust on `speed_kt`, 20 s on.
     fn holding(ias_kt: f64, speed_kt: f64, a: Airframe) -> Self {
         let mut f = Self::new(ias_kt, a);
-        f.step(&[Event::FcuAltSet(ALTITUDE_FT), Event::FcuHdgSet(0.), Event::FcuHdgPull, Event::FcuSpdSet(speed_kt), Event::FcuSpdPull, Event::FcuFdPush, Event::FcuAp1Push, Event::FcuAthrPush]);
+        f.step(&[Event::FcuAltSet(ALTITUDE_FT + a.field_ft), Event::FcuHdgSet(0.), Event::FcuHdgPull, Event::FcuSpdSet(speed_kt), Event::FcuSpdPull, Event::FcuFdPush, Event::FcuAp1Push, Event::FcuAthrPush]);
         f.run(5., false);
         f.step(&[Event::FcuAltButtonPush]);
         f.run(15., false);
@@ -247,7 +270,8 @@ struct Swing {
     ias_kt: (f64, f64),
 }
 
-/// A swing of the logged size must die out. With FlyByWire's own gains it does not: N1 goes 52 to 72 for good.
+/// A swing of the logged size must die out. With FlyByWire's own gains and X-Plane's elevator alone it did not: N1 went
+/// 52 to 72 for good. With the tail's full power ([`crate::pitch_power`]) their 0.35 does, and half their N1 per g.
 #[test]
 fn altitude_hold_and_autothrust_do_not_keep_each_other_swinging() {
     let mut f = Level::holding(146., 146., LANDING);
@@ -582,19 +606,25 @@ impl Level {
 }
 
 /// What happened between the first touchdown and 60 kt, or 25 s.
+#[derive(Debug)]
 struct Landing {
     contacts: u32,
     full_spoilers: bool,
     autopilot_stayed_on: bool,
     furthest_off_m: f64,
+    /// The nose's fastest way down, degrees per second, the heading furthest left and right of the runway's, and when
+    /// the ground spoilers came out, seconds after the first touchdown.
+    nose_down: f64,
+    heading: (f64, f64),
+    spoilers_s: f64,
 }
 
 /// An ILS autoland on a runway pointing to magnetic north, touching down
 /// `y` m right of the centerline with the nose `psi` deg off it. `sink_fpm`
 /// replaces the flare's own touchdown for a hard one. With `idle` the
 /// levers go to idle at the touchdown, else they stay at CLB.
-fn landing(armed: bool, idle: bool, sink_fpm: Option<f64>, y: f64, psi: f64) -> Landing {
-    let mut f = Level::holding(142., 142., LANDING);
+fn landing(a: Airframe, armed: bool, idle: bool, sink_fpm: Option<f64>, y: f64, psi: f64) -> Landing {
+    let mut f = Level::holding(142., 142., a);
     (f.ground_lift, f.ground_cm) = (0.1, -0.12);
     f.to_go_m = Some((f.alt_m + 90.) / GLIDE_DEG.to_radians().tan());
     f.run(2., false);
@@ -606,7 +636,7 @@ fn landing(armed: bool, idle: bool, sink_fpm: Option<f64>, y: f64, psi: f64) -> 
         f.gamma = -sink / 196.85 / f.v;
     }
     f.ground = Some(Ground { armed, y, psi: psi.to_radians(), ..Default::default() });
-    let mut seen = Landing { contacts: 0, full_spoilers: false, autopilot_stayed_on: true, furthest_off_m: 0. };
+    let mut seen = Landing { contacts: 0, full_spoilers: false, autopilot_stayed_on: true, furthest_off_m: 0., nose_down: 0., heading: (0., 0.), spoilers_s: 99. };
     let (mut since_touchdown, mut down) = (0., false);
     while f.v > 60. * KT && since_touchdown < 25. {
         f.step(&[]);
@@ -623,6 +653,12 @@ fn landing(armed: bool, idle: bool, sink_fpm: Option<f64>, y: f64, psi: f64) -> 
             g.brake = 2.5;
         }
         seen.full_spoilers |= g.spoilers > 0.9;
+        if g.spoilers > 0.1 {
+            seen.spoilers_s = seen.spoilers_s.min(since_touchdown);
+        }
+        seen.nose_down = seen.nose_down.max(-f.q.to_degrees());
+        let heading = g.psi.to_degrees();
+        seen.heading = (seen.heading.0.min(heading), seen.heading.1.max(heading));
         seen.furthest_off_m = seen.furthest_off_m.max(g.y.abs());
         seen.autopilot_stayed_on &= f.rig.vars.value("A32NX_AUTOPILOT_1_ACTIVE") == 1.;
     }
@@ -633,7 +669,7 @@ fn landing(armed: bool, idle: bool, sink_fpm: Option<f64>, y: f64, psi: f64) -> 
 /// 359 against 001 is 2 deg, not 358.
 #[test]
 fn rollout_keeps_the_autopilot_on_a_runway_to_the_north() {
-    let l = landing(true, true, None, 3., 0.6);
+    let l = landing(LANDING, true, true, None, 3., 0.6);
     assert!(l.autopilot_stayed_on);
     assert!(l.furthest_off_m < 8.2, "{:.1} m off the centerline", l.furthest_off_m);
     assert!(l.full_spoilers);
@@ -641,14 +677,14 @@ fn rollout_keeps_the_autopilot_on_a_runway_to_the_north() {
 
 #[test]
 fn armed_spoilers_come_out_through_a_bounce_with_the_levers_at_idle() {
-    let l = landing(true, true, Some(818.), 3., 0.);
+    let l = landing(LANDING, true, true, Some(818.), 3., 0.);
     assert!(l.contacts > 1, "no bounce");
     assert!(l.full_spoilers && l.autopilot_stayed_on);
 }
 
 #[test]
 fn spoilers_stay_in_with_the_levers_at_climb() {
-    let l = landing(true, false, None, 3., 0.);
+    let l = landing(LANDING, true, false, None, 3., 0.);
     assert!(!l.full_spoilers && l.autopilot_stayed_on);
 }
 
@@ -711,7 +747,8 @@ fn flown_by_hand_the_nose_sinks_until_the_pilot_flares() {
 
 /// 800 ft down the FMS path after a fix, slowing from 160 to 140 kt with full flaps, then level. On the path (submode 3) it
 /// is gentle and the speed holds; the idle, speed-on-elevator submode (1) flew 2,200 ft/min into the level-off at KEWR on
-/// 27 December 2026, where the speed sagged and both autopilots dropped.
+/// 27 December 2026, where the speed sagged and both autopilots dropped. The
+/// autothrust's gains now recover from it, too.
 #[test]
 fn a_managed_descent_on_the_path_slows_down_and_levels_off_gently() {
     let fly = |submode: f64| {
@@ -737,6 +774,59 @@ fn a_managed_descent_on_the_path_slows_down_and_levels_off_gently() {
     let (steepest, slowest, level) = fly(3.);
     assert!(steepest > -1_350. && slowest > 136., "{steepest:.0} fpm, {slowest:.1} kt");
     assert!((level - 1_500.).abs() < 40., "{level:.0} ft");
-    let (steepest, slowest, _) = fly(1.);
-    assert!(steepest < -1_800. && slowest < 130., "{steepest:.0} fpm, {slowest:.1} kt");
+    let (steepest, _, level) = fly(1.);
+    assert!(steepest < -1_800. && (level - 1_500.).abs() < 40., "{steepest:.0} fpm, {level:.0} ft");
+}
+
+/// KEWR, 27 December 2026: at idle with flaps FULL into the level-off at approach speed, 329 t. The speed fell to 9 kt
+/// below its 130 kt target and both autopilots dropped. Gains of 0.25 and 0 left 122 kt and 11.4 degrees of incidence here.
+#[test]
+fn an_idle_descent_levels_off_without_losing_the_autopilot() {
+    // The airframe between clean and landing flaps.
+    let mix = |x: f64| {
+        let b = |landing: f64, clean: f64| clean + (landing - clean) * x;
+        Airframe { mass_kg: 329_000., cl: b(LANDING.cl, CLEAN.cl), cd: b(LANDING.cd, CLEAN.cd), cd_slope: b(LANDING.cd_slope, CLEAN.cd_slope), lift_slope: b(LANDING.lift_slope, CLEAN.lift_slope), ..LANDING }
+    };
+    let mut f = Level::holding(175., 175., mix(0.45));
+    f.step(&[Event::FcuAltSet(1_600.), Event::FcuSpdSet(130.)]);
+    let (mut slowest, mut steepest, mut alpha, mut lowest, mut flaps_s, mut down) = (999f64, 0f64, 0f64, 9_999f64, 0f64, false);
+    for _ in 0..(120. / DT) as usize {
+        let ias = f.v / KT;
+        if !down && ias < 160. {
+            down = true;
+            f.step(&[Event::FcuAltPull]);
+        }
+        flaps_s += if ias < 152. || flaps_s > 0. { DT } else { 0. };
+        f.a = mix(0.45 + 0.55 * (flaps_s / 12.).min(1.));
+        f.step(&[]);
+        steepest = steepest.min(f.v * f.gamma.sin() * 196.85);
+        slowest = slowest.min(f.v / KT);
+        alpha = alpha.max((f.theta - f.gamma).to_degrees());
+        lowest = lowest.min(f.alt_m / 0.3048);
+    }
+    println!("{steepest:.0} fpm, slowest {slowest:.1} kt, incidence {alpha:.1}, {:.0} ft below", 1_600. - lowest);
+    assert!(steepest < -2_000.);
+    assert_eq!(f.rig.vars.value("A32NX_AUTOPILOT_1_ACTIVE"), 1.);
+    assert!(slowest > 124.5 && alpha < 11., "{slowest:.1} kt, {alpha:.1}");
+}
+
+/// Denver, 5,434 ft up: 9 % more true airspeed and sink rate for the same indicated speed.
+const DENVER: Airframe = Airframe { field_ft: 5_400., ..LANDING };
+
+#[test]
+fn the_autopilot_flares_at_a_high_airport() {
+    std::thread::scope(|s| {
+        for ias_kt in [137., 142., 148.] {
+            s.spawn(move || autoland(ias_kt, 0.1, DENVER));
+        }
+        s.spawn(|| autoland(142., 0.1, Airframe { mass_kg: 340_000., cl: 1.04, ..DENVER }));
+    });
+}
+
+#[test]
+fn rollout_at_a_high_airport() {
+    let l = landing(DENVER, true, true, None, 3., 0.6);
+    println!("{l:.1?}");
+    assert!(l.autopilot_stayed_on && l.full_spoilers);
+    assert!(l.furthest_off_m < 9., "{:.1} m off the centerline", l.furthest_off_m);
 }
