@@ -715,6 +715,7 @@ fn the_perf_page_shows_the_computed_speeds_levels_and_weights() {
         cg_percent: Some(37.5),
         dest_efob_kg: Some(18_400.0),
         dest_seconds: Some(7.0 * 3600.0 + 25.0 * 60.0),
+        ..Default::default()
     };
     let ui = UiState::new(true);
     let src = Sources::from_snapshot(&snap, crate::sources::NO_VARS, &[]);
@@ -747,6 +748,31 @@ fn the_fuel_and_load_page_shows_the_trip_fuel_time_and_centre_of_gravity() {
     assert_eq!(m.center_of_gravity, Some(37.5));
     assert_eq!(m.dest_efob_kg, Some(18_400.0));
     assert_eq!(m.landing_weight_kg, Some(391_000.0));
+}
+
+#[test]
+fn the_perf_crz_tab_counts_down_to_the_top_of_descent() {
+    let mut snap = snapshot();
+    let ui = UiState::new(true);
+    let clock = |name: &str| if name == "E:ZULU TIME" { 14.0 * 3600.0 + 57.0 * 60.0 } else { 0.0 };
+    let texts = |snap: &Snapshot| {
+        let m = model::perf(&ui, &Sources::from_snapshot(snap, &clock, &[]));
+        (m.crz_mode1, m.crz_spd1, m.crz_pred1, m.crz_mode2, m.crz_spd2, m.crz_pred2, m.crz_pred)
+    };
+    let s = |t: &str| Some(t.to_string());
+    snap.phase = 2;
+    assert_eq!(texts(&snap), (s("PRESEL"), None, None, s("MANAGED"), s("---"), s("--:-- ----"), s("td")));
+    snap.perf_live = fms_host::PerfLive {
+        managed_speed_active: true,
+        cruise_speed: fms_host::TableSpeed { knots: Some(250.0), mach: None },
+        cruise_prediction: Some(fms_host::CruisePrediction { is_step: false, distance_nm: 21.6, seconds: 312.0 }),
+        ..Default::default()
+    };
+    assert_eq!(texts(&snap), (s("PRESEL"), None, None, s("MANAGED"), s("250"), s("15:02   22"), s("td")));
+    snap.phase = 3;
+    assert_eq!(texts(&snap), (s("MANAGED"), s("250"), s("15:02   22"), None, None, None, s("td")));
+    snap.phase = 4;
+    assert_eq!(texts(&snap).2, s("--:-- ----"));
 }
 
 #[test]

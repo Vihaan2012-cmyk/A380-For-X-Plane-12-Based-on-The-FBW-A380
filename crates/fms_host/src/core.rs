@@ -68,6 +68,21 @@ pub struct PlanFileResult {
     pub skipped: Vec<String>,
 }
 
+/// A speed as the PERF tables show it: knots, a Mach number, or both.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TableSpeed {
+    pub knots: Option<f64>,
+    pub mach: Option<f64>,
+}
+
+/// The next cruise step or the top of descent, from the present position.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CruisePrediction {
+    pub is_step: bool,
+    pub distance_nm: f64,
+    pub seconds: f64,
+}
+
 /// What the MFD PERF pages show that the crew did not type: the computed
 /// speeds, levels and weights. The pages read these; before they were carried
 /// here every one of them was blank (#100).
@@ -94,6 +109,14 @@ pub struct PerfLive {
     pub cg_percent: Option<f64>,
     pub dest_efob_kg: Option<f64>,
     pub dest_seconds: Option<f64>,
+    pub cruise_prediction: Option<CruisePrediction>,
+    pub selected_speed: TableSpeed,
+    /// ECON climb, and the speed limit while the aircraft is below its altitude.
+    pub climb_speed: TableSpeed,
+    pub climb_speed_limit: Option<TableSpeed>,
+    /// The managed speed at the cruise level, or at the present altitude once in cruise.
+    pub cruise_speed: TableSpeed,
+    pub descent_speed: TableSpeed,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1538,6 +1561,23 @@ impl FmsCore {
         let rec_max_fl = self.fms.perf_state.rec_max_flight_level;
         let runway_bearing = active.and_then(|p| p.destination_runway.as_ref()).map(|r| r.magnetic_bearing);
         let (head_wind, cross_wind) = wind_components(pd.as_ref().and_then(|d| d.approach_wind_direction), pd.as_ref().and_then(|d| d.approach_wind_magnitude), runway_bearing);
+        let cost_index = pd.as_ref().and_then(|d| d.cost_index).or(active.and_then(|p| p.performance.cost_index));
+        let pilot_descent_speed = pd.as_ref().and_then(|d| d.pilot_managed_descent_speed);
+        let climb_speed_limit = pd.as_ref().and_then(|d| match (d.climb_speed_limit_speed, d.climb_speed_limit_altitude) {
+            (Some(speed), Some(under_altitude)) if speed != 0. && under_altitude != 0. => Some(SpeedLimit { speed, under_altitude }),
+            _ => None,
+        });
+        let cruise_speed = {
+            use fms_perf::cost_index::{managed_cruise_speed, managed_cruise_speed_mach};
+            let level_ft = pd.as_ref().and_then(|d| d.cruise_flight_level).map(|fl| fl * 100.).filter(|_| phase < FlightPhase::Cruise);
+            let altitude = level_ft.unwrap_or(inputs.indicated_altitude_ft);
+            let pressure = level_ft.map(fms_perf::isa::isa_pressure_hpa).or(inputs.static_pressure_hpa);
+            let limit = climb_speed_limit.filter(|l| altitude < l.under_altitude).map_or(f64::INFINITY, |l| l.speed);
+            match fms_perf::managed::managed_targets(managed_cruise_speed().min(limit), managed_cruise_speed_mach(), pressure) {
+                (_, true) => TableSpeed { knots: None, mach: Some(managed_cruise_speed_mach()) },
+                (knots, false) => TableSpeed { knots: Some(knots), mach: None },
+            }
+        };
         self.perf_live = PerfLive {
             rec_max_fl,
             opt_fl: weights::opt_flight_level(rec_max_fl, false, phase),
@@ -1554,16 +1594,31 @@ impl FmsCore {
             approach_vref: speeds.approach_vref,
             approach_head_wind: head_wind,
             approach_cross_wind: cross_wind,
-            managed_speed_active: self.managed_pfd > 0.,
+            managed_speed_active: inputs.fcu_speed_managed,
             trip_fuel_kg: trip_kg,
             trip_seconds: dest_pred.map(|p| p.seconds_from_present),
             cg_percent: inputs.fqms_cg_percent,
             dest_efob_kg,
             dest_seconds: dest_pred.map(|p| p.seconds_from_present),
+            cruise_prediction: self.vnav.driver.perf_crz_to_prediction().map(|p| CruisePrediction {
+                is_step: p.reason != fms_vnav::profile::Reason::TopOfDescent,
+                distance_nm: p.distance_from_present_position,
+                seconds: p.seconds_from_present,
+            }),
+            selected_speed: TableSpeed { knots: Some(inputs.fcu_speed).filter(|v| *v >= 1.), mach: Some(inputs.fcu_speed).filter(|v| *v > 0. && *v < 1.) },
+            climb_speed: TableSpeed { knots: Some(fms_perf::cost_index::managed_climb_speed(cost_index)), mach: Some(fms_perf::cost_index::managed_climb_speed_mach()) },
+            climb_speed_limit: climb_speed_limit.filter(|l| inputs.indicated_altitude_ft < l.under_altitude).map(|l| TableSpeed {
+                knots: Some(l.speed),
+                mach: inputs.static_pressure_hpa.map(|p| fms_perf::isa::kcas_to_mach(l.speed, p)),
+            }),
+            cruise_speed,
+            descent_speed: TableSpeed {
+                knots: Some(fms_perf::cost_index::managed_descent_speed(cost_index, pilot_descent_speed)),
+                mach: Some(fms_perf::cost_index::managed_descent_speed_mach(pd.as_ref().and_then(|d| d.pilot_managed_descent_mach))),
+            },
         };
         self.speeds = speeds;
-        let cost_index = pd.as_ref().and_then(|d| d.cost_index).or(active.and_then(|p| p.performance.cost_index));
-        let managed_descent = fms_perf::cost_index::managed_descent_speed(cost_index, pd.as_ref().and_then(|d| d.pilot_managed_descent_speed));
+        let managed_descent = fms_perf::cost_index::managed_descent_speed(cost_index, pilot_descent_speed);
         let leg_constraints = active
             .and_then(|p| self.vnav.managed_point(p.active_leg_index.max(0) as usize))
             .map(|p| LegSpeedConstraints { climb_speed: p.climb_speed, descent_speed: p.descent_speed, previous_descent_speed: p.previous_descent_speed });
@@ -1574,7 +1629,7 @@ impl FmsCore {
             hold_speed_target: self.hold.speed_target,
             v2_kt: pd.as_ref().and_then(|d| d.v2),
             cost_index,
-            pilot_descent_speed_kt: pd.as_ref().and_then(|d| d.pilot_managed_descent_speed),
+            pilot_descent_speed_kt: pilot_descent_speed,
             pilot_descent_mach: pd.as_ref().and_then(|d| d.pilot_managed_descent_mach),
             green_dot_kt: speeds.green_dot,
             cas_kt: inputs.cas_kt,
@@ -1585,10 +1640,7 @@ impl FmsCore {
             engine_out: inputs.engine_out,
             open_or_managed_climb_active: inputs.word3_bit(11) || inputs.word3_bit(13),
             fms_cycle_time_ms: dt_ms.clamp(0., FMS_CYCLE_TIME_MS),
-            climb_speed_limit: pd.as_ref().and_then(|d| match (d.climb_speed_limit_speed, d.climb_speed_limit_altitude) {
-                (Some(speed), Some(under_altitude)) if speed != 0. && under_altitude != 0. => Some(SpeedLimit { speed, under_altitude }),
-                _ => None,
-            }),
+            climb_speed_limit,
             vnav_managed_pfd_kt: self.vnav.driver.out.speeds_managed_pfd.unwrap_or(self.managed_pfd),
         });
         if managed.is_mach != self.managed_is_mach {
@@ -2453,6 +2505,25 @@ mod tests {
             assert_eq!(core.phase.phase(), FlightPhase::Cruise);
             assert!(started.is_some_and(|a| (3440. ..=3500.).contains(&a)), "offset {offset}: {started:?}");
         }
+    }
+
+    /// PERF CRZ's time and distance to the top of descent count down through a low climb and cruise, at the 250 kt limit.
+    #[test]
+    fn the_time_and_distance_to_the_top_of_descent_count_down() {
+        let mut last: Option<(f64, f64)> = None;
+        let (mut seen, mut in_cruise) = (0, 0);
+        fly_departure(&DEPARTURE, 0., 3_500., |flown, _, core| {
+            let live = &core.perf_live;
+            assert_eq!(live.cruise_speed, TableSpeed { knots: Some(250.), mach: None });
+            let Some(p) = live.cruise_prediction.filter(|p| p.distance_nm > 0.) else { return };
+            assert!(!p.is_step);
+            let at = flown + p.distance_nm;
+            assert!(last.is_none_or(|(l, s)| (l - at).abs() < 5. && p.seconds < s + 60.), "{p:?} at {flown:.1} nm, was {last:?}");
+            last = Some((at, p.seconds));
+            seen += 1;
+            in_cruise += i32::from(core.phase.phase() == FlightPhase::Cruise);
+        });
+        assert!(seen > 500 && in_cruise > 500, "{seen} {in_cruise}");
     }
 
     fn arinc(value: f64) -> f64 {
