@@ -220,6 +220,7 @@ static EXTRAS_OUT: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 static H_EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static KEYS_IN: Mutex<Vec<(String, Vec<f64>)>> = Mutex::new(Vec::new());
 static FWS_SOUNDS_IN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static FWS_SOUND_STOPS_IN: Mutex<Vec<String>> = Mutex::new(Vec::new());
 const MAX_QUEUED: usize = 256;
 
 fn push_capped<T>(queue: &Mutex<Vec<T>>, items: impl IntoIterator<Item = T>) {
@@ -255,6 +256,11 @@ pub fn coherent_call(name: &str, args_json: &str) -> Option<String> {
 /// GPWS `enqueueSound` keys for the native FWS's sound queue.
 pub fn enqueue_fws_sound(key: &str) {
     push_capped(&FWS_SOUNDS_IN, [key.to_string()]);
+}
+
+/// GPWS `dequeueSound` keys: a repeated callout stops repeating.
+pub fn stop_fws_sound(key: &str) {
+    push_capped(&FWS_SOUND_STOPS_IN, [key.to_string()]);
 }
 
 /// H events the native modules raised, for lib.rs to add to the frame's list.
@@ -1325,6 +1331,9 @@ pub fn tick(vars: &mut crate::Vars, time: f64, h_events: &[String]) {
         running.natives.rmp_h.extend(h_events.iter().map(|h| h.trim_start_matches("H:").to_string()));
         for key in take(&FWS_SOUNDS_IN) {
             running.natives.fws.fws.enqueue_sound(&key);
+        }
+        for key in take(&FWS_SOUND_STOPS_IN) {
+            running.natives.fws.fws.stop_repeating_sound(&key);
         }
         let mut host = crate::js_bridge::VarsHost::new(vars, &mut running.state, &running.env, time);
         let mut io = LiveIo { host: &mut host, resolved: &mut running.resolved };
