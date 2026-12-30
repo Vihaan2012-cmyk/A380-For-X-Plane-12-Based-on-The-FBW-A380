@@ -85,10 +85,11 @@ pub fn constraint_json(c: &fms::plan::AltitudeConstraint) -> Value {
 
 /// The lowest altitude the autopilot may descend to before this fix. FlyByWire reads `@`, `+` and `B` only here, so an
 /// approach fix coded with its glideslope intercept (`I`, `J`) or descent angle (`V`, `X`) set no limit, although the
-/// descent path respects it. `G` and `H` are not FMS constraints (`Leg::has_database_altitude_constraint`).
+/// descent path respects it. Nor did a final approach fix (`G`, `H`: its altitude, then the glideslope's there), which is
+/// no FMS constraint to FlyByWire (`Leg::has_database_altitude_constraint`): with less selected DES could go below it.
 fn descent_floor(c: &fms::plan::AltitudeConstraint) -> Option<f64> {
     match c.descriptor.as_str() {
-        "@" | "+" | "I" | "J" | "V" | "X" => Some(c.altitude1),
+        "@" | "+" | "G" | "H" | "I" | "J" | "V" | "X" => Some(c.altitude1),
         "B" => Some(c.altitude2.unwrap_or(c.altitude1)),
         "C" => c.altitude2,
         _ => None,
@@ -535,13 +536,18 @@ impl VnavHost {
                     clb_speed = clb_speed.min(s.speed.round());
                 }
             }
-            if let Some(ac) = leg.altitude_constraint() {
-                if leg.constraint_type == 1 && ac.altitude1 != 0. && matches!(ac.descriptor.as_str(), "@" | "-" | "B") {
+            if leg.constraint_type == 1 {
+                if let Some(ac) = leg.altitude_constraint().filter(|ac| ac.altitude1 != 0. && matches!(ac.descriptor.as_str(), "@" | "-" | "B")) {
                     clb = clb.min(ac.altitude1.round());
-                } else if leg.constraint_type == 2 {
-                    if let Some(floor) = descent_floor(&ac) {
-                        des = des.max(floor.round());
-                    }
+                }
+            } else if leg.constraint_type == 2 {
+                let final_fix = || {
+                    let d = &leg.definition;
+                    let descriptor = d.altitude_descriptor.clone().filter(|a| a == "G" || a == "H")?;
+                    Some(fms::plan::AltitudeConstraint { descriptor, altitude1: d.altitude1?, altitude2: d.altitude2 })
+                };
+                if let Some(floor) = leg.altitude_constraint().or_else(final_fix).as_ref().and_then(descent_floor) {
+                    des = des.max(floor.round());
                 }
             }
             if let Some(p) = self.managed_profile.get_mut(&i) {

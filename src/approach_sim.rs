@@ -265,26 +265,38 @@ fn the_autothrust_still_holds_and_captures_a_speed() {
     assert!(gusts.ias_kt.0 > 134. && gusts.ias_kt.1 < 158., "{gusts:?}");
 }
 
-/// DES to a constraint above the selected altitude: ALT CST with DES armed, and DES again by itself once past the fix.
+/// CLB and DES with the FCU altitude set beyond an FMS constraint: the PFD's target is the constraint (magenta, sent valid
+/// by the PRIM), the aircraft levels at it in ALT CST, and past the fix the FCU altitude is back (cyan) and the climb or
+/// descent carries on by itself.
 #[test]
-fn a_managed_descent_levels_at_a_constraint_and_resumes_after_it() {
-    let mut f = Level::holding(250., 250., CLEAN);
-    for (name, value) in [("A32NX_FMGC_FLIGHT_PHASE", 4.), ("A32NX_FM_VERTICAL_PROFILE_AVAIL", 1.), ("A32NX_FM_LATERAL_FLIGHTPLAN_AVAIL", 1.), ("A32NX_FM1_NAV_CAPTURE_CONDITION", 1.), ("A32NX_FG_ALTITUDE_CONSTRAINT", 1_700.), ("A32NX_FG_REQUESTED_VERTICAL_MODE", 5.), ("A32NX_FG_TARGET_VERTICAL_SPEED", -500.)] {
-        f.rig.vars.set(name, value);
+fn climb_and_descent_level_at_a_constraint_shown_on_the_pfd_and_resume_after_it() {
+    for (phase, managed, selected, constraint, armed) in [(2., 22., 35_000., 3_300., 4.), (4., 23., 1_000., 1_700., 8.)] {
+        let mut f = Level::holding(250., 250., CLEAN);
+        for (name, value) in [("A32NX_FMGC_FLIGHT_PHASE", phase), ("A32NX_FM_VERTICAL_PROFILE_AVAIL", 1.), ("A32NX_FM_LATERAL_FLIGHTPLAN_AVAIL", 1.), ("A32NX_FM1_NAV_CAPTURE_CONDITION", 1.), ("A32NX_FG_ALTITUDE_CONSTRAINT", constraint), ("A32NX_FG_REQUESTED_VERTICAL_MODE", 5.), ("A32NX_FG_TARGET_VERTICAL_SPEED", -500.)] {
+            f.rig.vars.set(name, value);
+        }
+        // What the PFD shows as its altitude target, and whether as a constraint (AltitudeIndicator.tsx, useAltConstraint).
+        let shown = |f: &mut Level| {
+            let word = |f: &mut Level, name: &str| crate::prim::from_simvar(f.rig.vars.value(&format!("A32NX_PRIM_1_{name}")));
+            let limit = word(f, "FM_ALTITUDE_CONSTRAINT");
+            if limit.SSM == 3 { (limit.Data as f64, true) } else { (word(f, "SELECTED_ALTITUDE").Data as f64, false) }
+        };
+        let mode = |f: &mut Level| f.rig.vars.value("A32NX_FMA_VERTICAL_MODE");
+        f.step(&[Event::FcuHdgPush, Event::FcuAltSet(selected)]);
+        f.run(3., false);
+        assert_eq!(f.rig.vars.value("A32NX_FMA_LATERAL_MODE"), 20., "NAV");
+        f.step(&[Event::FcuAltPush]);
+        f.run(2., false);
+        assert_eq!((mode(&mut f), shown(&mut f)), (managed, (constraint, true)));
+        f.run(120., false);
+        assert_eq!((mode(&mut f), shown(&mut f)), (20., (constraint, true)), "ALT CST");
+        assert_eq!(f.rig.vars.value("A32NX_FMA_VERTICAL_ARMED") as i32 & 12, armed as i32);
+        assert!((f.alt_m / 0.3048 - constraint).abs() < 60., "{:.0} ft", f.alt_m / 0.3048);
+        f.rig.vars.set("A32NX_FG_ALTITUDE_CONSTRAINT", 0.);
+        f.run(20., false);
+        assert_eq!((mode(&mut f), shown(&mut f)), (managed, (selected, false)), "on again by itself");
+        assert!((f.alt_m / 0.3048 - constraint) * (selected - constraint).signum() > 60., "{:.0} ft", f.alt_m / 0.3048);
     }
-    f.step(&[Event::FcuHdgPush, Event::FcuAltSet(1_000.)]);
-    f.run(3., false);
-    assert_eq!(f.rig.vars.value("A32NX_FMA_LATERAL_MODE"), 20., "NAV");
-    f.step(&[Event::FcuAltPush]);
-    f.run(2., false);
-    assert_eq!(f.rig.vars.value("A32NX_FMA_VERTICAL_MODE"), 23., "DES");
-    f.run(120., false);
-    assert_eq!(f.rig.vars.value("A32NX_FMA_VERTICAL_MODE"), 20., "ALT CST");
-    assert!((f.alt_m / 0.3048 - 1_700.).abs() < 60., "{:.0} ft", f.alt_m / 0.3048);
-    f.rig.vars.set("A32NX_FG_ALTITUDE_CONSTRAINT", 0.);
-    f.run(20., false);
-    assert_eq!(f.rig.vars.value("A32NX_FMA_VERTICAL_MODE"), 23., "DES again");
-    assert!(f.alt_m / 0.3048 < 1_640., "{:.0} ft", f.alt_m / 0.3048);
 }
 
 #[test]

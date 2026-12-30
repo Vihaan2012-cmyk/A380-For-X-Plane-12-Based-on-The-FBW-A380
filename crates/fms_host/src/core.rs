@@ -2241,10 +2241,10 @@ mod tests {
         core
     }
 
-    /// Flies the route at 3,500 ft and 260 kt with an aircraft that does exactly what the FMS asks. 2,000 ft is selected and
+    /// Flies the route at 3,500 ft and 260 kt with an aircraft that does exactly what the FMS asks. `selected` is set and
     /// DES engaged `push_nm` from the runway; it levels at the constraint the autopilot is given and resumes when that goes.
     /// Returns each second's distance to the runway and altitude.
-    fn fly_newark(push_nm: f64) -> Vec<(f64, f64)> {
+    fn fly_newark(push_nm: f64, selected: f64) -> Vec<(f64, f64)> {
         let db = MemoryNavDb::default();
         let mut inputs = Inputs {
             lat: 40.4723,
@@ -2287,7 +2287,7 @@ mod tests {
             }
             let to_go = length(leg) - along + (leg + 1..points.len() - 1).map(length).sum::<f64>();
             if to_go < push_nm && inputs.vertical_mode == 10 {
-                inputs.fcu_selected_altitude_ft = 2000.;
+                inputs.fcu_selected_altitude_ft = selected;
                 inputs.vertical_mode = 23;
                 core.tick(&db, 50., &inputs);
                 enter(&mut core, FlightPhase::Descent);
@@ -2331,12 +2331,21 @@ mod tests {
     #[test]
     fn a_managed_descent_keeps_an_ils_fix_limit_and_reaches_the_next_one_on_time() {
         for push_nm in [38., 23., 16.8, 14.] {
-            let flown = fly_newark(push_nm);
+            let flown = fly_newark(push_nm, 2000.);
             let lowest = flown.iter().filter(|(to_go, _)| *to_go > 11.1).map(|f| f.1).fold(f64::INFINITY, f64::min);
             assert!((2750. ..2900.).contains(&lowest), "pushed {push_nm} nm out: {lowest:.0} ft before EMBAY");
             let level = flown.iter().find(|(_, altitude)| *altitude < 2010.).expect("reaches 2,000 ft").0;
             assert!((6. ..9.).contains(&level), "pushed {push_nm} nm out: 2,000 ft at {level:.1} nm, HOWYA is at 5.9");
         }
+    }
+
+    /// 1,000 ft selected, below both limits: 2,800 ft holds to EMBAY and 2,000 ft to HOWYA.
+    #[test]
+    fn a_managed_descent_keeps_the_final_approach_fix_limit() {
+        let flown = fly_newark(16.8, 1000.);
+        let lowest = |from: f64| flown.iter().filter(|(to_go, _)| *to_go > from).map(|f| f.1).fold(f64::INFINITY, f64::min);
+        assert!(lowest(11.1) >= 2750., "{:.0} ft before EMBAY", lowest(11.1));
+        assert!(lowest(6.) >= 1990., "{:.0} ft before HOWYA", lowest(6.));
     }
 
     /// Flies a 200 nm route from 1,600 ft with an aircraft that climbs at 2,000 ft/min in CLB and levels where the FMS says.
