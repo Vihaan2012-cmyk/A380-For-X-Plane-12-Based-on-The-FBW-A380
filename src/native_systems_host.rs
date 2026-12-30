@@ -772,7 +772,9 @@ const ECP_BUTTONS: [&str; 14] = [
 impl fws::Vars for FwsVars<'_, '_> {
     fn get(&self, name: &str) -> f64 {
         let mut io = self.0.borrow_mut();
-        let value = io.get(name, "number");
+        // The FWS works in degrees; read as a plain number an angle comes back in radians.
+        let unit = if name == "ELEVATOR TRIM POSITION" { "degrees" } else { "number" };
+        let value = io.get(name, unit);
         match ECP_BUTTON_ALIASES.iter().find(|(n, _)| *n == name) {
             Some((_, alias)) => value.max(io.get(alias, "number")),
             None => value,

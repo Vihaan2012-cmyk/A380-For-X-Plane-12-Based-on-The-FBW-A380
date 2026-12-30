@@ -11,8 +11,9 @@ struct Fake {
 }
 
 impl Io for Fake {
-    fn get(&mut self, name: &str, _unit: &str) -> f64 {
-        self.vars.get(name).copied().unwrap_or(0.)
+    fn get(&mut self, name: &str, unit: &str) -> f64 {
+        let stored = self.vars.get(name).copied().unwrap_or(0.);
+        if name.contains("L:") { stored } else { crate::js_bridge::convert_stored(name, unit, stored) }
     }
 
     fn set(&mut self, name: &str, value: f64) {
@@ -442,6 +443,18 @@ fn the_fws_reads_the_cockpits_own_names_for_three_ecp_buttons() {
     assert_eq!(v.get("L:A32NX_BTN_TOCONFIG"), 1.);
     assert_eq!(v.get("L:A32NX_BTN_CLR2"), 1.);
     assert_eq!(v.get("L:A32NX_BTN_CLR"), 0.);
+}
+
+#[test]
+fn the_fws_checks_the_takeoff_trim_in_degrees() {
+    use fws::Vars;
+    let mut f = Fake::default();
+    f.vars.insert("ELEVATOR TRIM POSITION".into(), 4.2);
+    let trim = FwsVars(RefCell::new(&mut f)).get("ELEVATOR TRIM POSITION");
+    assert!(fws::fwc::pitch_trim_in_cyan_band(35.3, trim), "the FWS read 4.2 degrees as {trim}");
+    f.vars.insert("ELEVATOR TRIM POSITION".into(), 8.);
+    let trim = FwsVars(RefCell::new(&mut f)).get("ELEVATOR TRIM POSITION");
+    assert!(!fws::fwc::pitch_trim_in_green_band(trim), "the FWS read 8 degrees as {trim}");
 }
 
 #[test]
