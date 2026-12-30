@@ -705,6 +705,7 @@ struct EngineVars {
     egt_display: VariableIdentifier,
     ff: VariableIdentifier,
     fuel_used: VariableIdentifier,
+    fuel_demand: VariableIdentifier,
     oil_qty: VariableIdentifier,
     oil_total: VariableIdentifier,
     pre_ff: VariableIdentifier,
@@ -744,6 +745,7 @@ impl EngineVars {
             egt_display: get(format!("ENGINE_EGT_DISPLAY:{n}")),
             ff: get(format!("ENGINE_FF:{n}")),
             fuel_used: get(format!("FUEL_USED:{n}")),
+            fuel_demand: get(format!("ENGINE_FUEL_DEMAND_KG_S:{n}")),
             oil_qty: get(format!("ENGINE_OIL_QTY:{n}")),
             oil_total: get(format!("ENGINE_OIL_TOTAL:{n}")),
             pre_ff: get(format!("ENGINE_PRE_FF:{n}")),
@@ -1432,16 +1434,19 @@ impl Fadec {
         // a second, conflicting writer.
     }
 
-    /// Fuel used per engine, integrated from fuel flow the way the original
-    /// integrates it, while there is fuel to burn.
+    /// Fuel used per engine: what the engine model draws from the tanks
+    /// (`ENGINE_FUEL_DEMAND_KG_S:n`, fuel.rs), so that fuel used and fuel on
+    /// board add up; without it, integrated from FlyByWire's fuel flow the way
+    /// the original does. `ENGINE_FF:n` still holds FlyByWire's table here,
+    /// which is up to a tenth under the model that replaces it later in the
+    /// tick.
     fn update_fuel(&self, vars: &mut Vars, delta_time: f64, fuel_kg: f64) {
         let hours = delta_time / 3600.;
         for e in &self.engines {
             let ff = vars.read(&e.ff);
             let pre_ff = vars.read(&e.pre_ff);
             if fuel_kg > 0. {
-                let change = (ff - pre_ff) / hours;
-                let burn = ((change * hours.powi(2) / 2.) + (pre_ff * hours)).min(fuel_kg);
+                let burn = fuel_burn_kg(vars.read(&e.fuel_demand), pre_ff, ff, hours).min(fuel_kg);
                 let used = vars.read(&e.fuel_used);
                 vars.write(&e.fuel_used, used + burn);
             }
@@ -1540,6 +1545,16 @@ impl Fadec {
         vars.write(&self.limit_flx, flex);
         vars.write(&self.limit_clb, clb);
         vars.write(&self.limit_mct, mct);
+    }
+}
+
+/// Fuel an engine burnt over `hours`: the engine model's own draw (kg/s), or
+/// the mean of the fuel flow before and after (kg/h) when there is none.
+fn fuel_burn_kg(demand_kg_s: f64, ff_before: f64, ff_now: f64, hours: f64) -> f64 {
+    if demand_kg_s > 0. {
+        demand_kg_s * hours * 3600.
+    } else {
+        (ff_before + ff_now) / 2. * hours
     }
 }
 
@@ -1768,5 +1783,11 @@ mod tests {
         }
         // KP*0.05 + KI*(integral capped at TRIM_LIMIT) = 0.03 + 0.15*0.12.
         assert!(close(last_trim, 0.048, 1e-6), "{last_trim}");
+    }
+
+    #[test]
+    fn fuel_used_is_what_the_engine_draws_from_the_tanks() {
+        assert!((fuel_burn_kg(0.9, 2_900., 2_900., 1.) - 3_240.).abs() < 1e-9);
+        assert!((fuel_burn_kg(0., 2_800., 3_000., 0.5) - 1_450.).abs() < 1e-9);
     }
 }

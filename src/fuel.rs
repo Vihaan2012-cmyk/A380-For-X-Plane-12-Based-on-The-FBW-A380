@@ -299,6 +299,15 @@ const XPLANE_TANKS: [&[usize]; 9] = [
     &[9, 15, 16, 10], // FEED FOUR + its feed line + the APU line + RIGHT OUTER
 ];
 
+/// The fuel surface's pitch and bank against the tank floor (deg) under body
+/// load factors in g; level when there is no load to settle it (free fall).
+fn fuel_surface_tilt_deg(axial: f64, side: f64, normal: f64) -> (f64, f64) {
+    if ![axial, side, normal].iter().all(|g| g.is_finite()) || normal < 0.2 {
+        return (0., 0.);
+    }
+    (axial.atan2(normal).to_degrees(), side.atan2(normal).to_degrees())
+}
+
 /// systems.cfg circuits of the twenty overhead fuel pump pushbuttons
 /// (`FBW_Airbus_Fuel_Pump` in A380_Cockpit_Behavior.xml).
 const PUMP_BUTTON_CIRCUITS: [usize; 20] = [2, 3, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81];
@@ -686,6 +695,8 @@ pub struct Fuel {
     /// and lets the plugin decide if the engine gets fuel"). Set once in
     /// `new` (see its own doc, W89) and handed back in `release`.
     override_fuel_system: Option<DataRef>,
+    /// g along the body's axial, side and normal axes.
+    load_factors: [Option<DataRef>; 3],
     last_written: Option<[f32; 9]>,
     previous_master: [Option<bool>; 4],
     starved: [bool; 4],
@@ -815,6 +826,7 @@ impl Fuel {
             xp_tanks: xplm.find("sim/flightmodel/weight/m_fuel"),
             mixture: xplm.find("sim/cockpit2/engine/actuators/mixture_ratio"),
             override_fuel_system: xplm.find("sim/operation/override/override_fuel_system"),
+            load_factors: ["g_axil", "g_side", "g_nrml"].map(|g| xplm.find(&format!("sim/flightmodel/forces/{g}"))),
             last_written: None,
             previous_master: [None; 4],
             starved: [false; 4],
@@ -1194,7 +1206,7 @@ impl Fuel {
         self.update_temperatures(vars, xplm, delta, &before_gallons);
 
         self.publish(vars);
-        self.update_fqms(vars);
+        self.update_fqms(vars, xplm);
 
         // A starved engine gets no fuel in X-Plane either. This runs after
         // the engine control has set the fuel from the master switch.
@@ -1624,7 +1636,12 @@ impl Fuel {
     /// transfer, weight and balance) is never touched here -- only the
     /// *indication* path, per the brief's own "publish indicated values...
     /// keeping the true values for physics."
-    fn update_fqms(&mut self, vars: &mut Vars) {
+    ///
+    /// The fuel surface settles square to what the aircraft feels as down, not
+    /// to the horizon: in a coordinated turn it stays level with the tank
+    /// floor. Taking the bank angle itself made the tanks read 6 t too much
+    /// against fuel on board in every turn.
+    fn update_fqms(&mut self, vars: &mut Vars, xplm: &Xplm) {
         const TANK_NAMES: [&str; 11] = [
             "LEFT_OUTER", "FEED_1", "LEFT_MID", "LEFT_INNER", "FEED_2", "FEED_3", "RIGHT_INNER", "RIGHT_MID", "FEED_4",
             "RIGHT_OUTER", "TRIM",
@@ -1640,8 +1657,10 @@ impl Fuel {
         // magnitude, matching `from_arinc429`'s own `simvar as u64`).
         let encode = |value_kg: f64, ssm: u64| -> f64 { (((value_kg as f32).to_bits() as u64) | (ssm << 32)) as f64 };
 
-        let pitch = vars.read(&self.ids.pitch_deg);
-        let bank = vars.read(&self.ids.bank_deg);
+        let (pitch, bank) = match self.load_factors.map(|d| d.map(|d| xplm.get_f(d) as f64)) {
+            [Some(axial), Some(side), Some(normal)] => fuel_surface_tilt_deg(axial, side, normal),
+            _ => (vars.read(&self.ids.pitch_deg), vars.read(&self.ids.bank_deg)),
+        };
 
         // Channel health is FlyByWire's own: its FQDCs/FQMS already publish
         // these words with an SSM from their real CPIOM power, availability
@@ -1962,6 +1981,41 @@ mod tests {
         };
         assert!(run(true), "APU pump runs with DC ESS");
         assert!(!run(false), "APU pump stops without DC ESS");
+    }
+
+    /// KMIA-KDEN, 16:26Z: in a turn at cruise the tanks added up to 59.5 t
+    /// with 53.3 t aboard.
+    #[test]
+    fn tank_readings_hold_in_a_coordinated_turn() {
+        let (pitch, bank) = fuel_surface_tilt_deg(0.04, 0.0, 1.06);
+        assert!(pitch < 2.5 && bank == 0.);
+        let net = FuelNetwork::from_cfg(FLIGHT_MODEL_CFG).unwrap();
+        let read = |tank: usize, kg: f64, pitch: f64, bank: f64| {
+            let capacity = net.tank_capacity(tank);
+            let height = fluids::tank_box_height_m(capacity * GAL_TO_M3, TANK_ASPECT_RATIO);
+            let tilt = fluids::tank_tilt_fraction(pitch, bank, height, TANK_ASPECT_RATIO);
+            let fill = kg / (capacity * JET_A_LBS_PER_GAL * LB_TO_KG);
+            fluids::probe_indicated_fill_fraction(fill, tilt, 14) * capacity * JET_A_LBS_PER_GAL * LB_TO_KG
+        };
+        for kg in [800., 5_000.] {
+            assert!((read(4, kg, pitch, bank) - kg).abs() < 20., "{kg} kg reads {}", read(4, kg, pitch, bank));
+        }
+        assert!(read(4, 800., 2.5, 18.) > 2_000., "the old reading: {}", read(4, 800., 2.5, 18.));
+        assert_eq!(fuel_surface_tilt_deg(0., 0.5, 0.), (0., 0.));
+        assert!((fuel_surface_tilt_deg(0., 1., 1.).1 - 45.).abs() < 1e-9);
+    }
+
+    /// A ramp start leaves the pump buttons off, every other start on.
+    #[test]
+    fn a_running_start_has_the_fuel_pump_buttons_on() {
+        use crate::aspects::test_vars::TestVars;
+        let mut vars = TestVars::default();
+        for (state, on) in [(2., 0.), (3., 1.), (2., 0.), (4., 1.), (6., 1.)] {
+            Fuel::set_pump_buttons(&mut vars, state);
+            for c in [2, 3, 64, 81] {
+                assert_eq!(vars.value(&format!("CIRCUIT CONNECTION ON:{c}")), on, "state {state}, circuit {c}");
+            }
+        }
     }
 
     #[test]
