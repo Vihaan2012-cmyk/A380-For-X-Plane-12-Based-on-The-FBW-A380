@@ -69,7 +69,8 @@ impl Pose {
 #[derive(Clone, Copy)]
 struct Sent {
     gain: f32,
-    hz: f32,
+    /// Playing speed as a multiple of the recording's own.
+    pitch: f32,
     at: [f32; 3],
     velocity: [f32; 3],
     aft: [f32; 3],
@@ -78,7 +79,7 @@ struct Sent {
     slider: f32,
 }
 
-const UNSENT: Sent = Sent { gain: f32::NAN, hz: f32::NAN, at: [f32::NAN; 3], velocity: [f32::NAN; 3], aft: [f32::NAN; 3], in_world: None, slider: f32::NAN };
+const UNSENT: Sent = Sent { gain: f32::NAN, pitch: f32::NAN, at: [f32::NAN; 3], velocity: [f32::NAN; 3], aft: [f32::NAN; 3], in_world: None, slider: f32::NAN };
 
 const CONE_INSIDE_DEG: f32 = 120.;
 const CONE_OUTSIDE_DEG: f32 = 300.;
@@ -154,6 +155,11 @@ pub fn level(curves: &[RtpcCurve], params: &HashMap<u32, f32>) -> (f32, f32) {
         }
     }
     (db, cents)
+}
+
+/// Cents as the multiplier X-Plane's pitch call takes: 1 is the recording's own speed.
+pub fn pitch_ratio(cents: f32) -> f32 {
+    2f32.powf(cents / 1200.)
 }
 
 pub fn placement_db(exterior: bool, view: View, mix: &Mix) -> Option<f32> {
@@ -247,8 +253,7 @@ impl Voice {
             return None;
         }
         let db = 20. * sent.gain.log10();
-        let ratio = sent.hz / self.pcm.sample_rate.max(1) as f32;
-        Some((db, format!("media {} trigger {} {db:.0} dB pitch x{ratio:.2}", self.spec.media_id, self.spec.trigger)))
+        Some((db, format!("media {} trigger {} {db:.0} dB pitch x{:.2}", self.spec.media_id, self.spec.trigger, sent.pitch)))
     }
 
     pub fn audible(&self) -> bool {
@@ -312,7 +317,7 @@ impl Voice {
         let ear = if mix.outside { None } else { pose.and_then(|p| p.head).zip(self.spec.position) };
         let at_ear = ear.map_or(1., |(head, p)| level_at_ear(p, head, self.spec.exterior, self.spec.cone_aft));
         let gain = if place.is_none() { 0. } else { 10f32.powf(db / 20.) * fade * at_ear };
-        let hz = self.pcm.sample_rate as f32 * 2f32.powf(cents / 1200.);
+        let pitch = pitch_ratio(cents);
         let placed = pose.zip(self.spec.position).filter(|_| ear.is_none()).map(|(pose, p)| (pose.to_world(p), pose.velocity, pose.rotate([0., 0., 1.])));
         let slider = crate::sound_levels::fbw_gain();
         for (i, &c) in self.channels.iter().enumerate() {
@@ -327,15 +332,15 @@ impl Voice {
             if g <= 0. {
                 continue;
             }
-            if changed(sent.hz, hz, 0.0005) {
-                xp::set_audio_pitch(c, hz);
-                sent.hz = hz;
+            if changed(sent.pitch, pitch, 0.0005) {
+                xp::set_audio_pitch(c, pitch, self.pcm.sample_rate);
+                sent.pitch = pitch;
             }
             if sent.in_world != Some(placed.is_some()) {
                 // Negative distances make the channel a flat one again (XPLMSetAudioFadeDistance).
                 let (min, max) = if placed.is_some() { fade_distance(self.spec.exterior) } else { (-1., -1.) };
                 xp::set_audio_fade_distance(c, min, max);
-                *sent = Sent { gain: sent.gain, hz: sent.hz, slider: sent.slider, in_world: Some(placed.is_some()), ..UNSENT };
+                *sent = Sent { gain: sent.gain, pitch: sent.pitch, slider: sent.slider, in_world: Some(placed.is_some()), ..UNSENT };
             }
             if let Some((at, vel, aft)) = placed {
                 if moved(sent.at, at, 0.02) || moved(sent.velocity, vel, 0.05) {
@@ -359,6 +364,13 @@ mod tests {
 
     fn curve(game_param: u32, param: u32, scaling: u8, points: &[(f32, f32)]) -> RtpcCurve {
         RtpcCurve { game_param, param, scaling, points: points.iter().map(|&(x, y)| (x, y, 4)).collect() }
+    }
+
+    #[test]
+    fn pitch_is_a_multiple_of_the_recordings_own_speed() {
+        assert_eq!(pitch_ratio(0.), 1.);
+        assert_eq!(pitch_ratio(1200.), 2.);
+        assert_eq!(pitch_ratio(-1200.), 0.5);
     }
 
     #[test]

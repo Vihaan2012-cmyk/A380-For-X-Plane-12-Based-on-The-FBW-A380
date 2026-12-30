@@ -1465,12 +1465,17 @@ pub fn set_audio_volume(channel: FmodChannel, volume: f32) {
     }
 }
 
-pub fn set_audio_pitch(channel: FmodChannel, hz: f32) {
+/// Plays `channel` at `ratio` times the speed it was recorded at, 1 being its own.
+///
+/// XPLMSetAudioPitch calls its argument `audio_pitch_hz`, but X-Plane hands it to FMOD's setPitch, which
+/// takes a multiplier and stops at 256: a sample rate in Hz played every looping sound 256 times too fast,
+/// a hiss in place of the rumble. X-Plane 11's mixer (src/xp11_audio) does take a rate in Hz.
+pub fn set_audio_pitch(channel: FmodChannel, ratio: f32, sample_rate: u32) {
     audio_call();
     if let Some(f) = Xplm::xplm_symbol("XPLMSetAudioPitch") {
-        unsafe { std::mem::transmute::<*mut c_void, SetAudioVolumeFn>(f)(channel, hz) };
+        unsafe { std::mem::transmute::<*mut c_void, SetAudioVolumeFn>(f)(channel, ratio) };
     } else if crate::xp11_shim::is_xp11() {
-        crate::xp11_audio::set_pitch(channel, hz);
+        crate::xp11_audio::set_pitch(channel, ratio * sample_rate as f32);
     }
 }
 
