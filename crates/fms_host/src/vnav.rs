@@ -161,12 +161,21 @@ pub struct VnavHost {
     constraint_alt: f64,
     last_ready: Option<bool>,
     athr_speed_published: bool,
+    /// East and north, in knots, without the turbulence: the arrival times should not follow every gust.
+    steady_wind: Option<(f64, f64)>,
 }
 
 impl Default for VnavHost {
     fn default() -> Self {
-        VnavHost { driver: VnavDriver::new(config()), params: None, modes: FcuModes::default(), predictions: BTreeMap::new(), managed_profile: BTreeMap::new(), constraint_alt: 0., last_ready: None, athr_speed_published: false }
+        VnavHost { driver: VnavDriver::new(config()), params: None, modes: FcuModes::default(), predictions: BTreeMap::new(), managed_profile: BTreeMap::new(), constraint_alt: 0., last_ready: None, athr_speed_published: false, steady_wind: None }
     }
+}
+
+const STEADY_WIND_MS: f64 = 60_000.;
+
+fn wind_components(inputs: &Inputs) -> (f64, f64) {
+    let (sin, cos) = inputs.ambient_wind_direction.to_radians().sin_cos();
+    (inputs.ambient_wind_speed_kt * sin, inputs.ambient_wind_speed_kt * cos)
 }
 
 fn opt(v: Option<f64>) -> f64 {
@@ -271,7 +280,7 @@ impl VnavHost {
     /// The flight plan as the wind model reads it: the legs with their
     /// distances and their own cruise wind levels, and the climb and descent
     /// winds the WIND pages hold.
-    fn wind_plan(plan: &FlightPlan, calc: &[Option<LegCalc>]) -> WindPlan {
+    fn wind_plan(plan: &FlightPlan, calc: &[Option<LegCalc>], pilot_trip_wind: Option<f64>) -> WindPlan {
         let all = plan.all_legs();
         let elements = all
             .iter()
@@ -282,7 +291,8 @@ impl VnavHost {
                 Some(WindLeg {
                     cumulative_distance_with_transitions: c.map_or(0., |c| c.cumulative_distance_with_transitions),
                     distance_with_transitions: c.map_or(0., |c| c.distance_with_transitions),
-                    true_track: leg.definition.course,
+                    // The coded course is absent on TF legs, and magnetic: without a track no wind counts.
+                    true_track: plan.true_track_at(i).or(leg.definition.course),
                     calculated: c.is_some(),
                     cruise_wind_entries: leg.cruise_wind_entries.iter().map(wind_entry).collect(),
                 })
@@ -295,7 +305,7 @@ impl VnavHost {
             max_cruise_wind_levels: MAX_CRUISE_WIND_LEVELS,
             climb_wind_entries: plan.winds.climb.iter().map(wind_entry).collect(),
             descent_wind_entries: plan.winds.descent.iter().map(wind_entry).collect(),
-            pilot_trip_wind: None,
+            pilot_trip_wind,
             origin_altitude: altitude(
                 plan.origin_runway.as_ref().and_then(|r| r.threshold_location.alt),
                 plan.origin_airport.as_ref().and_then(|a| a.location.alt),
@@ -309,7 +319,7 @@ impl VnavHost {
 
     #[cfg(test)]
     pub(crate) fn wind_plan_for_test(plan: &FlightPlan, calc: &[Option<LegCalc>]) -> WindPlan {
-        Self::wind_plan(plan, calc)
+        Self::wind_plan(plan, calc, None)
     }
 
     fn constraint_plan(plan: &FlightPlan, calc: &[Option<LegCalc>]) -> ConstraintPlan {
@@ -361,12 +371,13 @@ impl VnavHost {
         // ConstantWinds every climb, cruise, descent and approach prediction
         // was computed as if there were no wind at all, whatever the WIND
         // pages held (#100, #92, #83).
-        let wplan = Self::wind_plan(plan, calc);
+        let wplan = Self::wind_plan(plan, calc, c.perf.and_then(|d| d.pilot_trip_wind));
+        let (east, north) = self.steady_wind.unwrap_or_else(|| wind_components(c.inputs));
         let measurement = Some(WindEntry {
-            vector: WindVector::from_degrees(c.inputs.ambient_wind_speed_kt, c.inputs.ambient_wind_direction),
+            vector: WindVector::new(east.hypot(north), east.atan2(north)),
             altitude: Some(c.inputs.indicated_altitude_ft),
         })
-        .filter(|_| c.inputs.ambient_wind_speed_kt > 0.);
+        .filter(|m| m.vector.magnitude.is_some_and(|kt| kt > 0.));
         let winds = |_: WindsFor| -> Box<dyn Winds> { Box::new(WindProfile::new(wplan.clone(), measurement, WindFixes::ALL)) };
         let vman = match c.inputs.flaps_handle {
             0 => c.speeds.green_dot.unwrap_or(0.),
@@ -427,6 +438,9 @@ impl VnavHost {
     /// `VnavDriver.update` plus the L:var writes of the descent guidance.
     pub fn update(&mut self, dt_ms: f64, c: &VnavContext, sink: &mut Sink) {
         self.modes = Self::modes_from(c.inputs);
+        let now = wind_components(c.inputs);
+        let part = (dt_ms / STEADY_WIND_MS).clamp(0., 1.);
+        self.steady_wind = Some(self.steady_wind.map_or(now, |(e, n)| (e + (now.0 - e) * part, n + (now.1 - n) * part)));
         if let Some(params) = self.params.clone() {
             let p = ComputationParameters { flight_phase: vnav_phase(c.phase), present_altitude: c.inputs.indicated_altitude_ft, fcu_altitude: c.inputs.fcu_selected_altitude_ft, isa_deviation: c.inputs.isa_deviation(), ..params };
             let mach_to_kias = |m: f64| p.atmosphere().cas_from_mach(c.inputs.indicated_altitude_ft, m);

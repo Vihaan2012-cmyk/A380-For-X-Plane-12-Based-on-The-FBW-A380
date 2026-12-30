@@ -55,11 +55,14 @@ pub struct WindFixes {
     pub scale_magnitude_only: bool,
     /// Wind directions are interpolated linearly in radians, the long way round across north.
     pub shortest_arc_direction: bool,
+    /// With no cruise or trip wind entered, FBW returns to still air 200 NM ahead of the aircraft; the measured wind
+    /// is the better guess for the rest of the cruise.
+    pub keep_measured_cruise_wind: bool,
 }
 
 impl WindFixes {
-    pub const FBW: WindFixes = WindFixes { climb_lowest_entry: false, scale_magnitude_only: false, shortest_arc_direction: false };
-    pub const ALL: WindFixes = WindFixes { climb_lowest_entry: true, scale_magnitude_only: true, shortest_arc_direction: true };
+    pub const FBW: WindFixes = WindFixes { climb_lowest_entry: false, scale_magnitude_only: false, shortest_arc_direction: false, keep_measured_cruise_wind: false };
+    pub const ALL: WindFixes = WindFixes { climb_lowest_entry: true, scale_magnitude_only: true, shortest_arc_direction: true, keep_measured_cruise_wind: true };
 }
 
 pub fn scale_wind_vector(v: WindVector, scale: f64, fixes: WindFixes) -> WindVector {
@@ -387,7 +390,12 @@ impl WindProfile {
     pub fn cruise_wind(&self, distance_from_start: f64, distance_from_aircraft: f64, altitude: f64) -> WindVector {
         let forecast = self.vector_forecast(distance_from_start, self.cruise_wind_forecast(distance_from_start, altitude));
         let Some(WindEntry { vector, altitude: Some(m_alt) }) = self.measurement else { return forecast };
-        let at_current = self.vector_forecast(distance_from_start, self.cruise_wind_forecast(distance_from_start, m_alt));
+        let no_forecast = self.plan.pilot_trip_wind.is_none() && !self.plan.has_cruise_wind_entry();
+        let at_current = if self.fixes.keep_measured_cruise_wind && no_forecast {
+            vector
+        } else {
+            self.vector_forecast(distance_from_start, self.cruise_wind_forecast(distance_from_start, m_alt))
+        };
         let prediction = interpolate_wind_vector(
             distance_from_aircraft.abs().min(MAX_CRUISE_WIND_BLEND_DISTANCE),
             0.0,

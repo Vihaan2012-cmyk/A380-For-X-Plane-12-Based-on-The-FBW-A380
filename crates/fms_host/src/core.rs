@@ -2451,7 +2451,12 @@ mod tests {
     }
 
     /// Flies a 200 nm route from 1,600 ft with an aircraft that climbs at 2,000 ft/min in CLB and levels where the FMS says.
-    fn fly_departure(legs: &[(f64, Option<(&str, f64)>, Option<f64>)], qnh_offset_ft: f64, cruise_ft: f64, mut each: impl FnMut(f64, f64, &FmsCore)) -> FmsCore {
+    fn fly_departure(legs: &[(f64, Option<(&str, f64)>, Option<f64>)], qnh_offset_ft: f64, cruise_ft: f64, each: impl FnMut(f64, f64, &FmsCore)) -> FmsCore {
+        fly_departure_in_wind(legs, qnh_offset_ft, cruise_ft, 0., None, each)
+    }
+
+    /// The same with a wind from the north, which is ahead, and a TRIP WIND entry.
+    fn fly_departure_in_wind(legs: &[(f64, Option<(&str, f64)>, Option<f64>)], qnh_offset_ft: f64, cruise_ft: f64, wind_kt: f64, trip_wind: Option<f64>, mut each: impl FnMut(f64, f64, &FmsCore)) -> FmsCore {
         use fms::plan::{Element, SegmentKind};
         let db = MemoryNavDb::default();
         let mut inputs = Inputs {
@@ -2475,6 +2480,7 @@ mod tests {
             true_airspeed_kt: 260.,
             ground_speed_kt: 260.,
             true_track: 0.,
+            ambient_wind_speed_kt: wind_kt,
             ..Inputs::default()
         };
         let mut core = FmsCore::new();
@@ -2494,6 +2500,7 @@ mod tests {
         let perf = core.fms.perf.ensure(0);
         perf.cruise_flight_level = Some(cruise_ft / 100.);
         perf.cost_index = Some(48.);
+        perf.pilot_trip_wind = trip_wind;
         perf.database_transition_altitude = Some(18_000.);
         perf.zero_fuel_weight = Some(362.);
         perf.zero_fuel_weight_center_of_gravity = Some(35.);
@@ -2594,6 +2601,27 @@ mod tests {
         assert!(seen > 500 && in_cruise > 500, "{seen} {in_cruise}");
     }
 
+    /// On TF legs, which carry no course, neither the wind outside nor the TRIP WIND entry reached the predictions.
+    #[test]
+    fn a_headwind_lengthens_the_time_to_the_top_of_descent() {
+        let speed = |wind_kt: f64, trip_wind| {
+            let mut found = None;
+            fly_departure_in_wind(&DEPARTURE, 0., 15_000., wind_kt, trip_wind, |flown, _, core| {
+                if flown > 100. && found.is_none() {
+                    assert_eq!(core.phase.phase(), FlightPhase::Cruise);
+                    let p = core.perf_live.cruise_prediction.expect("a prediction to the top of descent");
+                    found = Some(p.distance_nm / p.seconds * 3600.);
+                }
+            });
+            found.expect("reached 100 nm")
+        };
+        let calm = speed(0., None);
+        let measured = speed(80., None);
+        assert!((calm - measured - 80.).abs() < 5., "{calm:.0} and {measured:.0} kt over the ground");
+        let entered = speed(0., Some(-60.));
+        assert!(calm - entered > 5., "{calm:.0} and {entered:.0} kt over the ground");
+    }
+
     fn arinc(value: f64) -> f64 {
         3. * 4_294_967_296. + f64::from((value as f32).to_bits())
     }
@@ -2616,7 +2644,8 @@ mod tests {
 
     /// A 700 nm flight at FL350 with a step climb to FL370 and STAR limits, by an aircraft that does what the FMS asks.
     /// DES is pushed at the top of descent the FMS shows, plus `late_nm`.
-    fn fly_long(late_nm: f64, mut each: impl FnMut(&Moment, &Inputs, &FmsCore)) {
+    /// The wind is `head_wind_kt` at FL350 and proportionally less below.
+    fn fly_long(late_nm: f64, head_wind_kt: f64, mut each: impl FnMut(&Moment, &Inputs, &FmsCore)) {
         use fms::plan::{Element, SegmentKind, CONSTRAINT_CLB};
         use fms_vnav::profile::Reason;
         let route: [(&str, f64, Option<(&str, f64)>, Option<f64>); 13] = [
@@ -2696,7 +2725,9 @@ mod tests {
             let dt = if inputs.vertical_mode == 10 { 4. } else { 1. };
             m.mach = atmosphere.mach_from_cas(m.altitude, m.cas);
             let tas = atmosphere.tas_from_mach(m.altitude, m.mach);
-            m.along += tas * dt / 3600.;
+            inputs.ambient_wind_speed_kt = head_wind_kt * m.altitude / 35_000.;
+            let ground_speed = tas - inputs.ambient_wind_speed_kt;
+            m.along += ground_speed * dt / 3600.;
             let active = route.iter().position(|r| r.1 > m.along).unwrap() as i64 + 1;
             let plan = core.fms.plans[0].as_mut().unwrap();
             if plan.active_leg_index != active {
@@ -2745,7 +2776,7 @@ mod tests {
                     _ if inputs.vertical_mode != 23 => 0.,
                     1 => -tas * 101.27 * if target_cas < m.cas - 2. { 0.02 } else { 0.055 },
                     2 | 3 => speed + 5. * (asked("A32NX_FG_TARGET_ALTITUDE") - m.altitude),
-                    4 => tas * 101.27 * speed.to_radians().tan(),
+                    4 => ground_speed * 101.27 * speed.to_radians().tan(),
                     _ => speed,
                 };
                 let floor = constraint.max(selected);
@@ -2765,7 +2796,7 @@ mod tests {
             inputs.ambient_temperature_c = 15. - 0.0019812 * m.altitude.min(36_089.);
             inputs.cas_kt = Some(m.cas);
             inputs.static_pressure_hpa = Some(1013.25 * (1. - 6.8756e-6 * m.altitude.min(36_089.)).powf(5.2559) * (-(m.altitude - 36_089.).max(0.) / 20_806.).exp());
-            (inputs.true_airspeed_kt, inputs.ground_speed_kt) = (tas, tas);
+            (inputs.true_airspeed_kt, inputs.ground_speed_kt) = (tas, ground_speed);
             inputs.fqms_fuel_on_board_kg = Some(fuel);
             inputs.fqms_gross_weight_kg = Some(360_000. + fuel);
             inputs.inertial_vertical_speed = Some(m.vs);
@@ -2776,13 +2807,13 @@ mod tests {
     }
 
     /// Climb limits, the change to Mach, the step climb, and every STAR limit, with DES pushed at the top of descent and
-    /// 15 nm after it.
+    /// 15 nm after it, and in a head wind.
     #[test]
     fn a_long_flight_keeps_its_climb_and_star_limits() {
-        for late_nm in [0., 15.] {
+        for (late_nm, head_wind_kt) in [(0., 0.), (15., 0.), (0., 80.)] {
             let (mut mach_from, mut cruise_from, mut level) = (None, None, None);
             let mut at = BTreeMap::new();
-            fly_long(late_nm, |m, _, core| {
+            fly_long(late_nm, head_wind_kt, |m, _, core| {
                 let phase = core.phase.phase();
                 assert!(m.along > 8. || m.altitude <= 5_001.);
                 assert!(m.along > 25. || m.altitude <= 12_001.);

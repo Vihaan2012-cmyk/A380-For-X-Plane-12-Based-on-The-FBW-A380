@@ -87,3 +87,16 @@ fn cruise_winds_propagate_and_interpolate_along_legs() {
     let v = vector(w.cruise_wind_forecast(200.0, 36000.0));
     assert!((v.magnitude.unwrap() - 90.0).abs() < 1e-9);
 }
+
+#[test]
+fn without_a_forecast_the_measured_wind_holds_for_the_whole_cruise() {
+    let mut p = plan();
+    p.elements[2].as_mut().unwrap().cruise_wind_entries.clear();
+    p.elements[2].as_mut().unwrap().cumulative_distance_with_transitions = 1300.0;
+    let measured = Some(entry(35000.0, 80.0, 270.0));
+    let tail = |p: &WindPlan, fixes| WindProfile::new(p.clone(), measured, fixes).cruise_tailwind(1000.0, 800.0, 35000.0);
+    assert_eq!(tail(&p, WindFixes::FBW), 0.0);
+    assert!((tail(&p, WindFixes::ALL) + 80.0).abs() < 1e-9);
+    p.pilot_trip_wind = Some(-30.0);
+    assert!((tail(&p, WindFixes::ALL) + 30.0).abs() < 1e-9, "the crew's trip wind counts far ahead");
+}
