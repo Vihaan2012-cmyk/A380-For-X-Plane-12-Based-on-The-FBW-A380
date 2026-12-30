@@ -3824,6 +3824,7 @@ pub unsafe extern "C" fn XPluginDisable() {
             // [slot release: flight_controls] Surfaces back to X-Plane.
             plugin.flight_controls.release(xplm);
             plugin.handling.release(xplm);
+            plugin.cockpit_levers.release(xplm);
             // W209: hands X-Plane's own hypoxia/oxygen system back
             // (`oxygen::Oxygen::release`, `override_oxygen_system`).
             plugin.oxygen.release(xplm);
