@@ -708,3 +708,35 @@ fn flown_by_hand_the_nose_sinks_until_the_pilot_flares() {
         }
     });
 }
+
+/// 800 ft down the FMS path after a fix, slowing from 160 to 140 kt with full flaps, then level. On the path (submode 3) it
+/// is gentle and the speed holds; the idle, speed-on-elevator submode (1) flew 2,200 ft/min into the level-off at KEWR on
+/// 27 December 2026, where the speed sagged and both autopilots dropped.
+#[test]
+fn a_managed_descent_on_the_path_slows_down_and_levels_off_gently() {
+    let fly = |submode: f64| {
+        let mut f = Level::holding(160., 160., LANDING);
+        for (name, value) in [("A32NX_FMGC_FLIGHT_PHASE", 5.), ("A32NX_FM_VERTICAL_PROFILE_AVAIL", 1.), ("A32NX_FM_LATERAL_FLIGHTPLAN_AVAIL", 1.), ("A32NX_FM1_NAV_CAPTURE_CONDITION", 1.), ("A32NX_FG_REQUESTED_VERTICAL_MODE", submode)] {
+            f.rig.vars.set(name, value);
+        }
+        f.step(&[Event::FcuHdgPush, Event::FcuAltSet(1_500.), Event::FcuSpdSet(140.)]);
+        f.run(3., false);
+        f.step(&[Event::FcuAltPush]);
+        let (mut flown_m, mut steepest, mut slowest) = (0., 0f64, 999f64);
+        for _ in 0..(150. / DT) as usize {
+            flown_m += f.v * DT;
+            f.rig.vars.set("A32NX_FG_TARGET_ALTITUDE", ALTITUDE_FT - flown_m / 1852. * 280.);
+            f.rig.vars.set("A32NX_FG_TARGET_VERTICAL_SPEED", -f.v / KT / 60. * 280.);
+            f.step(&[]);
+            steepest = steepest.min(f.v * f.gamma.sin() * 196.85);
+            slowest = slowest.min(f.v / KT);
+        }
+        println!("submode {submode}: {steepest:.0} fpm, slowest {slowest:.1} kt, {:.0} ft", f.alt_m / 0.3048);
+        (steepest, slowest, f.alt_m / 0.3048)
+    };
+    let (steepest, slowest, level) = fly(3.);
+    assert!(steepest > -1_350. && slowest > 136., "{steepest:.0} fpm, {slowest:.1} kt");
+    assert!((level - 1_500.).abs() < 40., "{level:.0} ft");
+    let (steepest, slowest, _) = fly(1.);
+    assert!(steepest < -1_800. && slowest < 130., "{steepest:.0} fpm, {slowest:.1} kt");
+}

@@ -480,7 +480,12 @@ impl DescentGuidance {
         self.update_path_capture_state(linear_deviation, target_vertical_speed, i);
         let go_off_path = self.path_capture_state == PathCaptureState::OffPath;
 
-        if (!hold_active && go_off_path && linear_deviation > 0.0) || self.is_in_overspeed_condition {
+        // Past DECEL the target drops to the approach speed at once, so the aircraft is "overspeeding" for as long as it slows
+        // down. FlyByWire answers with idle and speed on the elevator, which leaves the path at 2,000 ft/min and does not
+        // stop below it. Slowing down on the path takes idle too, from the autothrust.
+        let overspeed = self.is_in_overspeed_condition && !approach_phase;
+
+        if (!hold_active && go_off_path && linear_deviation > 0.0) || overspeed {
             self.requested_vertical_mode = RequestedVerticalMode::SpeedThrust;
         } else if go_off_path || before_top_of_descent || hold_active {
             if hold_active {
@@ -726,7 +731,8 @@ impl LatchedDescentGuidance {
         let hold_active = i.manual_hold_active;
 
         self.target_altitude_guidance = i.current_pressure_altitude - linear_deviation;
-        if (!hold_active && linear_deviation > 200.0) || self.is_in_overspeed_condition {
+        let overspeed = self.is_in_overspeed_condition && p.flight_phase != FlightPhase::Approach;
+        if (!hold_active && linear_deviation > 200.0) || overspeed {
             self.requested_vertical_mode = RequestedVerticalMode::SpeedThrust;
             self.show_descent_latch_on_pfd = false;
         } else if before_top_of_descent || linear_deviation < -200.0 || hold_active {

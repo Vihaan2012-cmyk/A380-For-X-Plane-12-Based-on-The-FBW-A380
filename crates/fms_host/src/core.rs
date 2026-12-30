@@ -2357,11 +2357,15 @@ mod tests {
             let speed = asked("A32NX_FG_TARGET_VERTICAL_SPEED");
             let mut vs = match asked("A32NX_FG_REQUESTED_VERTICAL_MODE") as i32 {
                 _ if inputs.vertical_mode != 23 => 0.,
+                1 if core.phase.phase() == FlightPhase::Approach => -2100.,
                 1 => -1400.,
                 2 | 3 => speed + 5. * (asked("A32NX_FG_TARGET_ALTITUDE") - altitude),
                 4 => inputs.ground_speed_kt * 101.27 * speed.to_radians().tan(),
                 _ => speed,
             };
+            // An autopilot pulls about 0.1 g.
+            let last_vs = inputs.inertial_vertical_speed.unwrap_or(0.);
+            vs = vs.clamp(last_vs - 200., last_vs + 200.);
             let floor = constraint.max(inputs.fcu_selected_altitude_ft);
             if inputs.vertical_mode == 23 && altitude + vs / 60. <= floor {
                 (altitude, vs, levelled_at, inputs.vertical_mode) = (floor, 0., Some(constraint), 20);
@@ -2378,6 +2382,12 @@ mod tests {
             inputs.pressure_altitude_ft = Some(altitude);
             inputs.inertial_vertical_speed = Some(vs);
             inputs.barometric_vertical_speed = Some(vs);
+            inputs.enable_approach_phase = asked_approach(&core);
+            if core.phase.phase() == FlightPhase::Approach {
+                let cas = inputs.cas_kt.unwrap_or(0.);
+                let slower = (cas - 1.2).max(written(&core, "A32NX_SPEEDS_MANAGED_PFD").unwrap_or(0.)).min(cas);
+                (inputs.cas_kt, inputs.true_airspeed_kt, inputs.ground_speed_kt) = (Some(slower), slower * 1.04, slower * 1.04);
+            }
             let out = core.tick(&db, 1000., &inputs);
             each(to_go, &inputs, &out);
             flown.push((to_go, altitude));
@@ -2395,6 +2405,23 @@ mod tests {
             let level = flown.iter().find(|(_, altitude)| *altitude < 2010.).expect("reaches 2,000 ft").0;
             assert!((6. ..9.).contains(&level), "pushed {push_nm} nm out: 2,000 ft at {level:.1} nm, HOWYA is at 5.9");
         }
+    }
+
+    /// Slowing down from DECEL to the approach speed the FMS asked for idle and speed on the elevator from EMBAY on: 2,200
+    /// ft/min and 480 ft below the path at KEWR on 27 December 2026.
+    #[test]
+    fn the_descent_stays_on_its_path_while_slowing_to_the_approach_speed() {
+        let (mut slowing, mut steepest) = (0, 0.0_f64);
+        watch_newark(16.8, 2000., |to_go, inputs, out| {
+            let asked = |name: &str| out.vars.iter().rev().find(|(n, _)| n == name).map(|v| v.1);
+            if inputs.vertical_mode == 23 && (6. ..11.).contains(&to_go) {
+                assert_ne!(asked("A32NX_FG_REQUESTED_VERTICAL_MODE"), Some(1.), "{to_go:.1} nm out");
+                slowing += i32::from(inputs.cas_kt.unwrap() > 160.);
+                steepest = steepest.min(inputs.inertial_vertical_speed.unwrap());
+            }
+        });
+        assert!(slowing > 10, "{slowing}");
+        assert!((-1100. ..-500.).contains(&steepest), "{steepest:.0} ft/min");
     }
 
     /// 1,000 ft selected, below both limits: 2,800 ft holds to EMBAY and 2,000 ft to HOWYA.
@@ -2528,6 +2555,24 @@ mod tests {
             assert_eq!(core.phase.phase(), FlightPhase::Cruise);
             assert!(started.is_some_and(|a| (3440. ..=3500.).contains(&a)), "offset {offset}: {started:?}");
         }
+    }
+
+    /// The FMS asked for `BAROMETRIC_CORRECTED_ALTITUDE_1`, which nothing writes, and took the pressure altitude instead.
+    #[test]
+    fn the_baro_corrected_altitude_is_the_air_data_references() {
+        let adirs = include_str!("../../../fbw/xplane/fbw-common/src/wasm/systems/systems/src/navigation/adirs.rs");
+        let (mut asked, mut unknown) = (0, Vec::new());
+        let inputs = Inputs::from_vars(|name| {
+            if let Some(what) = name.strip_prefix("L:A32NX_ADIRS_ADR_1_") {
+                asked += 1;
+                if !adirs.contains(&format!("\"{what}\"")) {
+                    unknown.push(what.to_owned());
+                }
+            }
+            if name == "L:A32NX_ADIRS_ADR_1_BARO_CORRECTED_ALTITUDE_1" { arinc(3_500.) } else { 0. }
+        });
+        assert_eq!(inputs.baro_altitude_ft, Some(3_500.));
+        assert!(asked >= 4 && unknown.is_empty(), "{asked}, {unknown:?}");
     }
 
     /// PERF CRZ's time and distance to the top of descent count down through a low climb and cruise, at the 250 kt limit.

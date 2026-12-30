@@ -49,7 +49,7 @@ impl FlightWatch {
             phase: vars.get("FMGC_FLIGHT_PHASE".to_owned()),
             nose: [vars.get("LGCIU_1_NOSE_GEAR_COMPRESSED".to_owned()), vars.get("LGCIU_2_NOSE_GEAR_COMPRESSED".to_owned())],
             n2: [vars.get("ENGINE_N2:2".to_owned()), vars.get("ENGINE_N2:3".to_owned())],
-            altitude: vars.get("PLANE ALTITUDE".to_owned()),
+            altitude: vars.get("INDICATED ALTITUDE".to_owned()),
             ias: vars.get("AIRSPEED INDICATED".to_owned()),
             level: LOOPS.map(|l| vars.get(format!("HYD_{l}_RESERVOIR_LEVEL"))),
             low: LOOPS.map(|l| vars.get(format!("HYD_{l}_RESERVOIR_LEVEL_IS_LOW"))),
