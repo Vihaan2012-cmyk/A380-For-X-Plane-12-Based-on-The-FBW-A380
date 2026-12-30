@@ -24,7 +24,7 @@
 //! | LIGHT_POTENTIOMETER_n_SET (percent) | the same for n | the cockpit's console light switches |
 //! | ELECTRICAL_CIRCUIT_TOGGLE (circuit) | toggles `CIRCUIT SWITCH ON:circuit` | LightSync.ts:68, Transponder.ts:84, VhfRadio.ts:71 |
 //! | ELECTRICAL_BUS_TO_CIRCUIT_CONNECTION_TOGGLE (bus, circuit) | toggles `CIRCUIT CONNECTION ON:circuit` | aircraft_preset_procedures.xml; msfs2xp-aircraft events.rs `k_event` |
-//! | FUELSYSTEM_VALVE_OPEN / _CLOSE (n) | engine LP valves 1-4 are the engine masters `GENERAL ENG STARTER:n` (fuel.rs:18-19, fadec.rs:19-24); others `FUELSYSTEM VALVE SWITCH:n` | preset procedures |
+//! | FUELSYSTEM_VALVE_OPEN / _CLOSE (n) | `FUELSYSTEM VALVE SWITCH:n`; engine LP valves 1-4 are the engine masters, `GENERAL ENG STARTER:n` as well (fuel.rs:18-19, fadec.rs:19-24) | preset procedures |
 //! | TURBINE_IGNITION_SWITCH_SETn (v) | `TURB ENG IGNITION SWITCH EX1:n` = v | preset procedures |
 //! | CABIN_SEATBELTS_ALERT_SWITCH_TOGGLE | toggles `CABIN SEATBELTS ALERT SWITCH` | preset procedures; events.rs |
 //! | SPOILERS_ARM_SET (v) | X-Plane `speedbrake_ratio` -0.5 (armed) or 0 | prim.rs `spoilers_from_xplane` reads below -0.25 as armed |
@@ -300,9 +300,13 @@ pub fn apply<V: VariableRegistry + SimulatorReaderWriter, X: XplaneIo>(vars: &mu
             let open = if name.ends_with("OPEN") { 1. } else { 0. };
             if (1..=4).contains(&index) {
                 set(vars, &format!("GENERAL ENG STARTER:{index}"), open);
-            } else {
-                set(vars, &format!("FUELSYSTEM VALVE SWITCH:{index}"), open);
             }
+            // An engine master too, as in MSFS: the cockpit's master template
+            // (pedestal.xml, FBW_ENGINE_Switch_Master_Template) compares the
+            // two every 0.2 s and turns the master back if they differ.
+            // fuel.rs only follows the master a tick later, so a command that
+            // fell in between was lost.
+            set(vars, &format!("FUELSYSTEM VALVE SWITCH:{index}"), open);
         }
         "CABIN_SEATBELTS_ALERT_SWITCH_TOGGLE" => toggle(vars, "CABIN SEATBELTS ALERT SWITCH"),
         "SPOILERS_ARM_SET" => {
@@ -405,6 +409,19 @@ mod tests {
     use super::*;
     use crate::aspects::test_vars::TestVars;
     use crate::extra_backend::sim::test_xplane::FakeXplane;
+
+    /// The cockpit script turns a master back whose two variables differ.
+    #[test]
+    fn an_engine_master_event_leaves_master_and_valve_switch_in_agreement() {
+        let mut vars = TestVars::default();
+        for (name, value) in [("FUELSYSTEM_VALVE_OPEN", 1.), ("FUELSYSTEM_VALVE_CLOSE", 0.)] {
+            for n in 1..=4 {
+                assert!(apply(&mut vars, &mut FakeXplane::default(), name, &[n as f64]));
+                assert_eq!(vars.value(&format!("GENERAL ENG STARTER:{n}")), value, "{name} {n}");
+                assert_eq!(vars.value(&format!("FUELSYSTEM VALVE SWITCH:{n}")), value, "{name} {n}");
+            }
+        }
+    }
 
     /// What a hardware quadrant sends while a flight loads: only the master
     /// OFF goes, a master ON, the mode selector and another valve stay.
