@@ -5,18 +5,22 @@ use crate::afs_events::Event;
 use crate::drag_match::WING_AREA_M2;
 use crate::physics::engine::tests::isa_sea_level;
 use crate::physics::engine::{idle_engine, Engine, EngineInputs, EngineOutputs};
+use crate::pitch_power::{EXTRA_CM_PER_RAD, XPLANE_CM_PER_RAD};
 use crate::prim::tests::Rig;
 
 const KT: f64 = 0.514_444;
 const G: f64 = 9.806_65;
 const ALTITUDE_FT: f64 = 2_300.;
+const GLIDE_DEG: f64 = 3.;
 
 #[derive(Clone, Copy)]
 struct Airframe {
     mass_kg: f64,
-    static_margin: f64,
-    /// Elevator, stabiliser and pitch damping, as a share of what the airframe's geometry gives.
-    tail: f64,
+    /// Pitching moment per radian of incidence, of `q c / 2V`, of elevator and of stabiliser.
+    cm_alpha: f64,
+    cm_q: f64,
+    cm_elev: f64,
+    cm_ths: f64,
     /// Lift per radian.
     lift_slope: f64,
     /// Lift and drag coefficients at 5.1 degrees of incidence, and drag's slope per degree.
@@ -26,17 +30,17 @@ struct Airframe {
     flaps_full: bool,
 }
 
-/// Landing configuration on 26 December 2026 (KEWR 04L, 327 t). Lift and drag are read off that log. The log does not
-/// give the pitch response: `static_margin` and `tail` are what makes the logged swing (VS +-1000 fpm, N1 43 to 83,
-/// 26 s) appear, which the airframe's geometry alone (0.25 and 1) does not.
-const LANDING: Airframe = Airframe { mass_kg: 327_000., static_margin: 0.55, tail: 0.45, lift_slope: 3.7, cl: 0.97, cd: 0.173, cd_slope: 0.0086, flaps_full: true };
+/// Landing configuration, matched to the 1 Hz approach lines of two landings at KEWR 04L in X-Plane 12.4.5: the level
+/// swings, the glide slope and a flare to -878 fpm. The elevator is X-Plane's own; the moment adds [`crate::pitch_power`].
+/// The mass is X-Plane's own too: FlyByWire's figure was 62 t lower on those flights.
+const LANDING: Airframe = Airframe { mass_kg: 383_000., cm_alpha: -1.7, cm_q: -8., cm_elev: -XPLANE_CM_PER_RAD, cm_ths: 1., lift_slope: 4.51, cl: 1.17, cd: 0.205, cd_slope: 0.0095, flaps_full: true };
 
-/// The same flight clean at 250 kt.
-const CLEAN: Airframe = Airframe { static_margin: 0.4, tail: 0.7, lift_slope: 3.3, cl: 0.395, cd: 0.0246, cd_slope: 0.0028, flaps_full: false, ..LANDING };
+/// The same flight clean at 250 kt. It hardly moved in pitch there, so the pitch figures are the flaps' own, rounded.
+const CLEAN: Airframe = Airframe { cm_alpha: -1.3, cm_q: -8., cm_elev: -XPLANE_CM_PER_RAD, lift_slope: 3.05, cl: 0.473, cd: 0.0296, cd_slope: 0.0034, flaps_full: false, ..LANDING };
 
 const THRUST_ARM_M: f64 = 1.87;
 const CHORD_M: f64 = 12.3;
-const PITCH_GYRATION_M: f64 = 13.5;
+const PITCH_GYRATION_M: f64 = 14.8;
 const DT: f64 = 0.027;
 
 struct Level {
@@ -53,11 +57,18 @@ struct Level {
     ths: f64,
     cm0: f64,
     nz: f64,
+    /// Specific force along the body axis, g, and pitch acceleration, rad/s2.
+    nx: f64,
+    q_dot: f64,
     trim_thrust_n: f64,
     /// Headwind and upward gust, m/s, and their noise.
     headwind: f64,
     gust_up: f64,
     noise: u64,
+    /// Metres to the glide slope's foot; no ILS when `None`.
+    to_go_m: Option<f64>,
+    /// Lift gained at the runway, as a fraction, fading over 20 m of height.
+    ground_effect: f64,
 }
 
 impl Level {
@@ -84,8 +95,8 @@ impl Level {
             rig.vars.word(&format!("A32NX_SFCC_{n}_SLAT_FLAP_SYSTEM_STATUS_WORD"), if a.flaps_full { (1u32 << 20) as f32 } else { 0. });
         }
         rig.vars.word("A32NX_FQMS_GROSS_WEIGHT", a.mass_kg as f32);
-        let mut f = Self { rig, engine, out, a, v, gamma: 0., theta: alpha_deg.to_radians(), q: 0., alt_m: ALTITUDE_FT * 0.3048, elev: 0., ths: 4., cm0: 0., nz: 1., trim_thrust_n, headwind: 0., gust_up: 0., noise: 7 };
-        f.cm0 = -f.moment(f.theta, 0., 0.);
+        let mut f = Self { rig, engine, out, a, v, gamma: 0., theta: alpha_deg.to_radians(), q: 0., alt_m: ALTITUDE_FT * 0.3048, elev: 0., ths: 4., cm0: 0., nz: 1., nx: alpha_deg.to_radians().sin(), q_dot: 0., trim_thrust_n, headwind: 0., gust_up: 0., noise: 7, to_go_m: None, ground_effect: 0. };
+        f.cm0 = -f.moment(f.theta, 0.);
         f.rig.vars.set("A32NX_HYD_FINAL_THS_DEFLECTION", f.ths);
         // The computers settle on the trimmed aircraft before it is let go.
         for _ in 0..300 {
@@ -94,11 +105,9 @@ impl Level {
         f
     }
 
-    fn moment(&self, alpha: f64, alpha_dot: f64, q_rate: f64) -> f64 {
+    fn moment(&self, alpha: f64, q_rate: f64) -> f64 {
         let hat = CHORD_M / (2. * self.v);
-        -self.a.lift_slope * self.a.static_margin * alpha - self.a.tail * (22. * q_rate + 6. * alpha_dot) * hat
-            - self.a.tail * self.elev.to_radians() + self.a.tail * 2.0 * self.ths.to_radians()
-            + self.cm0
+        self.a.cm_alpha * alpha + self.a.cm_q * q_rate * hat + (self.a.cm_elev - EXTRA_CM_PER_RAD) * self.elev.to_radians() + self.a.cm_ths * self.ths.to_radians() + self.cm0
     }
 
     fn step(&mut self, events: &[Event]) {
@@ -108,17 +117,22 @@ impl Level {
         let qs = 0.6125 * airspeed * airspeed * WING_AREA_M2;
         let alpha = self.theta - self.gamma + self.gust_up / airspeed;
         let ad = alpha.to_degrees();
-        let cl = self.a.cl + self.a.lift_slope * (ad - 5.1) / 57.3;
+        let cl = (self.a.cl + self.a.lift_slope * (ad - 5.1) / 57.3) * (1. + self.ground_effect * (-self.alt_m / 20.).exp());
         let cd = self.a.cd + self.a.cd_slope * (ad - 5.1);
         let normal = qs * cl + thrust * alpha.sin();
         self.nz = normal / w;
+        self.nx = (thrust - qs * cd * alpha.cos() + qs * cl * alpha.sin()) / w;
         let gamma_dot = (normal - w * self.gamma.cos()) / (self.a.mass_kg * self.v);
         self.v += ((thrust * alpha.cos() - qs * cd) / self.a.mass_kg - G * self.gamma.sin()) * DT;
-        let m = qs * CHORD_M * self.moment(alpha, self.q - gamma_dot, self.q) + (thrust - self.trim_thrust_n) * THRUST_ARM_M;
-        self.q += m / (self.a.mass_kg * PITCH_GYRATION_M.powi(2)) * DT;
+        let m = qs * CHORD_M * self.moment(alpha, self.q) + (thrust - self.trim_thrust_n) * THRUST_ARM_M;
+        self.q_dot = m / (self.a.mass_kg * PITCH_GYRATION_M.powi(2));
+        self.q += self.q_dot * DT;
         self.theta += self.q * DT;
         self.gamma += gamma_dot * DT;
         self.alt_m += self.v * self.gamma.sin() * DT;
+        if let Some(d) = &mut self.to_go_m {
+            *d -= self.v * DT;
+        }
         self.publish(events);
         let target = self.rig.fadec_out[0].output.N1_c_percent;
         self.out = self.engine.step(&EngineInputs { mach: airspeed / 340.3, true_airspeed_m_s: airspeed, target_n1_corrected_pct: target, dt_s: DT, ..isa_sea_level() });
@@ -141,13 +155,18 @@ impl Level {
         let (ias, alt_ft) = (((self.v + self.headwind) / KT) as f32, (self.alt_m / 0.3048) as f32);
         let q_deg = self.q.to_degrees();
         let vars = &mut self.rig.vars;
+        if let Some(d) = self.to_go_m {
+            for (name, value) in [("NAV HAS LOCALIZER:3", 1.), ("NAV HAS GLIDE SLOPE:3", 1.), ("NAV HAS DME:3", 1.), ("NAV DME:3", d / 1852. + 1.5), ("NAV RAW GLIDE SLOPE:3", GLIDE_DEG), ("NAV GLIDE SLOPE ERROR:3", (self.alt_m.atan2(d).to_degrees() - GLIDE_DEG).clamp(-1., 1.))] {
+                vars.set(name, value);
+            }
+        }
         for n in 1..=3 {
             for (name, value) in [("COMPUTED_AIRSPEED", ias), ("TRUE_AIRSPEED", ias), ("ALTITUDE", alt_ft), ("BARO_CORRECTED_ALTITUDE_1", alt_ft), ("BARO_CORRECTED_ALTITUDE_2", alt_ft), ("ANGLE_OF_ATTACK", ad as f32), ("MACH", ias / 661.)] {
                 vars.word(&format!("A32NX_ADIRS_ADR_{n}_{name}"), value);
             }
             let vs = (self.v * self.gamma.sin() * 196.85) as f32;
             vars.word(&format!("A32NX_ADIRS_ADR_{n}_BAROMETRIC_VERTICAL_SPEED"), vs);
-            for (name, value) in [("GROUND_SPEED", (self.v / KT) as f32), ("PITCH", self.theta.to_degrees() as f32), ("VERTICAL_SPEED", vs), ("FLIGHT_PATH_ANGLE", self.gamma.to_degrees() as f32), ("BODY_NORMAL_ACC", (self.nz * ad.to_radians().cos()) as f32), ("BODY_PITCH_RATE", q_deg as f32), ("PITCH_ATT_RATE", q_deg as f32)] {
+            for (name, value) in [("GROUND_SPEED", (self.v / KT) as f32), ("PITCH", self.theta.to_degrees() as f32), ("VERTICAL_SPEED", vs), ("FLIGHT_PATH_ANGLE", self.gamma.to_degrees() as f32), ("BODY_NORMAL_ACC", (self.nz * ad.to_radians().cos()) as f32), ("BODY_LONGITUDINAL_ACC", self.nx as f32), ("BODY_PITCH_RATE", q_deg as f32), ("PITCH_ATT_RATE", q_deg as f32)] {
                 vars.word(&format!("A32NX_ADIRS_IR_{n}_{name}"), value);
             }
             vars.word(&format!("A32NX_RA_{n}_RADIO_ALTITUDE"), alt_ft);
@@ -156,6 +175,7 @@ impl Level {
         self.rig.readings.h_ind_ft = alt_ft as f64;
         self.rig.readings.h_radio_ft = alt_ft as f64;
         self.rig.readings.body_rotation_velocity_rad_s = (-self.q, 0., 0.);
+        self.rig.readings.body_rotation_acceleration_rad_s2 = (-self.q_dot, 0., 0.);
         self.rig.ias = ias as f64;
         self.rig.n1 = [self.out.n1_pct; 4];
         self.rig.tick(events);
@@ -237,13 +257,57 @@ fn the_autothrust_still_holds_and_captures_a_speed() {
 }
 
 #[test]
-fn the_autothrust_is_steady_clean_at_250_kt() {
-    let mut f = Level::holding(250., 250., CLEAN);
-    f.gamma += 0.04;
-    let first = f.run(30., false);
-    f.run(30., false);
-    let last = f.run(30., false);
-    println!("clean: {first:?} then {last:?}");
-    assert!(last.vs_fpm < 100. && last.n1.1 - last.n1.0 < 3., "{last:?}");
-    assert!((last.ias_kt.0 - 250.).abs() < 2. && (last.ias_kt.1 - 250.).abs() < 2., "{last:?}");
+fn the_autothrust_is_steady_clean() {
+    for ias_kt in [250., 320.] {
+        let mut f = Level::holding(ias_kt, ias_kt, CLEAN);
+        f.gamma += 0.04;
+        let first = f.run(30., false);
+        f.run(30., false);
+        let last = f.run(30., false);
+        println!("clean: {first:?} then {last:?}");
+        assert!(last.vs_fpm < 100. && last.n1.1 - last.n1.0 < 3., "{last:?}");
+        assert!((last.ias_kt.0 - ias_kt).abs() < 2. && (last.ias_kt.1 - ias_kt).abs() < 2., "{last:?}");
+    }
+}
+
+/// Autopilot 1 down the ILS to the runway: the vertical speeds from 1,000 ft to the flare, and the flare.
+fn autoland(ias_kt: f64, ground_effect: f64, cm_alpha: f64) {
+    let mut f = Level::holding(ias_kt, ias_kt, Airframe { cm_alpha, ..LANDING });
+    f.ground_effect = ground_effect;
+    f.to_go_m = Some((f.alt_m + 90.) / GLIDE_DEG.to_radians().tan());
+    f.run(2., false);
+    f.step(&[Event::FcuApprPush]);
+    let (mut glide, mut highest, mut alpha, mut flared) = ((0f64, -9999f64), -9999f64, 0f64, false);
+    for _ in 0..(300. / DT) as usize {
+        f.step(&[]);
+        let (h, vs) = (f.alt_m / 0.3048, f.v * f.gamma.sin() * 196.85);
+        flared |= f.rig.vars.value("A32NX_FMA_LATERAL_MODE") == 33.;
+        if flared {
+            highest = highest.max(vs);
+            alpha = alpha.max((f.theta - f.gamma).to_degrees());
+        } else if h < 1_000. {
+            glide = (glide.0.min(vs), glide.1.max(vs));
+        }
+        if h <= 0. {
+            break;
+        }
+    }
+    let touchdown = f.v * f.gamma.sin() * 196.85;
+    println!("{ias_kt} kt, ground effect {ground_effect}, cm_alpha {cm_alpha}: glide {glide:?}, flare up to {highest:.0} fpm and {alpha:.1} deg, touchdown {touchdown:.0} fpm at {:.0} kt", f.v / KT);
+    assert!(flared && f.alt_m <= 0.);
+    assert_eq!(f.rig.vars.value("A32NX_AUTOPILOT_1_ACTIVE"), 1.);
+    assert!(glide.1 - glide.0 < 150., "{glide:?}");
+    assert!(highest < 0., "ballooned: {highest}");
+    assert!(alpha < 12.5, "near alpha max: {alpha}");
+    assert!(touchdown > -600., "{touchdown}");
+}
+
+/// FlyByWire's own flare gain and X-Plane's own elevator touch down at about -900 fpm here. The last two move the
+/// centre of gravity about 6 % of the chord aft and forward.
+#[test]
+fn the_autopilot_flies_a_steady_glide_slope_and_flares() {
+    let cm_alpha = LANDING.cm_alpha;
+    for (ias_kt, ground_effect, cm_alpha) in [(140., 0., cm_alpha), (140., 0.08, cm_alpha), (146., 0.08, cm_alpha), (137., 0., cm_alpha), (140., 0., cm_alpha + 0.3), (140., 0., cm_alpha - 0.3)] {
+        autoland(ias_kt, ground_effect, cm_alpha);
+    }
 }

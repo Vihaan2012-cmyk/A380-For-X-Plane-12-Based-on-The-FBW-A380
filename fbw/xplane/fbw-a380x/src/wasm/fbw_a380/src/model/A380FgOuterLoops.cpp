@@ -277,7 +277,10 @@ A380FgOuterLoops::Parameters_A380FgOuterLoops_T A380FgOuterLoops::A380FgOuterLoo
 
   1.0,
 
-  0.8,
+
+  // X-Plane port: 0.8 in FlyByWire's. Degrees of flare per degree of path error: the nose hardly rose before
+  // touchdown at KEWR (-878 fpm, 26 December 2026; src/approach_sim.rs).
+  1.6,
 
   1.0,
 
