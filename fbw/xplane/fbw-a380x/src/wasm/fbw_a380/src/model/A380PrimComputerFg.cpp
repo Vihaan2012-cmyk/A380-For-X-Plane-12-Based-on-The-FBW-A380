@@ -3377,7 +3377,11 @@ void A380PrimComputerFg::step()
 
     A380PrimComputerFg_MATLABFunction_j
       (&A380PrimComputerFg_B.BusAssignment_i.fg_logic.ils_computation_data.glideslope_deviation_deg, &rtb_NOT1_it);
-    rtb_y_gn = (tmp && A380PrimComputerFg_DWork.Delay_DSTATE_c.armed_modes.glide_armed && rtb_AND10_j && (((rtb_vsInert <
+
+    // X-Plane port: a decreasing deviation captures from above the beam only. Below it that is flying away from the
+    // beam, or the signal's first sample, which captured G/S 0.8 deg low (KEWR, 27 December 2026; src/approach_sim.rs).
+    rtb_y_gn = (tmp && A380PrimComputerFg_DWork.Delay_DSTATE_c.armed_modes.glide_armed && rtb_AND10_j && (((rtb_mach_b >
+      0.0F) && (rtb_vsInert <
       A380PrimComputerFg_DWork.DelayInput1_DSTATE_f) && (rtb_DataTypeConversion25 <
       A380PrimComputerFg_P.CompareToConstant1_const_ai)) || (rtb_DataTypeConversion25 <
       A380PrimComputerFg_P.CompareToConstant2_const_cc)) && rtb_NOT1_it);

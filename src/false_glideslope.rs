@@ -7,10 +7,15 @@ const NULL_HALF_WIDTH: f64 = 0.08;
 const LAST_LOBE: f64 = 3.9;
 const SATURATION_DEG: f64 = 1.0;
 const EARTH_RADIUS_M: f64 = 6_371_000.;
-/// ICAO Annex 10 3.1.5.3.3: 10 NM, 8 degrees either side of the course, down to 0.45 x the angle.
-const COVERAGE_M: f64 = 18_520.;
-const COVERAGE_AZIMUTH_DEG: f64 = 8.;
-const LOWEST: f64 = 0.45;
+/// ICAO Annex 10 3.1.5.3.3 guarantees 10 NM, 8 degrees either side of the course and down to 0.45 x the angle.
+/// Receivers show fly-up well outside that, so past `NEAR_M` the glide slope serves wherever the localizer does
+/// (Annex 10 3.1.3.3: 25 NM, 35 degrees); nearer, where the glide slope alert and autoland use it, the guaranteed
+/// sector stays.
+const COVERAGE_M: f64 = 46_300.;
+const COVERAGE_AZIMUTH_DEG: f64 = 35.;
+const NEAR_M: f64 = 9_260.;
+const NEAR_AZIMUTH_DEG: f64 = 8.;
+const NEAR_LOWEST: f64 = 0.45;
 
 static LAST: std::sync::Mutex<Option<(i32, Option<f64>)>> = std::sync::Mutex::new(None);
 static OWN: std::sync::Mutex<Option<(i32, Option<f64>)>> = std::sync::Mutex::new(None);
@@ -30,7 +35,8 @@ pub fn own_for_frequency(frequency: i32) -> Option<Option<f64>> {
 /// A glide slope received from its antenna's position alone: deviation in degrees (positive
 /// above the path) inside its coverage, the false paths above it, `None` outside.
 pub fn received(elevation_deg: f64, path_deg: f64, distance_m: f64, lateral_deg: f64) -> Option<f64> {
-    if !(path_deg > 0.) || !(distance_m <= COVERAGE_M) || !(lateral_deg.abs() <= COVERAGE_AZIMUTH_DEG) || !(elevation_deg / path_deg >= LOWEST) {
+    let (azimuth, lowest) = if distance_m <= NEAR_M { (NEAR_AZIMUTH_DEG, NEAR_LOWEST) } else { (COVERAGE_AZIMUTH_DEG, 0.) };
+    if !(path_deg > 0.) || !(distance_m <= COVERAGE_M) || !(lateral_deg.abs() <= azimuth) || !(elevation_deg / path_deg >= lowest) {
         return None;
     }
     shown(elevation_deg, path_deg)
@@ -135,12 +141,25 @@ mod tests {
         // VOBL 09L, 4.9 NM out, slightly above the 3 degree path.
         assert!((received(3.16, 3., 9_100., 0.1).unwrap() - 0.16).abs() < 1e-9);
         assert!(received(2.7, 3., 18_000., -1.).unwrap() < 0., "below the path reads negative");
-        assert_eq!(received(3., 3., 19_000., 0.), None, "beyond 10 NM");
+        assert_eq!(received(3., 3., 47_000., 0.), None, "beyond 25 NM");
         assert_eq!(received(3., 3., 9_000., 8.5), None, "more than 8 degrees off the course");
         assert_eq!(received(1.2, 3., 9_000., 0.), None, "below 0.45 x the angle");
         assert_eq!(received(6., 3., 9_000., 0.), None, "the null at twice the angle");
         assert!(received(5.6, 3., 9_000., 0.).unwrap() > 0., "the reversed lobe above the protected sector");
         assert_eq!(received(3., 3., 9_000., f64::INFINITY), None);
+    }
+
+    /// KEWR 04L, 27 December 2026: level at 2,400 ft, the diamond came only at 10.0 NM.
+    #[test]
+    fn level_far_below_the_path_reads_full_fly_up_as_far_as_the_localizer() {
+        for nm in [24., 20., 15., 12.] {
+            let distance = nm * 1852.;
+            let elevation = (2_400f64 * 0.3048).atan2(distance).to_degrees();
+            assert!(received(elevation, 3.1, distance, 0.).unwrap() < -0.8, "{nm} NM");
+            assert!(received(elevation, 3.1, distance, -27.).unwrap() < -0.8, "{nm} NM, before the turn onto the localizer");
+        }
+        assert_eq!(received(-0.1, 3., 30_000., 0.), None, "below the antenna");
+        assert_eq!(received(3., 3., 30_000., 36.), None, "outside the localizer");
     }
 
     #[test]

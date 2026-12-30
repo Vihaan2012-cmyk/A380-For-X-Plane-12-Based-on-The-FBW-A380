@@ -67,6 +67,8 @@ struct Level {
     noise: u64,
     /// Metres to the glide slope's foot; no ILS when `None`.
     to_go_m: Option<f64>,
+    /// The glide slope is received within this distance.
+    gs_range_m: f64,
     /// Lift gained at the runway, as a fraction, and pitching moment, both fading over 10 m of height.
     ground_lift: f64,
     ground_cm: f64,
@@ -99,7 +101,7 @@ impl Level {
             rig.vars.word(&format!("A32NX_SFCC_{n}_SLAT_FLAP_SYSTEM_STATUS_WORD"), if a.flaps_full { (1u32 << 20) as f32 } else { 0. });
         }
         rig.vars.word("A32NX_FQMS_GROSS_WEIGHT", a.mass_kg as f32);
-        let mut f = Self { rig, engine, out, a, v, gamma: 0., theta: alpha_deg.to_radians(), q: 0., alt_m: ALTITUDE_FT * 0.3048, elev: 0., ths: 4., cm0: 0., nz: 1., nx: alpha_deg.to_radians().sin(), q_dot: 0., trim_thrust_n, headwind: 0., gust_up: 0., noise: 7, to_go_m: None, ground_lift: 0., ground_cm: 0., ra_ft: ALTITUDE_FT as f32, ra_age_s: 0. };
+        let mut f = Self { rig, engine, out, a, v, gamma: 0., theta: alpha_deg.to_radians(), q: 0., alt_m: ALTITUDE_FT * 0.3048, elev: 0., ths: 4., cm0: 0., nz: 1., nx: alpha_deg.to_radians().sin(), q_dot: 0., trim_thrust_n, headwind: 0., gust_up: 0., noise: 7, to_go_m: None, gs_range_m: f64::INFINITY, ground_lift: 0., ground_cm: 0., ra_ft: ALTITUDE_FT as f32, ra_age_s: 0. };
         f.cm0 = -f.moment(f.theta, 0.);
         f.rig.vars.set("A32NX_HYD_FINAL_THS_DEFLECTION", f.ths);
         // The computers settle on the trimmed aircraft before it is let go.
@@ -165,7 +167,7 @@ impl Level {
         let ra_ft = self.ra_ft;
         let vars = &mut self.rig.vars;
         if let Some(d) = self.to_go_m {
-            for (name, value) in [("NAV HAS LOCALIZER:3", 1.), ("NAV HAS GLIDE SLOPE:3", 1.), ("NAV HAS DME:3", 1.), ("NAV DME:3", d / 1852. + 1.5), ("NAV RAW GLIDE SLOPE:3", GLIDE_DEG), ("NAV GLIDE SLOPE ERROR:3", (self.alt_m.atan2(d).to_degrees() - GLIDE_DEG).clamp(-1., 1.))] {
+            for (name, value) in [("NAV HAS LOCALIZER:3", 1.), ("NAV HAS GLIDE SLOPE:3", (d <= self.gs_range_m) as u8 as f64), ("NAV HAS DME:3", 1.), ("NAV DME:3", d / 1852. + 1.5), ("NAV RAW GLIDE SLOPE:3", GLIDE_DEG), ("NAV GLIDE SLOPE ERROR:3", (self.alt_m.atan2(d).to_degrees() - GLIDE_DEG).clamp(-1., 1.))] {
                 vars.set(name, value);
             }
         }
@@ -311,6 +313,32 @@ fn the_autothrust_is_steady_clean() {
         assert!(last.vs_fpm < 100. && last.n1.1 - last.n1.0 < 3., "{last:?}");
         assert!((last.ias_kt.0 - ias_kt).abs() < 2. && (last.ias_kt.1 - ias_kt).abs() < 2., "{last:?}");
     }
+}
+
+/// Level below the glide slope with APPR armed: received all along, or appearing 0.8 degrees above the aircraft (KEWR
+/// 04L, 27 December 2026: G/S captured at once and left 2,430 ft 3 NM early), it is captured at the beam only.
+#[test]
+fn the_glide_slope_is_captured_at_the_beam_from_below() {
+    std::thread::scope(|s| {
+        for gs_range_m in [f64::INFINITY, 18_100.] {
+            s.spawn(move || {
+                let mut f = Level::holding(142., 142., LANDING);
+                f.gs_range_m = gs_range_m;
+                f.to_go_m = Some(19_000.);
+                f.run(2., false);
+                f.step(&[Event::FcuApprPush]);
+                let deviation = |f: &Level| f.alt_m.atan2(f.to_go_m.unwrap()).to_degrees() - GLIDE_DEG;
+                while f.rig.vars.value("A32NX_FMA_VERTICAL_MODE") == 10. && deviation(&f) < 0.5 {
+                    f.step(&[]);
+                }
+                println!("received within {gs_range_m} m: captured at {:.2} deg, {:.0} ft", deviation(&f), f.alt_m / 0.3048);
+                assert_eq!(f.rig.vars.value("A32NX_FMA_VERTICAL_MODE"), 30., "G/S*");
+                assert!(deviation(&f).abs() < 0.14, "{:.2} deg", deviation(&f));
+                f.run(60., false);
+                assert!(deviation(&f).abs() < 0.1, "tracking: {:.2} deg", deviation(&f));
+            });
+        }
+    });
 }
 
 /// Autopilot 1 down the ILS to the runway: the vertical speeds from 1,000 ft to the flare, and the flare.
