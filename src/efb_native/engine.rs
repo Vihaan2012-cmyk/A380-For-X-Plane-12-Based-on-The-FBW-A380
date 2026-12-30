@@ -7,6 +7,7 @@ use efb_pages::docs::{DocsData, DocsState};
 use efb_pages::flight::{flight_plan_content, FlightPlanView};
 use efb_pages::home::home_page;
 use efb_pages::model::{ChecklistRow, EfbModel, Landing, Maintenance, StatusModel};
+use efb_pages::WeightUnit;
 use efb_pages::settings::{settings_page, Item, SettingsTable, CALLOUTS};
 use fms_data::{TakeoffAntiIce, TakeoffPacks};
 use fms_host::efb_perf;
@@ -489,6 +490,10 @@ impl<B: Backend> Efb<B> {
 
     fn setting(&self, key: &str) -> String {
         self.raw.get(key).map(jstr).or_else(|| self.table.defaults.get(key).cloned()).unwrap_or_default()
+    }
+
+    pub(super) fn weight_unit(&self) -> WeightUnit {
+        WeightUnit::of(&self.setting(efb_pages::units::WEIGHT_UNIT_KEY))
     }
 
     fn item(&self, key: &str) -> Option<&Item> {
@@ -1275,8 +1280,8 @@ impl<B: Backend> Efb<B> {
             Field::ChartsIcao => self.charts.icao.clone(),
             Field::MelQuery(id) => self.mel_search.get(id).map(|d| d.query.clone()).unwrap_or_default(),
             Field::Throttle(k) => self.thr_detent(k).map(|v| format!("{}", (v * 1000.0).round() / 1000.0)).unwrap_or_default(),
-            Field::Perf(k) => k.split_once(':').and_then(|(kind, key)| if kind == "to" { &self.perf.to } else { &self.perf.ldg }.get(key).cloned()).unwrap_or_default(),
-            Field::Efb(k) => efb_value(k).filter(|v| v.is_finite()).map(|v| format!("{}", v.round() as i64)).unwrap_or_default(),
+            Field::Perf(k) => k.split_once(':').and_then(|(kind, key)| if kind == "to" { &self.perf.to } else { &self.perf.ldg }.get(key).map(|v| if efb_pages::perf::is_weight(key) { self.weight_unit().show_field(v) } else { v.clone() })).unwrap_or_default(),
+            Field::Efb(k) => efb_value(k).filter(|v| v.is_finite()).map(|v| format!("{}", efb_shown(k, v, self.weight_unit()).round() as i64)).unwrap_or_default(),
         }
     }
 
@@ -1350,9 +1355,14 @@ impl<B: Backend> Efb<B> {
                     self.thr_set_detent(&k, v);
                 }
             }
-            Field::Perf(k) => self.perf_set(&k, t.trim().to_uppercase()),
+            Field::Perf(k) => {
+                let t = t.trim().to_uppercase();
+                let weight = k.split_once(':').is_some_and(|(_, key)| efb_pages::perf::is_weight(key));
+                self.perf_set(&k, if weight { self.weight_unit().metric_field(&t) } else { t });
+            }
             Field::Efb(k) => {
                 if let Ok(v) = t.trim().parse::<f64>() {
+                    let v = if efb_weight(&k) { self.weight_unit().metric(v) } else { v };
                     self.study_action(json!({ "kind": "efbSet", "name": k, "value": v }));
                 }
             }
@@ -2097,6 +2107,7 @@ impl<B: Backend> Efb<B> {
     /// The Performance page's inputs over their defaults.
     pub(super) fn perf_view(&self) -> efb_pages::perf::PerfView {
         let mut v = self.perf.clone();
+        v.unit = self.weight_unit();
         let mut to = efb_pages::perf::initial("to");
         to.extend(std::mem::take(&mut v.to));
         let mut ldg = efb_pages::perf::initial("ldg");
@@ -2914,8 +2925,9 @@ impl<B: Backend> Efb<B> {
                     self.cargo_apply(false);
                 }
                 self.cargo.msg = format!(
-                    "SimBrief freight {} kg set as the cargo target{}. Press Board on Payload & Fuel to load it.",
-                    efb_pages::js::locale_int(freight),
+                    "SimBrief freight {} {} set as the cargo target{}. Press Board on Payload & Fuel to load it.",
+                    efb_pages::js::locale_int(self.weight_unit().show(freight).round()),
+                    self.weight_unit().name(),
                     if special { ", special loads on top" } else { "" }
                 );
             }
@@ -2945,7 +2957,10 @@ impl<B: Backend> Efb<B> {
             let base = (now - self.cargo_added.get(key).copied().unwrap_or(0.0)).max(0.0);
             let add = if remove { 0.0 } else { plan.load.get(key).copied().unwrap_or(0.0) };
             if base + add > max_kg {
-                self.cargo.msg = format!("{name}: {} kg is over its {} kg limit.", (base + add).round(), max_kg);
+                self.cargo.msg = {
+                    let unit = self.weight_unit();
+                    format!("{name}: {} {u} is over its {} {u} limit.", unit.show(base + add).round(), unit.show(max_kg).round(), u = unit.name())
+                };
                 return;
             }
             if !self.study_action(json!({ "kind": "efbSet", "name": format!("payload/cargo/{key}/kg_desired"), "value": base + add })) {
@@ -3551,6 +3566,7 @@ impl<B: Backend> Efb<B> {
                 let mut v = self.cargo.clone();
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
                 v.issued = utc_date(now).replace('T', " ").chars().take(16).collect();
+                v.unit = self.weight_unit();
                 efb_pages::ops::cargo_content(&v)
             }
             "performance" => {
@@ -3569,7 +3585,7 @@ impl<B: Backend> Efb<B> {
             "loadsheet" => {
                 let page = cached(Source::Pages)["pages"].as_array().and_then(|p| p.iter().find(|x| x.get("zones").is_some()).cloned()).unwrap_or(Value::Null);
                 let state: Map<String, Value> = crate::published::numbers_named("fbw/efb/").into_iter().map(|(k, v, _)| (k["fbw/efb/".len()..].to_string(), json!(v))).collect();
-                let mut node = efb_pages::payload::loadsheet_page(&page, None, &state, "");
+                let mut node = efb_pages::payload::loadsheet_page(&page, None, &state, "", self.weight_unit());
                 if let Some(Field::Efb(k)) = &self.focus {
                     let text = self.edit.display(self.caret_on());
                     let act = format!("focus:{k}");
@@ -3896,6 +3912,15 @@ fn ground_groups() -> Vec<efb_pages::ground::Group> {
         .and_then(|p| p.iter().find(|x| x["kind"].as_str() == Some("groundServices")))
         .and_then(|p| serde_json::from_value(p["groups"].clone()).ok())
         .unwrap_or_default()
+}
+
+/// Whether a loadsheet value is a weight, which the plugin keeps in kg.
+fn efb_weight(name: &str) -> bool {
+    name.ends_with("_kg") || name.ends_with("/kg_desired")
+}
+
+fn efb_shown(name: &str, value: f64, unit: WeightUnit) -> f64 {
+    if efb_weight(name) { unit.show(value) } else { value }
 }
 
 fn efb_value(name: &str) -> Option<f64> {

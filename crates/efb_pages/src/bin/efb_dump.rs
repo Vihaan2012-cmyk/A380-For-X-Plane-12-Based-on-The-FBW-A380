@@ -158,7 +158,7 @@ fn extra(page: &str, raw: Value, path: Option<&String>) -> Option<efb_pages::Nod
         "loadsheet" => {
             let state = raw.get("state").and_then(Value::as_object).cloned().unwrap_or_default();
             let vars = raw.get("vars").and_then(Value::as_object).cloned();
-            efb_pages::payload::loadsheet_page(&raw["page"], vars.as_ref(), &state, raw.get("said").and_then(Value::as_str).unwrap_or(""))
+            efb_pages::payload::loadsheet_page(&raw["page"], vars.as_ref(), &state, raw.get("said").and_then(Value::as_str).unwrap_or(""), Default::default())
         }
         _ => return None,
     })

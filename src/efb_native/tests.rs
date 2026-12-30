@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use efb_pages::model::StatusModel;
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 
 use super::doc::NodeInfo;
 use super::engine::{Backend, Efb};
@@ -792,4 +792,34 @@ fn the_real_stylesheet_shows_a_checked_box_as_checked() {
     let at = |id: &str| doc.els.iter().position(|e| e.id.as_deref() == Some(id)).expect(id);
     let bg = |id: &str| st[at(id)].get("background-color").unwrap_or("").to_string();
     assert_ne!(bg("on"), bg("off"), "a ticked box renders exactly like an empty one");
+}
+
+#[test]
+fn the_weight_unit_setting_changes_the_pages_and_what_is_typed() {
+    let _g = crate::failures::tests::serial();
+    let mut efb = Efb::new(FileBackend::new("weight-unit"));
+    efb.locked = false;
+    efb.activate("tab:loadsheet");
+    assert!(page(&mut efb).contains(">kg<"));
+    efb.commit_setting("EFB_PREFERRED_WEIGHT_UNIT", json!("lb"));
+    let html = page(&mut efb);
+    assert!(html.contains(">lb<") && !html.contains(">kg<"), "{html}");
+
+    efb.activate("tab:cargo");
+    efb.activate("cargo:plus:gen");
+    let html = page(&mut efb);
+    assert!(html.contains("6,614 lb") && !html.contains("3,000 kg"), "one PMC pallet in the FWD hold");
+
+    // Typed in thousands of pounds, kept in tonnes for the calculation and the MFD.
+    efb.activate("tab:performance");
+    assert!(page(&mut efb).contains(">klb<"));
+    efb.activate("focus:pc:to:tow");
+    for c in "870".bytes() {
+        efb.activate(&format!("kb:char:{c}"));
+    }
+    assert!(efb.key(27, vk::ESCAPE, vk::DOWN_FLAG));
+    assert_eq!(efb.perf.to.get("tow").map(String::as_str), Some("394.625"));
+    assert!(page(&mut efb).contains("870"));
+    efb.commit_setting("EFB_PREFERRED_WEIGHT_UNIT", json!("kg"));
+    assert!(page(&mut efb).contains("394.625"));
 }

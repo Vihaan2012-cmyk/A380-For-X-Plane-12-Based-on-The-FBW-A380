@@ -569,6 +569,8 @@ pub struct PerfView {
     pub calc_to: bool,
     pub calc_ldg: bool,
     pub settings: BTreeMap<String, String>,
+    /// How the page shows weights; the inputs above hold tonnes.
+    pub unit: crate::WeightUnit,
 }
 
 /// The choices of a Performance dropdown (`kind` `to`/`ldg`, `key` `cond`/`rwy`).
@@ -698,9 +700,20 @@ pub fn ldg_params(v: &PerfView) -> LdgParams {
     }
 }
 
+/// The inputs that hold a weight, in tonnes.
+pub fn is_weight(key: &str) -> bool {
+    matches!(key, "tow" | "lw")
+}
+
+fn weight_field(v: &PerfView, kind: &str, key: &str, lbl: &str) -> Node {
+    let hint = if v.unit == crate::WeightUnit::Kg { "tonnes" } else { "1000 lb" };
+    field(v, kind, key, lbl, text(hint), v.unit.large_name())
+}
+
 fn field(v: &PerfView, kind: &str, key: &str, lbl: &str, opts: Opts, unit: &str) -> Node {
     let i = if kind == "to" { &v.to } else { &v.ldg };
     let cur = i.get(key).cloned().unwrap_or_default();
+    let cur = if is_weight(key) { v.unit.show_field(&cur) } else { cur };
     let input = match opts {
         Opts::Seg(list) => el("div", "pc-seg").children(list.iter().map(|o| el("button", "pc-opt").class_if("on", cur == *o).attr("type", "button").act(&format!("pc:{kind}:{key}={o}")).text(o))),
         Opts::Select(list) => {
@@ -849,7 +862,7 @@ fn takeoff_view(v: &PerfView) -> Node {
             field(v, "to", "qnh", "QNH", text(""), "hPa"),
         ]))
         .child(label("pc-h", "AIRCRAFT"))
-        .child(grid(vec![field(v, "to", "tow", "TOW", text("tonnes"), "t"), field(v, "to", "cg", "CG", text(""), "% MAC")]))
+        .child(grid(vec![weight_field(v, "to", "tow", "TOW"), field(v, "to", "cg", "CG", text(""), "% MAC")]))
         .child(field(v, "to", "conf", "Config", seg(&["AUTO", "1+F", "2", "3"]), ""))
         .child(field(v, "to", "thrust", "Thrust", seg(&["FLEX", "TOGA", "DERATE"]), ""));
     if v.to.get("thrust").map(String::as_str) == Some("DERATE") {
@@ -876,10 +889,10 @@ fn takeoff_view(v: &PerfView) -> Node {
                     .child(big("THS", &format!("{}{}", if r.trim >= 0.0 { "UP " } else { "DN " }, fx(r.trim.abs(), 1)), "")),
             );
             if !r.ok {
-                out = out.child(label("pc-warn", &format!("NOT PERMITTED: {}. Max TOW for this runway {} t.", r.limits.join(", "), fx(r.limit_tow, 1))));
+                out = out.child(label("pc-warn", &format!("NOT PERMITTED: {}. Max TOW for this runway {}.", r.limits.join(", "), v.unit.large(r.limit_tow * 1000.0))));
             }
             if q.tow > q.mtow {
-                out = out.child(label("pc-warn", &format!("TOW above structural MTOW ({} t).", num(q.mtow))));
+                out = out.child(label("pc-warn", &format!("TOW above structural MTOW ({}).", v.unit.large(q.mtow * 1000.0))));
             }
             out = out.child(strip(
                 q.toda.max(q.asda),
@@ -893,7 +906,7 @@ fn takeoff_view(v: &PerfView) -> Node {
                 ("ASDA / ASD".into(), format!("{} / {} m", rd(r.asda), rd(r.asd)), gb(r.asd > r.asda)),
                 ("2nd segment gradient".into(), format!("{} % (min 3.0)", fx(r.grad2 * 100.0, 1)), gb(r.grad2 < 0.03)),
                 ("Lift-off ground speed".into(), format!("{} kt (tyres 204)", rd(r.vlof_gs)), if r.vlof_gs > 204.0 { "pc-bad" } else { "" }),
-                ("Runway limit TOW".into(), format!("{} t", fx(r.limit_tow, 1)), ""),
+                ("Runway limit TOW".into(), v.unit.large(r.limit_tow * 1000.0), ""),
                 ("Head / cross wind".into(), format!("{} / {} kt", rd(q.hw), num(round(q.xw).abs())), if q.xw.abs() > 35.0 { "pc-bad" } else { "" }),
                 ("Pressure altitude".into(), format!("{} ft", rd(q.atm.pa)), ""),
                 ("Thrust per engine".into(), format!("{} kN static", fx(r.f0 / 1000.0, 0)), ""),
@@ -921,7 +934,7 @@ fn landing_view(v: &PerfView) -> Node {
             field(v, "ldg", "qnh", "QNH", text(""), "hPa"),
         ]))
         .child(label("pc-h", "AIRCRAFT"))
-        .child(grid(vec![field(v, "ldg", "lw", "Landing weight", text("tonnes"), "t"), field(v, "ldg", "cg", "CG", text(""), "% MAC")]))
+        .child(grid(vec![weight_field(v, "ldg", "lw", "Landing weight"), field(v, "ldg", "cg", "CG", text(""), "% MAC")]))
         .child(field(v, "ldg", "conf", "Config", seg(&["3", "FULL"]), ""))
         .child(field(v, "ldg", "ab", "Autobrake", seg(&["ALL", "LO", "2", "3", "HI", "MAX"]), ""))
         .child(grid(vec![field(v, "ldg", "rev", "Reversers", seg(&["ON", "OFF"]), ""), field(v, "ldg", "autoland", "Autoland", seg(&["NO", "YES"]), ""), field(v, "ldg", "ice", "Ice accretion", seg(&["NO", "YES"]), "")]))
@@ -940,7 +953,7 @@ fn landing_view(v: &PerfView) -> Node {
                     .child(big("WIND", &format!("{} HW", num(round(p.hw))), "")),
             );
             if r.mlw_over {
-                out = out.child(label("pc-warn", &format!("Landing weight above MLW ({} t): overweight landing.", num(p.mlw))));
+                out = out.child(label("pc-warn", &format!("Landing weight above MLW ({}): overweight landing.", v.unit.large(p.mlw * 1000.0))));
             }
             let max = r.rows.iter().map(|x| x.dispatch).fold(r.lda, f64::max);
             let mut bars = el("div", "pc-bars");

@@ -21,9 +21,11 @@ pub mod pushback;
 pub mod settings;
 pub mod shell;
 pub mod study;
+pub mod units;
 
 pub use mfd_tree::{Kid, Node};
 pub use model::EfbModel;
+pub use units::WeightUnit;
 
 pub fn svg_icon() -> Node {
     Node::new("svg")

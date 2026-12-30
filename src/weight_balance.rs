@@ -71,6 +71,10 @@ pub struct WeightBalance {
     applied_offset_m: Option<f64>,
     /// Last total weight reported, so the log speaks when the load changes.
     last_total_lb: f64,
+    /// Seconds until X-Plane's own figures are logged beside the loadsheet's.
+    compare_in: Option<f64>,
+    compared_kg: f64,
+    m_total: Option<DataRef>,
     /// Whether FlyByWire has ever published a payload, so its silent zero is
     /// never mistaken for an empty aircraft.
     payload_reported: bool,
@@ -84,6 +88,10 @@ pub struct WeightBalance {
 /// at once pushed it past 1 kt on its chocks.
 pub const MASS_SLEW_KG_S: f64 = 3000.;
 const CG_SLEW_M_S: f64 = 0.1;
+/// X-Plane recomputes its totals after a write; compare once the load has settled.
+const COMPARE_AFTER_S: f64 = 5.;
+/// Loading, refuelling or burning this much is worth another comparison.
+const COMPARE_EVERY_KG: f64 = 2000.;
 
 pub fn slew_toward(from: f64, target: f64, max_step: f64) -> f64 {
     from + (target - from).clamp(-max_step, max_step)
@@ -134,6 +142,9 @@ impl WeightBalance {
             applied_payload_kg: None,
             applied_offset_m: None,
             last_total_lb: f64::NEG_INFINITY,
+            compare_in: None,
+            compared_kg: 0.,
+            m_total: xplm.find("sim/flightmodel/weight/m_total"),
             payload_reported: false,
             masses: None,
         }
@@ -256,6 +267,27 @@ impl WeightBalance {
                 xplm.set_f(d, now as f32);
             }
             _ => {}
+        }
+        let settled = self.applied_payload_kg.is_some_and(|kg| (kg - payload_kg).abs() < 1.);
+        let total_kg = total_lb * LB_TO_KG;
+        if settled && (total_kg - self.compared_kg).abs() > COMPARE_EVERY_KG {
+            self.compared_kg = total_kg;
+            self.compare_in = Some(COMPARE_AFTER_S);
+        }
+        if let Some(left) = self.compare_in.as_mut() {
+            *left -= delta;
+            if *left <= 0. {
+                self.compare_in = None;
+                let mut in_stations = [0f32; XPLANE_STATIONS];
+                if let Some(d) = self.m_stations {
+                    xplm.get_vf(d, &mut in_stations);
+                }
+                crate::log(&format!(
+                    "weight/balance: X-Plane holds total {:.0} kg, payload {:.0} kg, stations {in_stations:.0?} kg; the loadsheet has total {total_kg:.0} kg, payload {payload_kg:.0} kg",
+                    self.m_total.map_or(f32::NAN, |d| xplm.get_f(d)),
+                    self.m_fixed.map_or(f32::NAN, |d| xplm.get_f(d))
+                ));
+            }
         }
         if let (Some(d), Some(reference), true) = (self.cg_offset_z.filter(|_| !skip_cg), reference_ft, total_lb > 0.) {
             let offset = xplane_cg_offset_z(cg[0], b.datum[0], reference);
