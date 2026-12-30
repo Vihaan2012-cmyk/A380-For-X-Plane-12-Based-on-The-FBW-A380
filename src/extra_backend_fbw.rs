@@ -247,6 +247,13 @@ impl Runways {
         near.filter_map(|cell| self.cells.get(&cell)).flatten().filter_map(|r| r.centred_beam(lat, lon, course_deg)).last()
     }
 
+    /// Every runway in the aircraft's one-degree cell and those around it.
+    pub fn around(&self, lat: f64, lon: f64) -> impl Iterator<Item = &Runway> {
+        let (la, lo) = (lat.floor() as i32, lon.floor() as i32);
+        let near = (-1..=1).flat_map(move |dy| (-1..=1).map(move |dx| (la + dy, lo + dx)));
+        near.filter_map(|cell| self.cells.get(&cell)).flatten()
+    }
+
     pub fn on_any(&self, lat: f64, lon: f64) -> bool {
         let (la, lo) = (lat.floor() as i32, lon.floor() as i32);
         (-1..=1).any(|dy| (-1..=1).any(|dx| self.cells.get(&(la + dy, lo + dx)).is_some_and(|v| v.iter().any(|r| r.contains(lat, lon)))))

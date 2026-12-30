@@ -2931,7 +2931,7 @@ impl Plugin {
         // worker, its thresholds back; TCAS targets before the scripts ask.
         self.mapdata.update(&mut self.vars, xplm);
         crate::perf::lap("native: terrain_probe");
-        terrain_probe::tick(&mut self.vars, self.time);
+        terrain_probe::tick(&mut self.vars, self.fbw_extras.runways(), self.time);
         crate::perf::lap("tick-after-systems: maintenance_log");
         self.maintenance_log.update(&mut self.vars, xplm);
         // Scripts after the systems, as MSFS instruments update after them.
