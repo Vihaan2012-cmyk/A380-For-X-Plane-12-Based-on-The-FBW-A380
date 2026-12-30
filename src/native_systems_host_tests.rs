@@ -446,6 +446,15 @@ fn the_fws_reads_the_cockpits_own_names_for_three_ecp_buttons() {
 }
 
 #[test]
+fn the_fws_reads_a_feed_tank_in_kilograms() {
+    use fws::Vars;
+    let mut f = Fake::default();
+    f.vars.insert("FUELSYSTEM TANK WEIGHT:2".into(), 3000.);
+    let kg = FwsVars(RefCell::new(&mut f)).get("FUELSYSTEM TANK WEIGHT:2");
+    assert!((kg - 1360.8).abs() < 0.1, "3,000 lb read as {kg}");
+}
+
+#[test]
 fn the_fws_checks_the_takeoff_trim_in_degrees() {
     use fws::Vars;
     let mut f = Fake::default();

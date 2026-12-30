@@ -772,8 +772,13 @@ const ECP_BUTTONS: [&str; 14] = [
 impl fws::Vars for FwsVars<'_, '_> {
     fn get(&self, name: &str) -> f64 {
         let mut io = self.0.borrow_mut();
-        // The FWS works in degrees; read as a plain number an angle comes back in radians.
-        let unit = if name == "ELEVATOR TRIM POSITION" { "degrees" } else { "number" };
+        // The FWS works in degrees and kilograms; read as a plain number an angle comes back in radians
+        // and a tank's fuel in pounds, which kept FEED TK LEVEL LO quiet down to 624 kg instead of 1,375.
+        let unit = match name {
+            "ELEVATOR TRIM POSITION" => "degrees",
+            _ if name.starts_with("FUELSYSTEM TANK WEIGHT:") => "kilogram",
+            _ => "number",
+        };
         let value = io.get(name, unit);
         match ECP_BUTTON_ALIASES.iter().find(|(n, _)| *n == name) {
             Some((_, alias)) => value.max(io.get(alias, "number")),
