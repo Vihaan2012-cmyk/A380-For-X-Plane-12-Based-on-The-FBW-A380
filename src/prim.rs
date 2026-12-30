@@ -2199,6 +2199,7 @@ pub(crate) mod tests {
         pub fadecs: [FadecModel; 4],
         pub n1: [f64; 4],
         pub time: f64,
+        pub dt: f64,
         pub on_ground: bool,
         pub ias: f64,
         pub buses: [BasePrimOutBus; 3],
@@ -2224,6 +2225,7 @@ pub(crate) mod tests {
                 fadecs: [FadecModel::new(), FadecModel::new(), FadecModel::new(), FadecModel::new()],
                 n1: [if on_ground { 20. } else { 70. }; 4],
                 time: 10.,
+                dt: DT,
                 on_ground,
                 ias: ias as f64,
                 buses: Default::default(),
@@ -2244,12 +2246,12 @@ pub(crate) mod tests {
                 inputs.apply(*e);
             }
             self.buses =
-                self.prims.update_with(&mut self.vars, &self.readings, &inputs, DT, self.time, active_failures);
+                self.prims.update_with(&mut self.vars, &self.readings, &inputs, self.dt, self.time, active_failures);
             let (eec, outs) =
-                step_fadecs(&mut self.fadecs, &self.buses, self.on_ground, self.ias, DT, self.time, &mut self.n1);
+                step_fadecs(&mut self.fadecs, &self.buses, self.on_ground, self.ias, self.dt, self.time, &mut self.n1);
             self.fadec_out = outs;
             self.prims.update_after_fadecs(&mut self.vars, eec);
-            self.time += DT;
+            self.time += self.dt;
         }
 
         pub fn run(&mut self, ticks: usize) {

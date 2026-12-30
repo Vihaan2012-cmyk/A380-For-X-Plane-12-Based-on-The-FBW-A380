@@ -5159,7 +5159,10 @@ A380PrimComputerFg::Parameters_A380PrimComputerFg_T A380PrimComputerFg::A380Prim
   },
   0.0,
   -10.0,
-  0.35,
+
+  // X-Plane port: 0.35 in FlyByWire's. With X-Plane's slower pitch response in landing configuration the
+  // autothrust and altitude hold fed each other (KEWR, 26 December 2026; src/approach_sim.rs).
+  0.25,
   5.0,
   -5.0,
   -1.0,
@@ -5252,7 +5255,9 @@ A380PrimComputerFg::Parameters_A380PrimComputerFg_T A380PrimComputerFg::A380Prim
   -1.0,
   0.0,
   3.0F,
-  10.0F,
+
+  // X-Plane port: 10.0F in FlyByWire's. N1 per g of load factor, which adds thrust in every climb of that swing.
+  0.0F,
 
   { 10.0F, 10.0F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F },
 

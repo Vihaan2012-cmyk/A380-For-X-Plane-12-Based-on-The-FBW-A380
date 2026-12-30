@@ -139,6 +139,8 @@ pub mod scenarios;
 // doc for the seam and how to add scenarios.
 #[cfg(test)]
 mod offline_harness;
+#[cfg(test)]
+mod approach_sim;
 // The engine/fuel chain of `Plugin::tick`, runnable against `Xplm::dummy()`
 // for the offline emulator (see the module doc).
 #[cfg(any(test, feature = "test-support"))]
