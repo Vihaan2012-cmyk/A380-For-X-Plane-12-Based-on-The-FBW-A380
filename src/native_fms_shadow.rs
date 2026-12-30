@@ -95,6 +95,16 @@ pub fn stand_at(lat: f64, lon: f64) -> Option<crate::navdata::Stand> {
 static FACILITIES: OnceLock<Arc<SharedNavDb>> = OnceLock::new();
 static NAVDB_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The FMS's and the EFB's navigation database. Their own threads ask it for
+/// the magnetic variation, and X-Plane answers that on its main thread only
+/// (elsewhere it read as 0, so magnetic courses came out true): the World
+/// Magnetic Model answers on any thread.
+pub(crate) fn load_navdb(root: &std::path::Path, ils_from_scenery: bool) -> Result<FmsNavDb, String> {
+    let mut nav = crate::navdata::NavData::load_with(root, ils_from_scenery)?;
+    nav.set_magvar_source(Box::new(crate::wmm::declination));
+    FmsNavDb::new(nav)
+}
+
 fn start_navdb() {
     if NAVDB_STARTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
@@ -102,10 +112,7 @@ fn start_navdb() {
     let Some(root) = crate::xp::system_path() else { return };
     let ils_from_scenery = crate::app_settings::current().ils_from_scenery;
     let spawned = std::thread::Builder::new().name("fms-navdb".into()).spawn(move || {
-        let loaded = crate::navdata::NavData::load_with(&root, ils_from_scenery).and_then(|mut nav| {
-            nav.set_magvar_source(Box::new(|lat, lon| crate::xp::magnetic_variation(lat, lon).map_or(0., f64::from)));
-            FmsNavDb::new(nav)
-        });
+        let loaded = load_navdb(&root, ils_from_scenery);
         match loaded {
             Ok(db) => {
                 let shared = Arc::new(SharedNavDb(Mutex::new(db)));

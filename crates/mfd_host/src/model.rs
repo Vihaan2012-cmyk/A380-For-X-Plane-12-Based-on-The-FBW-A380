@@ -100,7 +100,7 @@ fn constraint_kind(descriptor: &str) -> &'static str {
 }
 
 fn mag_track(true_track: f64, fix: Option<&Fix>) -> f64 {
-    let mv = fix.and_then(|f| f.mag_var).unwrap_or(0.);
+    let mv = fix.and_then(|f| f.mag_var.or(f.station_declination)).unwrap_or(0.);
     let t = (true_track - mv).rem_euclid(360.);
     if t < 0.5 {
         360.

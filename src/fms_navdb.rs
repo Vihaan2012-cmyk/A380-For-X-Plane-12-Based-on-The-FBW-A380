@@ -405,17 +405,20 @@ impl FmsNavDb {
             _ => (2, 0),
         };
         let declination = if kind == 'V' { Some(normalise180(360. - n(f, "magneticVariation"))) } else { None };
+        let (lat, long) = (n(f, "lat"), n(f, "lon"));
         Fix {
             database_id: icao.clone(),
             ident: icao_ident(&icao),
             icao_code: icao_region(&icao),
-            location: Location { lat: n(f, "lat"), long: n(f, "lon"), alt: None },
+            location: Location { lat, long, alt: None },
             section_code,
             sub_section_code,
             area: if terminal { 1 } else { 0 },
             name: Some(s(f, "name").to_string()),
             airport_ident: terminal.then_some(airport),
             station_declination: declination,
+            // A VOR's courses go by its own declination.
+            mag_var: declination.is_none().then(|| self.nav.borrow().magvar_at(lat, long)),
             ..Fix::default()
         }
     }
@@ -751,9 +754,7 @@ mod tests {
             ]
             .concat(),
         );
-        let mut nav = NavData::load(&root).expect("load");
-        nav.set_magvar_source(Box::new(|_, _| 0.));
-        let db = FmsNavDb::new(nav).expect("ready");
+        let db = crate::native_fms_shadow::load_navdb(&root, false).expect("ready");
 
         let text = "I\n1100 Version\nCYCLE 2603\nADEP KJFK\nDEPRWY RW31L\nSID SKORR6\nSIDTRANS RNGRR\nADES KEWR\nDESRWY RW04L\nSTAR BRAND1\nAPP I04LZ\nNUMENR 4\n\
                     1 KJFK ADEP 13.000000 40.639923 -73.778694\n11 BESTE DRCT 7000.000000 39.778587 -74.460159\n\
@@ -761,6 +762,13 @@ mod tests {
         let file = fms::xplane_plan::XplanePlan::parse(text).expect("parse");
         let mut fms = fms::service::Fms::new();
         let skipped = fms::xplane_plan::uplink_xplane_plan(&mut fms, &db, &file).expect("uplink");
+        // Kennedy's runways are published as 134 and 314 magnetic, 121 and 301 true.
+        let runways = db.runways("KJFK");
+        let r31l = runways.iter().find(|r| r.fix.ident == "KJFK31L").expect("31L");
+        assert!((r31l.bearing - 301.).abs() < 1.5, "{}", r31l.bearing);
+        assert!((r31l.magnetic_bearing - 314.).abs() < 1.5, "{}", r31l.magnetic_bearing);
+        let brand = db.search_fix("BRAND").pop().expect("BRAND").mag_var.expect("a waypoint's variation");
+        assert!((-14. ..-11.).contains(&brand), "{brand}");
         std::fs::remove_dir_all(&root).ok();
         assert_eq!(skipped, Vec::<String>::new());
         let plan = fms.plan(fms::service::PlanRef::Uplink).expect("plan");
