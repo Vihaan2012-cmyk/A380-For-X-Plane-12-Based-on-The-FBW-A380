@@ -651,3 +651,60 @@ fn spoilers_stay_in_with_the_levers_at_climb() {
     let l = landing(true, false, None, 3., 0.);
     assert!(!l.full_spoilers && l.autopilot_stayed_on);
 }
+
+/// The autopilot off at 300 ft on the glide slope and a pilot who pulls from 45 ft: the stick follows the sink rate wanted
+/// for the height, at most `pull` of its travel. The last vertical speed, fpm, and the pitch gained, degrees, from 100 ft
+/// to 45 ft and from there to touchdown.
+fn by_hand(ias_kt: f64, pull: f64, a: Airframe) -> (f64, f64, f64) {
+    let mut f = Level::holding(ias_kt, ias_kt, a);
+    (f.ground_lift, f.ground_cm) = (0.1, -0.12);
+    f.to_go_m = Some((f.alt_m + 90.) / GLIDE_DEG.to_radians().tan());
+    f.run(2., false);
+    f.step(&[Event::FcuApprPush]);
+    while f.alt_m / 0.3048 > 300. {
+        f.step(&[]);
+    }
+    f.step(&[Event::FcuAp1Push]);
+    let (mut at_100, mut at_pull, mut lever, mut stick, mut t) = (None, None, 25f64, 0f64, 0.);
+    while f.alt_m > 0. && t < 60. {
+        t += DT;
+        let (h, vs) = (f.alt_m / 0.3048, f.v * f.gamma.sin() * 196.85);
+        let pitch = f.theta.to_degrees();
+        if h < 100. {
+            at_100.get_or_insert(pitch);
+        }
+        if h < 45. {
+            at_pull.get_or_insert(pitch);
+            let wanted = -150. - 12. * h;
+            let order = ((wanted - vs) / 800. + 0.1 - f.q.to_degrees() * 0.1).clamp(0., pull);
+            stick += (order - stick).clamp(-1.5 * DT, 1.5 * DT);
+        }
+        f.rig.readings.inputs[0] = -stick;
+        if h < 30. {
+            lever = (lever - 25. * DT).max(0.);
+            for n in 1..=4 {
+                f.rig.vars.set(&format!("A32NX_AUTOTHRUST_TLA:{n}"), lever);
+            }
+        }
+        f.step(&[]);
+    }
+    let end = f.theta.to_degrees();
+    assert_eq!(f.rig.vars.value("A32NX_AUTOPILOT_1_ACTIVE"), 0.);
+    (f.v * f.gamma.sin() * 196.85, at_pull.unwrap() - at_100.unwrap(), end - at_pull.unwrap())
+}
+
+/// FlyByWire's own flare mode, which works with the autopilot off only: from 100 ft the trim is frozen and the stick moves
+/// the elevators directly, so the nose sinks until the pilot pulls. That takes the elevator power of [`crate::pitch_power`].
+#[test]
+fn flown_by_hand_the_nose_sinks_until_the_pilot_flares() {
+    std::thread::scope(|s| {
+        for ias_kt in [137., 142., 148.] {
+            s.spawn(move || {
+                let (left, pulled) = (by_hand(ias_kt, 0., LANDING), by_hand(ias_kt, 0.7, LANDING));
+                println!("{ias_kt} kt: stick left alone {left:.1?}, pulled {pulled:.1?}");
+                assert!(left.1 < -0.3 && left.2 < -1.5, "{left:?}");
+                assert!(pulled.2 > 1. && pulled.0 > -450. && pulled.0 > left.0 + 300., "{pulled:?}");
+            });
+        }
+    });
+}
