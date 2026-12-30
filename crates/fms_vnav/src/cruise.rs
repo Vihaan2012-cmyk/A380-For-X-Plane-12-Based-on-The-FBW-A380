@@ -82,8 +82,8 @@ impl<'a> CruisePathBuilder<'a> {
                 last.distance_from_start - profile.distance_to_present_position,
                 last.altitude,
             );
-            // FBW passes the distance from start where the fuel on board belongs.
-            let step = self.level_acceleration_step(profile, last.distance_from_start, last.speed, speed_target, headwind);
+            // FBW passes the distance from start as the fuel on board.
+            let step = self.level_acceleration_step(profile, last.remaining_fuel_on_board, last.speed, speed_target, headwind);
             push_step(&mut seq, &step, Reason::AtmosphericConditions, last.mach);
         }
 
@@ -125,7 +125,8 @@ impl<'a> CruisePathBuilder<'a> {
         let results = if is_climb {
             step_climb.predict_to_altitude(last.altitude, step.to_altitude, p.managed_cruise_speed, p.managed_cruise_speed_mach, last.remaining_fuel_on_board, headwind, SurfaceConfig::default())
         } else {
-            step_descent.predict_to_altitude(last.altitude, step.to_altitude, p.managed_cruise_speed, p.managed_cruise_speed, last.remaining_fuel_on_board, headwind, SurfaceConfig::default())
+            // FBW passes the cruise speed in knots as the Mach number.
+            step_descent.predict_to_altitude(last.altitude, step.to_altitude, p.managed_cruise_speed, p.managed_cruise_speed_mach, last.remaining_fuel_on_board, headwind, SurfaceConfig::default())
         };
         if last.distance_from_start + results.distance_traveled - max_distance > -50.0 {
             return false;

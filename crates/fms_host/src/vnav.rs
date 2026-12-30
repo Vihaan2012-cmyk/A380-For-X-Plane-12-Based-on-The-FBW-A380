@@ -535,8 +535,8 @@ impl VnavHost {
                     clb_speed = clb_speed.min(s.speed.round());
                 }
             }
-            if let Some(ac) = leg.altitude_constraint().filter(|a| a.altitude1 != 0.) {
-                if leg.constraint_type == 1 && matches!(ac.descriptor.as_str(), "@" | "-" | "B") {
+            if let Some(ac) = leg.altitude_constraint() {
+                if leg.constraint_type == 1 && ac.altitude1 != 0. && matches!(ac.descriptor.as_str(), "@" | "-" | "B") {
                     clb = clb.min(ac.altitude1.round());
                 } else if leg.constraint_type == 2 {
                     if let Some(floor) = descent_floor(&ac) {

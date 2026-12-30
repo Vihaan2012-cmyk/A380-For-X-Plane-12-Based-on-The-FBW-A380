@@ -897,3 +897,27 @@ fn outputs_list_known_lvars() {
     let off = speed_margin_lvars(false, 5.0, 6.0);
     assert!(off.iter().all(|l| l.value == 0.0));
 }
+
+#[test]
+fn phase_low_cruise_is_compared_on_qnh_and_a_high_one_on_standard() {
+    let mut i = airborne();
+    let mut m = FlightPhaseManager::new();
+    m.change_phase(FlightPhase::Climb, &i);
+    i.transition_altitude_ft = Some(18_000.0);
+    i.cruise_altitude_ft = 3_500.0;
+    i.pressure_altitude_ft = Some(3_180.0);
+    i.baro_corrected_altitude_ft = Some(3_400.0);
+    m.update(100.0, &i);
+    assert_eq!(m.phase(), FlightPhase::Climb);
+    i.baro_corrected_altitude_ft = Some(3_500.0);
+    m.update(100.0, &i);
+    assert_eq!(m.phase(), FlightPhase::Cruise);
+
+    i.cruise_altitude_ft = 36_000.0;
+    i.pressure_altitude_ft = Some(35_700.0);
+    i.baro_corrected_altitude_ft = Some(36_020.0);
+    let mut m = FlightPhaseManager::new();
+    m.change_phase(FlightPhase::Climb, &i);
+    m.update(100.0, &i);
+    assert_eq!(m.phase(), FlightPhase::Climb);
+}
