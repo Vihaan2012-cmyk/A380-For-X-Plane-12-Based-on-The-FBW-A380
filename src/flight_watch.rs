@@ -19,6 +19,9 @@ struct Ids {
     cruise: VariableIdentifier,
     descent: [VariableIdentifier; 6],
     n1: [VariableIdentifier; 4],
+    pressure_altitude: VariableIdentifier,
+    mach: VariableIdentifier,
+    path: [VariableIdentifier; 6],
 }
 
 #[derive(Default)]
@@ -29,6 +32,8 @@ pub struct FlightWatch {
     modes: Option<[f64; 7]>,
     cruise: Option<f64>,
     descent_log_s: f64,
+    climb_log_s: f64,
+    td_reached: bool,
 }
 
 fn phase_name(v: f64) -> String {
@@ -51,6 +56,9 @@ impl FlightWatch {
             cruise: vars.get("A32NX_AIRLINER_CRUISE_ALTITUDE".to_owned()),
             descent: ["A32NX_FG_REQUESTED_VERTICAL_MODE", "A32NX_FG_TARGET_VERTICAL_SPEED", "A32NX_AUTOPILOT_VS_SELECTED", "A32NX_SPEEDS_MANAGED_ATHR", "A32NX_AUTOPILOT_SPEED_SELECTED", "A32NX_SPOILERS_HANDLE_POSITION"].map(|n| vars.get(n.to_owned())),
             n1: [1, 2, 3, 4].map(|n| vars.get(format!("ENGINE_N1:{n}"))),
+            pressure_altitude: vars.get("PRESSURE ALTITUDE".to_owned()),
+            mach: vars.get("AIRSPEED MACH".to_owned()),
+            path: ["A32NX_PFD_TARGET_ALTITUDE", "A32NX_PFD_LINEAR_DEVIATION_ACTIVE", "A32NX_SPEEDS_MANAGED_PFD", "A32NX_FM_GROSS_WEIGHT", "A32NX_GPS_WP_DISTANCE", "A32NX_PFD_MSG_TD_REACHED"].map(|n| vars.get(n.to_owned())),
         });
         let phase = vars.read(&ids.phase);
         if self.phase.is_some_and(|p| p != phase) {
@@ -83,6 +91,28 @@ impl FlightWatch {
             ));
         }
         self.modes = Some(modes);
+        let path = ids.path.map(|id| vars.read(&id));
+        let td_reached = path[5] != 0.;
+        if td_reached && !self.td_reached {
+            crate::log(&format!("fms: top of descent reached at {:.0} ft, phase {}", vars.read(&ids.altitude), phase_name(phase)));
+        }
+        self.td_reached = td_reached;
+        // Every minute in climb and every 5 minutes in cruise, so that a flight of several hours adds about 100 lines.
+        self.climb_log_s += dt;
+        let climb_period = match phase.round() as i32 {
+            2 => 60.0,
+            3 => 300.0,
+            _ => f64::INFINITY,
+        };
+        if self.climb_log_s >= climb_period {
+            self.climb_log_s = 0.0;
+            let d = ids.descent.map(|id| vars.read(&id));
+            crate::log(&format!(
+                "profile: {} vertical {} | {:.0} ft, pressure {:.0} ft, VS {:.0} fpm | IAS {:.0} kt, M {:.3}, managed {:.0}, selected {:.2} | cruise {cruise:.0} ft, constraint {:.0} ft | A/THR mode {}, N1 {:.1} | {:.1} t, next fix {:.1} nm",
+                phase_name(phase), modes[1], vars.read(&ids.altitude), vars.read(&ids.pressure_altitude), vars.read(&ids.vs), vars.read(&ids.ias), vars.read(&ids.mach), path[2], d[4],
+                modes[3], modes[6], vars.read(&ids.n1[0]), path[3] / 1000., path[4]
+            ));
+        }
         // Every 20 s in descent and approach: what guidance asks for against what the aircraft does.
         self.descent_log_s += dt;
         if (4.0..=5.0).contains(&phase.round()) && self.descent_log_s >= 20.0 {
@@ -90,8 +120,12 @@ impl FlightWatch {
             let d = ids.descent.map(|id| vars.read(&id));
             let n1 = ids.n1.map(|id| vars.read(&id));
             crate::log(&format!(
-                "descent: vertical {} (FG wants mode {} VS {:.0}, FCU VS {:.0}) | VS {:.0} fpm at {:.0} ft | IAS {:.0} kt, managed {:.0}, selected {:.0} | A/THR mode {}, TLA {:.0}, N1 {:.1}/{:.1}/{:.1}/{:.1} | speedbrake {:.2}",
-                modes[1], d[0], d[1], d[2], vars.read(&ids.vs), vars.read(&ids.altitude), vars.read(&ids.ias), d[3], d[4], modes[6], vars.read(&ids.tla[0]), n1[0], n1[1], n1[2], n1[3], d[5]
+                "descent: vertical {} (FG wants mode {} VS {:.0}, FCU VS {:.0}) | VS {:.0} fpm at {:.0} ft | IAS {:.0} kt, managed {:.0}, selected {:.0} | A/THR mode {}, TLA {:.0}, N1 {:.1}/{:.1}/{:.1}/{:.1} | speedbrake {:.2} | M {:.3}, path {}, constraint {:.0} ft, next fix {:.1} nm",
+                modes[1], d[0], d[1], d[2], vars.read(&ids.vs), vars.read(&ids.altitude), vars.read(&ids.ias), d[3], d[4], modes[6], vars.read(&ids.tla[0]), n1[0], n1[1], n1[2], n1[3], d[5],
+                vars.read(&ids.mach),
+                if path[1] != 0. { format!("{:.0} ft", path[0]) } else { "none".to_owned() },
+                modes[3],
+                path[4]
             ));
         }
         for i in 0..2 {
