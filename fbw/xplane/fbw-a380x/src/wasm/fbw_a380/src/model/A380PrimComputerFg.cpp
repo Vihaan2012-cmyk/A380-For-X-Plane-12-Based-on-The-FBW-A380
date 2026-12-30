@@ -2937,7 +2937,14 @@ void A380PrimComputerFg::step()
       A380PrimComputerFg_P.BitfromLabel6_bit_o, &rtb_y);
     A380PrimComputerFg_MATLABFunction_c((rtb_y != 0U), A380PrimComputerFg_P.PulseNode5_isRisingEdge_k, &rtb_LowerRelop1,
       &A380PrimComputerFg_DWork.sf_MATLABFunction_g4);
-    if (!A380PrimComputerFg_DWork.Delay_DSTATE_c.longitudinal_modes.alt_acq_active) {
+    // Port change: passing the waypoint of a constraint that is still being captured (ALT CST*) moves the capture target
+    // by itself. With CLB or DES armed that resumes them, as it does from ALT CST; only the FCU's altitude reverts to V/S.
+    if ((!A380PrimComputerFg_DWork.Delay_DSTATE_c.longitudinal_modes.alt_acq_active) ||
+        (A380PrimComputerFg_DWork.Delay_DSTATE_c.armed_modes.clb_armed &&
+         (A380PrimComputerFg_U.in.data.adcn_inputs.fms.next_alt_cstr_ft != A380PrimComputerFg_DWork.DelayInput1_DSTATE)) ||
+        (A380PrimComputerFg_DWork.Delay_DSTATE_c.armed_modes.des_armed &&
+         (A380PrimComputerFg_U.in.data.adcn_inputs.fms.next_alt_cstr_ft != A380PrimComputerFg_DWork.DelayInput1_DSTATE_j)))
+    {
       A380PrimComputerFg_B.u_ly = absAdvRateToMaintain;
     }
 

@@ -2369,7 +2369,8 @@ mod tests {
                 _ if inputs.vertical_mode != 23 => 0.,
                 1 if core.phase.phase() == FlightPhase::Approach => -2100.,
                 1 => -1400.,
-                2 | 3 => speed + 5. * (asked("A32NX_FG_TARGET_ALTITUDE") - altitude),
+                // About what the autopilot does: 39 ft above the path it flew 600 ft/min more than the path (KMIA to KDEN).
+                2 | 3 => speed + 15. * (asked("A32NX_FG_TARGET_ALTITUDE") - altitude),
                 4 => inputs.ground_speed_kt * 101.27 * speed.to_radians().tan(),
                 _ => speed,
             };
@@ -2431,7 +2432,7 @@ mod tests {
             }
         });
         assert!(slowing > 10, "{slowing}");
-        assert!((-1100. ..-500.).contains(&steepest), "{steepest:.0} ft/min");
+        assert!((-1200. ..-500.).contains(&steepest), "{steepest:.0} ft/min");
     }
 
     /// 1,000 ft selected, below both limits: 2,800 ft holds to EMBAY and 2,000 ft to HOWYA.

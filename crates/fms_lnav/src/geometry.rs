@@ -1657,29 +1657,16 @@ impl Geometry {
                 }
             }
             Guidable::Transition(t) => {
-                let (p, n) = self.ends[t];
-                let prev_dtg = self.leg_distance_to_go(p, ppos).unwrap_or(f64::INFINITY);
-                let prev_outbound = self.end_course(p).unwrap_or(0.);
-                let next_inbound = self.inbound_course(n).unwrap_or(0.);
-                match self.trans[t].as_mut() {
-                    Some(Transition::PathCapture(pc)) => pc_abeam(pc, prev_dtg),
-                    Some(Transition::CourseCapture(c)) => !c.is_null && c.computed_turn != TurnDirection::Either && !c.forced_turn_complete && prev_dtg <= 0.,
-                    Some(Transition::FixedRadius(f)) => {
-                        if let Some(pc) = &f.revert {
-                            return pc_abeam(pc, prev_dtg);
-                        }
-                        let [inb, outb] = f.turning_points;
-                        let in_h = diff_angle(prev_outbound, bearing_to(inb, ppos)).abs();
-                        let out_h = diff_angle(next_inbound, bearing_to(outb, ppos)).abs();
-                        in_h <= 90. && out_h >= 90.
-                    }
-                    Some(Transition::DirectToFix(d)) => d.is_abeam(ppos),
-                    Some(Transition::DmeArc(d)) => d.is_abeam(ppos, prev_outbound, next_inbound),
-                    Some(Transition::HoldEntry(e)) => e.is_abeam(prev_dtg),
-                    None => false,
-                }
+                let flight = self.transition_abeam_inputs(t, ppos);
+                self.trans[t].as_mut().is_some_and(|t| transition_abeam(t, flight, ppos))
             }
         }
+    }
+
+    /// The previous leg's distance to go and outbound course, and the next leg's inbound course.
+    fn transition_abeam_inputs(&self, t: usize, ppos: Coord) -> (f64, f64, f64) {
+        let (p, n) = self.ends[t];
+        (self.leg_distance_to_go(p, ppos).unwrap_or(f64::INFINITY), self.end_course(p).unwrap_or(0.), self.inbound_course(n).unwrap_or(0.))
     }
 
     pub fn freeze_transition(&mut self, t: usize) {
@@ -1938,6 +1925,36 @@ impl Geometry {
         self.leg_distance_to_go(active, ppos)
     }
 
+    /// FBW `Geometry.completeLegAlongTrackPathDistanceToGo`: along the leg and its turns, with half of each fly-by turn
+    /// belonging to either leg. The leg's own distance ends where its fly-by turn starts.
+    pub fn complete_leg_distance_to_go(&self, i: usize, ppos: Coord) -> Option<f64> {
+        let [_, length, outbound_length] = self.leg_lengths(i);
+        let flying = |t: usize| {
+            let transition = self.trans[t].as_ref().filter(|t| !t.is_null());
+            transition.is_some_and(|tr| transition_abeam(&mut tr.clone(), self.transition_abeam_inputs(t, ppos), ppos))
+        };
+        if let Some(t) = self.out_slot(i).filter(|&t| flying(t)) {
+            if let Some(d) = self.transition_distance_to_go(t, ppos) {
+                return Some(d - self.trans[t].as_ref().map_or(0., |t| t.distance()) / 2.);
+            }
+        }
+        if i > 0 && flying(i - 1) {
+            if let Some(d) = self.transition_distance_to_go(i - 1, ppos) {
+                return Some(d + length + outbound_length);
+            }
+        }
+        self.leg_distance_to_go(i, ppos).map(|d| d + outbound_length)
+    }
+
+    /// `None` for path captures: they rejoin the leg, whose own distance is the better measure there.
+    fn transition_distance_to_go(&self, t: usize, ppos: Coord) -> Option<f64> {
+        match self.trans[t].as_ref()? {
+            Transition::PathCapture(_) => None,
+            Transition::FixedRadius(f) if f.is_reverted() => None,
+            _ => self.guidable_dtg(Guidable::Transition(t), ppos),
+        }
+    }
+
     pub fn should_sequence_leg(&mut self, active: usize, ppos: Coord) -> bool {
         if self.legs.get(active).and_then(|l| l.as_ref()).is_none() {
             return false;
@@ -1959,6 +1976,26 @@ impl Geometry {
 
     pub fn leg_kind(&self, i: usize) -> Option<LegKind> {
         self.spec(i).map(|s| s.kind())
+    }
+}
+
+/// Reads and moves the transition's own state (path captures and holds remember that they were reached).
+fn transition_abeam(t: &mut Transition, (prev_dtg, prev_outbound, next_inbound): (f64, f64, f64), ppos: Coord) -> bool {
+    match t {
+        Transition::PathCapture(pc) => pc_abeam(pc, prev_dtg),
+        Transition::CourseCapture(c) => !c.is_null && c.computed_turn != TurnDirection::Either && !c.forced_turn_complete && prev_dtg <= 0.,
+        Transition::FixedRadius(f) => {
+            if let Some(pc) = &f.revert {
+                return pc_abeam(pc, prev_dtg);
+            }
+            let [inb, outb] = f.turning_points;
+            let in_h = diff_angle(prev_outbound, bearing_to(inb, ppos)).abs();
+            let out_h = diff_angle(next_inbound, bearing_to(outb, ppos)).abs();
+            in_h <= 90. && out_h >= 90.
+        }
+        Transition::DirectToFix(d) => d.is_abeam(ppos),
+        Transition::DmeArc(d) => d.is_abeam(ppos, prev_outbound, next_inbound),
+        Transition::HoldEntry(e) => e.is_abeam(prev_dtg),
     }
 }
 

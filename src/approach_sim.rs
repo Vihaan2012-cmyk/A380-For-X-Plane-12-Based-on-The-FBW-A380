@@ -355,6 +355,49 @@ fn climb_and_descent_level_at_a_constraint_shown_on_the_pfd_and_resume_after_it(
     }
 }
 
+/// KMIA to KDEN, 27 December 2026: passing the waypoint while its altitude was still being captured dropped DES to V/S.
+/// Turning the FCU's altitude in a capture still does that.
+#[test]
+fn passing_a_constraint_during_its_capture_resumes_climb_or_descent() {
+    for (phase, managed, selected, constraint, next) in [(2., 22., 35_000., 3_300., 5_000.), (4., 23., 500., 1_900., 1_000.), (4., 23., 500., 1_900., 0.)] {
+        let mut f = Level::holding(250., 250., CLEAN);
+        for (name, value) in [("A32NX_FMGC_FLIGHT_PHASE", phase), ("A32NX_FM_VERTICAL_PROFILE_AVAIL", 1.), ("A32NX_FM_LATERAL_FLIGHTPLAN_AVAIL", 1.), ("A32NX_FM1_NAV_CAPTURE_CONDITION", 1.), ("A32NX_FG_ALTITUDE_CONSTRAINT", constraint), ("A32NX_FG_REQUESTED_VERTICAL_MODE", 5.), ("A32NX_FG_TARGET_VERTICAL_SPEED", -1000.)] {
+            f.rig.vars.set(name, value);
+        }
+        let mode = |f: &mut Level| f.rig.vars.value("A32NX_FMA_VERTICAL_MODE");
+        f.step(&[Event::FcuHdgPush, Event::FcuAltSet(selected)]);
+        f.run(3., false);
+        f.step(&[Event::FcuAltPush]);
+        for _ in 0..(120. / DT) as usize {
+            if mode(&mut f) == 21. {
+                break;
+            }
+            f.step(&[]);
+        }
+        assert_eq!(mode(&mut f), 21., "ALT CST*");
+        f.run(1., false);
+        f.rig.vars.set("A32NX_FG_ALTITUDE_CONSTRAINT", next);
+        for _ in 0..(10. / DT) as usize {
+            f.step(&[]);
+            assert_ne!(mode(&mut f), 14., "V/S");
+        }
+        assert_eq!(mode(&mut f), managed, "on by itself from {constraint} to {next}");
+    }
+    let mut f = Level::holding(250., 250., CLEAN);
+    f.step(&[Event::FcuAltSet(3_500.)]);
+    f.step(&[Event::FcuAltPull]);
+    for _ in 0..(120. / DT) as usize {
+        if f.rig.vars.value("A32NX_FMA_VERTICAL_MODE") == 11. {
+            break;
+        }
+        f.step(&[]);
+    }
+    assert_eq!(f.rig.vars.value("A32NX_FMA_VERTICAL_MODE"), 11., "ALT*");
+    f.step(&[Event::FcuAltSet(10_000.)]);
+    f.run(1., false);
+    assert_eq!(f.rig.vars.value("A32NX_FMA_VERTICAL_MODE"), 14., "V/S");
+}
+
 #[test]
 fn the_autothrust_is_steady_clean() {
     for ias_kt in [250., 320.] {
