@@ -2516,7 +2516,7 @@ impl Plugin {
         // `correctness.before_systems` hands the active failure set to the
         // systems tick below.
         self.breakers.pre_systems(&mut self.vars, &mut self.circuits);
-        self.sensors.update_inputs(&mut self.vars, xplm, self.time);
+        self.sensors.update_inputs(&mut self.vars, xplm, self.fbw_extras.runways(), self.time);
         // hyperrealism.md physics workstream 4: before the systems tick,
         // which reads its ADIRS_SENSED_* outputs in place of raw X-Plane
         // truth (docs/physics/adirs.md; patches/fbw-rust/navigation-sensors.patch).

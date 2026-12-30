@@ -163,6 +163,27 @@ impl Runway {
         })
     }
 
+    /// The beam a localizer at (`lat`, `lon`) on true course `course_deg` sends when it stands on this runway's extended
+    /// centreline: its place on that line and the line's true course there. `None` when it serves another runway
+    /// (more than 30 m beside the line, before the far threshold or over 1.5 km past it) or is an offset one (over 1 degree).
+    pub fn centred_beam(&self, lat: f64, lon: f64, course_deg: f64) -> Option<(f64, f64, f64)> {
+        let m = 111_319.49;
+        let k = self.ends[0].0.to_radians().cos();
+        (0..2).find_map(|i| {
+            let (from, to) = (self.ends[i], self.ends[1 - i]);
+            let (x, y) = ((to.1 - from.1) * m * k, (to.0 - from.0) * m);
+            let (px, py) = ((lon - from.1) * m * k, (lat - from.0) * m);
+            let length = x.hypot(y);
+            let (along, right) = ((px * x + py * y) / length, (px * y - py * x) / length);
+            if length < 1. || right.abs() > 30. || !(0. ..1_500.).contains(&(along - length)) {
+                return None;
+            }
+            let (la, lo) = (from.0 + y / length * along / m, from.1 + x / length * along / (m * k));
+            let course = (crate::sensors::course_deviation_deg(from.0, from.1, la, lo, 0.)).rem_euclid(360.);
+            ((course - course_deg + 180.).rem_euclid(360.) - 180.).abs().le(&1.).then_some((la, lo, course))
+        })
+    }
+
     /// Whether a point is on the paved rectangle between the thresholds
     /// (apt.dat row 100's end coordinates, which include displaced
     /// thresholds but not blast pads).
@@ -217,6 +238,13 @@ impl Runways {
         let (la, lo) = (lat.floor() as i32, lon.floor() as i32);
         let near = (-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (la + dy, lo + dx)));
         near.filter_map(|cell| self.cells.get(&cell)).flatten().filter_map(|r| r.alignment(lat, lon, heading_true_deg)).last()
+    }
+
+    /// [`Runway::centred_beam`] for the runway a localizer serves; the last one read wins, as in [`Self::alignment`].
+    pub fn centred_beam(&self, lat: f64, lon: f64, course_deg: f64) -> Option<(f64, f64, f64)> {
+        let (la, lo) = (lat.floor() as i32, lon.floor() as i32);
+        let near = (-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (la + dy, lo + dx)));
+        near.filter_map(|cell| self.cells.get(&cell)).flatten().filter_map(|r| r.centred_beam(lat, lon, course_deg)).last()
     }
 
     pub fn on_any(&self, lat: f64, lon: f64) -> bool {
@@ -485,6 +513,38 @@ mod tests {
         assert!((b.offset_ft + 16.4).abs() < 0.1 && (b.past_threshold_ft - 656.2).abs() < 0.5, "{b:?}");
         assert_eq!(at(600., 0., 0.), None);
         assert_eq!(at(600., 200., 90.), None);
+    }
+
+    /// KEWR 04L on 27 December 2026: the localizer read zero 13 ft right of the centreline.
+    #[test]
+    fn a_localizer_beside_the_centreline_is_moved_onto_it() {
+        use crate::sensors::course_deviation_deg;
+        let (m, antenna) = (111_319.49, (40.705053, -74.160587));
+        let k = f64::cos(40.69f64.to_radians());
+        // The runway's far end 300 m before the antenna and 4 m left of its beam, the near end 3,350 m further back.
+        let (sin, cos) = 25.74f64.to_radians().sin_cos();
+        let at = |back_m: f64, right_m: f64| (antenna.0 + (-back_m * cos - right_m * sin) / m, antenna.1 + (-back_m * sin + right_m * cos) / (m * k));
+        let (near, far) = (at(3_650., -4.), at(300., -4.));
+        let line = |ends: [(f64, f64); 2]| format!("100 45.7 1 0 0.25 1 3 0 04L {:.8} {:.8} 0.0 0.0 3 7 0 1 22R {:.8} {:.8} 0.0 0.0 3 11 0 1", ends[0].0, ends[0].1, ends[1].0, ends[1].1);
+        let mut all = Runways::default();
+        all.add(parse_runway(&line([near, far])).unwrap());
+        // The parallel runway, 290 m to the right.
+        all.add(parse_runway(&line([at(3_650., 290.), at(300., 290.)])).unwrap());
+        let (lat, lon, course) = all.centred_beam(antenna.0, antenna.1, 25.74).unwrap();
+        let mut worst = [0f64; 2];
+        for back_m in [500., 1_500., 2_500., 3_650.] {
+            let p = at(back_m, -4.);
+            for (w, d) in worst.iter_mut().zip([course_deviation_deg(p.0, p.1, antenna.0, antenna.1, 25.74), course_deviation_deg(p.0, p.1, lat, lon, course)]) {
+                *w = w.max((d.to_radians().sin() * back_m / 0.3048).abs());
+            }
+        }
+        println!("off the centreline by {:.1} ft before, {:.1} ft after", worst[0], worst[1]);
+        assert!(worst[0] > 12. && worst[1] < 1., "{worst:?}");
+        // An offset localizer, the back of the runway and one 60 m aside keep their own beams.
+        assert!(all.centred_beam(antenna.0, antenna.1, 28.).is_none());
+        assert!(all.centred_beam(antenna.0, antenna.1, 205.74).is_none());
+        let aside = at(0., 60.);
+        assert!(all.centred_beam(aside.0, aside.1, 25.74).is_none());
     }
 
     #[test]

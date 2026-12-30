@@ -42,6 +42,7 @@
 //! | NAV ...:3 (the PRIMs' ILS) | cockpit2/radios/.../nav_*[2] | see [`Ils`] |
 //! | AMBIENT IN CLOUD (ICE-001) | weather/aircraft/cloud_base_msl_m[0..3], cloud_tops_msl_m, cloud_coverage_percent, flightmodel/position/elevation | see [`is_in_cloud`] |
 
+use crate::extra_backend_fbw::Runways;
 use std::ffi::{c_char, c_int, c_void, CString};
 
 use systems::simulation::{SimulatorReaderWriter, VariableIdentifier, VariableRegistry};
@@ -405,6 +406,8 @@ struct Ils {
     /// Every localizer antenna on the frequency: (lat, lon, true course).
     loc_sites: Option<(c_int, Vec<(f64, f64, f64)>)>,
     geometric_loc_noted: Option<(c_int, i64)>,
+    /// The serving localizer and its beam on the runway's own centreline, once the runways are read.
+    centred: Option<((f64, f64, f64), (f64, f64, f64))>,
     /// The frequency whose glide slope was last taken from the nav database, logged once.
     own_gs_noted: Option<c_int>,
     borrowed_gs_noted: Option<c_int>,
@@ -477,6 +480,7 @@ impl Ils {
             looked_up: None,
             loc_sites: None,
             geometric_loc_noted: None,
+            centred: None,
             own_gs_noted: None,
             borrowed_gs_noted: None,
             nav3_gs_seen: None,
@@ -490,7 +494,7 @@ impl Ils {
         }
     }
 
-    fn update(&mut self, vars: &mut Vars, xplm: &Xplm, psi: f64, mag_psi: f64, longitude: f64, time: f64) {
+    fn update(&mut self, vars: &mut Vars, xplm: &Xplm, runways: Option<&Runways>, psi: f64, mag_psi: f64, longitude: f64, time: f64) {
         let n = ILS_RECEIVER + 1;
         let ints = |d: Option<DataRef>| {
             let mut v = [0 as c_int; ILS_RECEIVER + 1];
@@ -563,6 +567,10 @@ impl Ils {
         // law takes the deviation as a true angle; with the antenna known it is measured from it, as MSFS does.
         let landing = landing_direction_deg(vars.read(&self.ls_course_id), magnetic_minus_true(psi, mag_psi), psi);
         let serving = if loc_valid { serving_localizer(lat, longitude, landing, self.localizers(freq)) } else { None };
+        let serving = serving.map(|(site, _)| {
+            let (la, lo, course) = self.centred_beam(site, runways);
+            ((la, lo, course), course_deviation_deg(lat, longitude, la, lo, course))
+        });
         let geometric_loc = serving.map(|(_, d)| d);
         let hdef_dots = floats(self.hdef)[ILS_RECEIVER] as f64;
         let loc_deg = geometric_loc.unwrap_or(hdef_dots * LOC_DEG_PER_DOT);
@@ -693,6 +701,20 @@ impl Ils {
             lon,
             elevation_m,
         })
+    }
+
+    /// `site`'s beam moved onto the centreline of the runway it serves, where the scenery has one. The nav database's
+    /// antenna can stand beside the painted centreline: KEWR 04L's by 13 ft, all of which the autoland flew.
+    fn centred_beam(&mut self, site: (f64, f64, f64), runways: Option<&Runways>) -> (f64, f64, f64) {
+        if let Some((_, beam)) = self.centred.filter(|(s, _)| *s == site) {
+            return beam;
+        }
+        let Some(runways) = runways else { return site };
+        let beam = runways.centred_beam(site.0, site.1, site.2).unwrap_or(site);
+        self.centred = Some((site, beam));
+        let moved_ft = crate::false_glideslope::distance_m(site.0, site.1, beam.0, beam.1) / 0.3048;
+        crate::log(&format!("ils: localizer beam moved {moved_ft:.1} ft onto the runway's centreline, course {:.3} to {:.3} true", site.2, beam.2));
+        beam
     }
 
     /// Every localizer antenna on `freq` (lat, lon, true course), read once per frequency by walking
@@ -970,7 +992,7 @@ impl Sensors {
     }
 
     /// Before the PRIMs and the systems.
-    pub fn update_inputs(&mut self, vars: &mut Vars, xplm: &Xplm, time: f64) {
+    pub fn update_inputs(&mut self, vars: &mut Vars, xplm: &Xplm, runways: Option<&Runways>, time: f64) {
         let floats = |d: Option<DataRef>| {
             d.map(|d| {
                 let mut v = [0f32; 5];
@@ -1119,7 +1141,7 @@ impl Sensors {
             vars.write_from_xplane(&self.pushback, pushback_state(xplm.get_i(d) != 0 || better_pushback));
         }
         if let (Some(psi), Some(mag)) = (psi, mag_psi) {
-            self.ils.update(vars, xplm, psi, mag, longitude.unwrap_or(0.), time);
+            self.ils.update(vars, xplm, runways, psi, mag, longitude.unwrap_or(0.), time);
         }
 
         // A-SKID switch: copy the cockpit's own current position through
