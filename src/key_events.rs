@@ -324,6 +324,7 @@ pub fn apply<V: VariableRegistry + SimulatorReaderWriter, X: XplaneIo>(vars: &mu
         "SIM_RATE_INCR" | "SIM_RATE_DECR" => {
             let now = xplane.get(SIM_SPEED, None).unwrap_or(1.).max(1.);
             let next = if name.ends_with("INCR") { now * 2. } else { (now / 2.).max(1.) };
+            crate::extra_backend_fbw::RATE_KEY.set(true);
             xplane.set(SIM_SPEED, None, next);
         }
         "TOGGLE_JETWAY" => {

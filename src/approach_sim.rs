@@ -102,6 +102,11 @@ struct Level {
     ra_age_s: f64,
     /// The runway, once the landing is simulated past touchdown.
     ground: Option<Ground>,
+    /// Flight steps per plugin frame, as under time acceleration, and those since the last frame.
+    steps_a_frame: u32,
+    steps: u32,
+    /// X-Plane's ground speed multiplier (Alt-T): the aircraft moves this many times its own velocity.
+    ground_speed: f64,
 }
 
 impl Level {
@@ -128,7 +133,7 @@ impl Level {
             rig.vars.word(&format!("A32NX_SFCC_{n}_SLAT_FLAP_SYSTEM_STATUS_WORD"), if a.flaps_full { (1u32 << 20) as f32 } else { 0. });
         }
         rig.vars.word("A32NX_FQMS_GROSS_WEIGHT", a.mass_kg as f32);
-        let mut f = Self { rig, engine, out, a, v, gamma: 0., theta: alpha_deg.to_radians(), q: 0., alt_m: ALTITUDE_FT * 0.3048, elev: 0., ths: 4., cm0: 0., nz: 1., nx: alpha_deg.to_radians().sin(), q_dot: 0., trim_thrust_n, headwind: 0., gust_up: 0., noise: 7, tailwind: 0., terrain: &[], to_go_m: None, gs_range_m: f64::INFINITY, ground_lift: 0., ground_cm: 0., ra_ft: ALTITUDE_FT as f32, ra_age_s: 0., ground: None };
+        let mut f = Self { rig, engine, out, a, v, gamma: 0., theta: alpha_deg.to_radians(), q: 0., alt_m: ALTITUDE_FT * 0.3048, elev: 0., ths: 4., cm0: 0., nz: 1., nx: alpha_deg.to_radians().sin(), q_dot: 0., trim_thrust_n, headwind: 0., gust_up: 0., noise: 7, tailwind: 0., terrain: &[], to_go_m: None, gs_range_m: f64::INFINITY, ground_lift: 0., ground_cm: 0., ra_ft: ALTITUDE_FT as f32, ra_age_s: 0., ground: None, steps_a_frame: 1, steps: 0, ground_speed: 1. };
         f.cm0 = -f.moment(f.theta, 0.);
         f.rig.vars.set("A32NX_HYD_FINAL_THS_DEFLECTION", f.ths);
         // The computers settle on the trimmed aircraft before it is let go.
@@ -182,7 +187,7 @@ impl Level {
         self.q += self.q_dot * DT;
         self.theta += self.q * DT;
         self.gamma += gamma_dot * DT;
-        self.alt_m += self.v * self.gamma.sin() * DT;
+        self.alt_m += self.ground_speed * self.v * self.gamma.sin() * DT;
         if let Some(d) = &mut self.to_go_m {
             *d -= self.v * DT;
         }
@@ -228,13 +233,14 @@ impl Level {
             for (name, value) in [("COMPUTED_AIRSPEED", ias), ("TRUE_AIRSPEED", tas), ("ALTITUDE", alt_ft), ("BARO_CORRECTED_ALTITUDE_1", alt_ft), ("BARO_CORRECTED_ALTITUDE_2", alt_ft), ("ANGLE_OF_ATTACK", ad as f32), ("MACH", mach)] {
                 vars.word(&format!("A32NX_ADIRS_ADR_{n}_{name}"), value);
             }
-            let vs = (self.v * self.gamma.sin() * 196.85) as f32;
+            let vs = (self.ground_speed * self.v * self.gamma.sin() * 196.85) as f32;
             vars.word(&format!("A32NX_ADIRS_ADR_{n}_BAROMETRIC_VERTICAL_SPEED"), vs);
             for (name, value) in [("GROUND_SPEED", (self.v / KT) as f32), ("PITCH", self.theta.to_degrees() as f32), ("VERTICAL_SPEED", vs), ("FLIGHT_PATH_ANGLE", self.gamma.to_degrees() as f32), ("BODY_NORMAL_ACC", (self.nz * ad.to_radians().cos()) as f32), ("BODY_LONGITUDINAL_ACC", self.nx as f32), ("BODY_PITCH_RATE", q_deg as f32), ("PITCH_ATT_RATE", q_deg as f32)] {
                 vars.word(&format!("A32NX_ADIRS_IR_{n}_{name}"), value);
             }
             vars.word(&format!("A32NX_RA_{n}_RADIO_ALTITUDE"), ra_ft);
         }
+        self.rig.dt = DT * self.steps_a_frame as f64;
         self.rig.readings.nz_g = self.nz;
         self.rig.readings.h_ind_ft = alt_ft as f64;
         self.rig.readings.h_radio_ft = height_ft as f64;
@@ -242,7 +248,11 @@ impl Level {
         self.rig.readings.body_rotation_acceleration_rad_s2 = (-self.q_dot, 0., 0.);
         self.rig.ias = ias as f64;
         self.rig.n1 = [self.out.n1_pct; 4];
-        self.rig.tick(events);
+        self.steps += 1;
+        if self.steps >= self.steps_a_frame || !events.is_empty() {
+            self.steps = 0;
+            self.rig.tick(events);
+        }
     }
 
     fn gaussian(&mut self) -> f64 {
@@ -956,6 +966,44 @@ fn the_autothrust_does_not_chase_the_wind_at_cruise() {
                 };
                 println!("cm_alpha {cm_alpha}: N1 {:.2} %, {:.2} kt, {:.0} ft", sd(&n1), sd(&speed), sd(&alt));
                 assert!(sd(&n1) < 2.4 && sd(&speed) < 1.2 && sd(&alt) < 20.);
+            });
+        }
+    });
+}
+
+/// Control-T gives the plugin one frame for several steps of flight, Alt-T moves the aircraft several times its own
+/// velocity. The cruise altitude holds in both, and a sped-up descent keeps its rate and stops at the FCU altitude.
+#[test]
+fn sped_up_time_holds_the_cruise_and_the_descent() {
+    std::thread::scope(|s| {
+        for (steps, ground_speed) in [(1, 1.), (2, 1.), (4, 1.), (1, 2.), (1, 4.), (1, 8.), (4, 2.), (4, 8.)] {
+            s.spawn(move || {
+                let mut f = Level::holding(300., 300., CLEAN);
+                (f.steps_a_frame, f.ground_speed) = (steps, ground_speed);
+                f.gamma += 0.003;
+                f.run(60., false);
+                let mut off = 0f64;
+                for _ in 0..60 {
+                    f.run(1., true);
+                    off = off.max((f.alt_m / 0.3048 - ALTITUDE_FT).abs());
+                }
+                println!("time {steps}x, ground speed {ground_speed}x: up to {off:.0} ft off in gusts");
+                assert!(off < 150., "{steps}x, {ground_speed}x: {off:.0} ft");
+                if ground_speed > 1. {
+                    return;
+                }
+                for (name, value) in [("A32NX_FMGC_FLIGHT_PHASE", 4.), ("A32NX_FM_VERTICAL_PROFILE_AVAIL", 1.), ("A32NX_FM_LATERAL_FLIGHTPLAN_AVAIL", 1.), ("A32NX_FM1_NAV_CAPTURE_CONDITION", 1.), ("A32NX_FG_REQUESTED_VERTICAL_MODE", 5.), ("A32NX_FG_TARGET_VERTICAL_SPEED", -1000.)] {
+                    f.rig.vars.set(name, value);
+                }
+                f.step(&[Event::FcuHdgPush, Event::FcuAltSet(1_000.)]);
+                f.run(3., false);
+                f.step(&[Event::FcuAltPush]);
+                f.run(20., false);
+                let vs = f.v * f.gamma.sin() * 196.85;
+                f.run(100., false);
+                let end = f.alt_m / 0.3048;
+                println!("time {steps}x: descends at {vs:.0} ft/min to {end:.0} ft");
+                assert!((vs + 1_000.).abs() < 100. && (end - 1_000.).abs() < 60., "{steps}x: {vs:.0} ft/min, {end:.0} ft");
             });
         }
     });

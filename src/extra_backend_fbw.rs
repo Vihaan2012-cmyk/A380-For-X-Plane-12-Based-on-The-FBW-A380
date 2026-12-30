@@ -49,6 +49,14 @@ const MAX_ACCEPTABLE_SAMPLE_TIME: f64 = 1. / 6.;
 const LOW_PERFORMANCE_TIMER_THRESHOLD: u32 = 3 * 6;
 
 const SIM_SPEED: &str = "sim/time/sim_speed";
+/// X-Plane's ground speed multiplier (Alt-T). It moves the aircraft that many times its own velocity, vertically too.
+const GROUND_SPEED: &str = "sim/time/ground_speed";
+/// The most at which the autopilot holds an altitude in simulation; at 16 it swings and misses one.
+const MAX_GROUND_SPEED: f64 = 8.;
+thread_local! {
+    /// FlyByWire's own rate event changed the sim speed, not X-Plane's Control-T.
+    pub static RATE_KEY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 const TRUE_HEADING: &str = "sim/flightmodel/position/psi";
 const LOCAL_VX: &str = "sim/flightmodel/position/local_vx";
 const LOCAL_VZ: &str = "sim/flightmodel/position/local_vz";
@@ -291,6 +299,8 @@ pub struct FlyByWireGlue {
     low_performance_timer: u32,
     target_rate: Option<f64>,
     last_rate: f64,
+    /// The rate that performance or attitude last forced, until time is normal again.
+    ceiling: f64,
 }
 
 struct Ids {
@@ -303,6 +313,8 @@ struct Ids {
     performance_warning: VariableIdentifier,
     min_rate: VariableIdentifier,
     max_rate: VariableIdentifier,
+    autopilots: [VariableIdentifier; 2],
+    vertical_mode: VariableIdentifier,
     on_any_runway: VariableIdentifier,
     automatic_brightness: VariableIdentifier,
     on_ground: VariableIdentifier,
@@ -340,6 +352,8 @@ impl FlyByWireGlue {
             performance_warning: g(vars, "PERFORMANCE_WARNING_ACTIVE"),
             min_rate: g(vars, "SIMULATION_RATE_LIMIT_MINIMUM"),
             max_rate: g(vars, "SIMULATION_RATE_LIMIT_MAXIMUM"),
+            autopilots: ["AUTOPILOT_1_ACTIVE", "AUTOPILOT_2_ACTIVE"].map(|n| g(vars, n)),
+            vertical_mode: g(vars, "FMA_VERTICAL_MODE"),
             on_any_runway: vars.get_unprefixed("ON ANY RUNWAY".to_string()),
             automatic_brightness: vars.get_unprefixed("GLASSCOCKPIT AUTOMATIC BRIGHTNESS".to_string()),
             on_ground: vars.get_unprefixed("SIM ON GROUND".to_string()),
@@ -373,7 +387,7 @@ impl FlyByWireGlue {
             }
             rx
         });
-        Self { ids, runways: None, loading, low_performance_timer: 0, target_rate: None, last_rate: 1. }
+        Self { ids, runways: None, loading, low_performance_timer: 0, target_rate: None, last_rate: 1., ceiling: f64::INFINITY }
     }
 
     /// Before the PRIMs: updateFlyByWire's outputs and the extras' inputs.
@@ -403,6 +417,22 @@ impl FlyByWireGlue {
 
         self.apply_reverser_thrust(vars, xplane, delta);
         self.performance_and_rate(vars, xplane, r, delta);
+        self.limit_ground_speed(vars, xplane);
+    }
+
+    /// Alt-T in a climb or descent closes on the selected altitude many times faster than the autopilot flies: on
+    /// 28 December 2026 it went through 2,000 ft into the ground at 16x. With an autopilot on it needs a held altitude.
+    fn limit_ground_speed<V: VariableRegistry + SimulatorReaderWriter, X: XplaneIo>(&self, vars: &mut V, xplane: &mut X) {
+        let Some(multiplier) = xplane.get(GROUND_SPEED, None).filter(|m| *m > 1.) else { return };
+        if self.ids.autopilots.iter().all(|id| vars.read(id) == 0.) {
+            return;
+        }
+        // ALT and ALT CST.
+        let level = [10., 20.].contains(&vars.read(&self.ids.vertical_mode));
+        if !level || multiplier > MAX_GROUND_SPEED {
+            crate::log(&format!("ground speed {multiplier}x -> 1x ({})", if level { "8x is the most the autopilot can hold" } else { "the autopilot is not holding an altitude" }));
+            xplane.set(GROUND_SPEED, None, 1.);
+        }
     }
 
     /// The MSFS object write `a380_systems_wasm/reversers.rs` makes each
@@ -455,13 +485,16 @@ impl FlyByWireGlue {
             crate::log(&format!("simulation rate {rate} -> {to} ({why})"));
             xplane.set(SIM_SPEED, None, to);
         };
-        // SIM_RATE_INCR (SimConnectInterface.cpp:3692-3708), with the
-        // theoretical frame rate at the previous rate.
+        // SIM_RATE_INCR (SimConnectInterface.cpp:3692-3708), with the frames per second of flight at twice the previous
+        // rate. FlyByWire's figure counts the rate twice and would refuse 4x below 48 fps.
         if rate > self.last_rate && self.last_rate >= 1. {
-            let theoretical_fps = (1. / (frame * self.last_rate).max(0.002)) / (self.last_rate * 2.);
-            if !(self.last_rate < max_rate && theoretical_fps >= 6.) {
-                set(xplane, self.last_rate, "limited by max sim rate or theoretical fps");
-                self.last_rate = self.last_rate.max(1.);
+            let theoretical_fps = 1. / (frame * self.last_rate * 2.).max(0.002);
+            if !(self.last_rate < max_rate && rate <= max_rate.min(self.ceiling) && theoretical_fps >= 6.) {
+                // Control-T only goes up and then round to 1x: put back to the last rate, it could never get there.
+                let to = if RATE_KEY.take() { self.last_rate } else { 1. };
+                set(xplane, to, "limited by max sim rate or theoretical fps");
+                self.last_rate = to;
+                self.target_rate = None;
                 return;
             }
         }
@@ -471,6 +504,7 @@ impl FlyByWireGlue {
             return;
         }
         self.last_rate = rate;
+        RATE_KEY.set(false);
 
         // handleSimulationRate (cpp:1077-1128).
         if let Some(target) = self.target_rate {
@@ -480,6 +514,7 @@ impl FlyByWireGlue {
         }
         self.target_rate = None;
         if rate <= 1. {
+            self.ceiling = f64::INFINITY;
             return;
         }
         let halved = (rate / 2.).max(1.).floor();
@@ -492,6 +527,7 @@ impl FlyByWireGlue {
         let msfs_theta = -r.theta_deg;
         if warning || r.phi_deg.abs() > 33. || msfs_theta < -20. || msfs_theta > 10. {
             self.target_rate = Some(halved);
+            self.ceiling = halved;
             self.low_performance_timer = 0;
             set(xplane, halved, "performance issues or abnormal situation");
         }
@@ -640,12 +676,53 @@ mod tests {
         assert_eq!(xp.values[SIM_SPEED], 2.);
         // 2x -> 4x at 5 fps: refused.
         xp.values.insert(SIM_SPEED.into(), 4.);
+        RATE_KEY.set(true);
         g.update(&mut vars, &mut xp, &r, 0.2);
         assert_eq!(xp.values[SIM_SPEED], 2.);
         // Bank beyond 33 degrees at 2x: halved.
         let steep = Readings { phi_deg: 40., ..Default::default() };
         g.update(&mut vars, &mut xp, &steep, 0.02);
         assert_eq!(xp.values[SIM_SPEED], 1.);
+    }
+
+    /// 28 December 2026: 2x, 4x refused, 2x, 4x refused, until the simulator was paused.
+    #[test]
+    fn control_t_always_comes_round_to_normal_time() {
+        for (frame, rates) in [(0.018, [2., 4., 1., 2., 4., 1.]), (0.03, [2., 4., 1., 2., 4., 1.]), (0.07, [2., 1., 2., 1., 2., 1.]), (0.1, [1.; 6])] {
+            let mut vars = TestVars::default();
+            let mut xp = FakeXplane::default();
+            let mut g = FlyByWireGlue::new(&mut vars, false);
+            xp.values.insert(SIM_SPEED.into(), 1.);
+            let mut run = |xp: &mut FakeXplane| {
+                for _ in 0..60 {
+                    let delta = (frame * xp.values[SIM_SPEED]).min(0.2);
+                    g.update(&mut vars, xp, &Readings::default(), delta);
+                }
+                xp.values[SIM_SPEED]
+            };
+            run(&mut xp);
+            let seen = rates.map(|_| {
+                let next = if xp.values[SIM_SPEED] >= 16. { 1. } else { xp.values[SIM_SPEED] * 2. };
+                xp.values.insert(SIM_SPEED.into(), next);
+                run(&mut xp)
+            });
+            assert_eq!(seen, rates, "{frame} s a frame");
+        }
+    }
+
+    #[test]
+    fn the_ground_speed_multiplier_needs_a_held_altitude() {
+        let mut vars = TestVars::default();
+        let mut xp = FakeXplane::default();
+        let mut g = FlyByWireGlue::new(&mut vars, false);
+        xp.values.insert(SIM_SPEED.into(), 1.);
+        for (autopilot, mode, set, kept) in [(1., 10., 8., 8.), (1., 10., 16., 1.), (1., 20., 4., 4.), (1., 23., 2., 1.), (1., 11., 8., 1.), (0., 0., 16., 16.)] {
+            vars.set("A32NX_AUTOPILOT_1_ACTIVE", autopilot);
+            vars.set("A32NX_FMA_VERTICAL_MODE", mode);
+            xp.values.insert(GROUND_SPEED.into(), set);
+            g.update(&mut vars, &mut xp, &Readings::default(), 0.02);
+            assert_eq!(xp.values[GROUND_SPEED], kept, "mode {mode} at {set}x");
+        }
     }
 
     #[test]

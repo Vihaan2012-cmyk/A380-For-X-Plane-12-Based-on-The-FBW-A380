@@ -80,6 +80,8 @@ struct Frame {
     position: [f64; 2],
     paused: bool,
     sim_rate: f64,
+    /// Alt-T.
+    multiplier: f64,
     gpws: bool,
     /// Magnetic heading, and the runway underneath or just ahead.
     magnetic_heading: f64,
@@ -246,8 +248,9 @@ impl Recorder {
         if last.gpws != f.gpws {
             out.push(format!("gpws: warning {} at {:.0} ft above ground, VS {:.0}, gear {:.0}, flaps {:.0}", on_off(f.gpws), f.height_ft, f.vs, f.gear_handle, f.flaps));
         }
-        if last.paused != f.paused || last.sim_rate != f.sim_rate {
-            out.push(format!("sim: {}, rate {:.0}x", if f.paused { "paused" } else { "running" }, f.sim_rate));
+        if last.paused != f.paused || last.sim_rate != f.sim_rate || last.multiplier != f.multiplier {
+            let multiplied = if f.multiplier > 1. { format!(", ground speed {:.0}x", f.multiplier) } else { String::new() };
+            out.push(format!("sim: {}, rate {:.0}x{multiplied}", if f.paused { "paused" } else { "running" }, f.sim_rate));
         }
         let tenth = |v: f64| (v * 10.).round() / 10.;
         let fcu = [
@@ -414,6 +417,7 @@ struct Refs {
     frequency: Option<DataRef>,
     paused: Option<DataRef>,
     sim_rate: Option<DataRef>,
+    multiplier: Option<DataRef>,
 }
 
 impl Refs {
@@ -427,6 +431,7 @@ impl Refs {
             frequency: xplm.find("sim/cockpit2/radios/actuators/nav_frequency_hz"),
             paused: xplm.find("sim/time/paused"),
             sim_rate: xplm.find("sim/time/sim_speed"),
+            multiplier: xplm.find("sim/time/ground_speed"),
         }
     }
 
@@ -471,6 +476,7 @@ impl Refs {
         }
         f.paused = self.paused.is_some_and(|d| xplm.get_i(d) != 0);
         f.sim_rate = self.sim_rate.map_or(1., |d| f64::from(xplm.get_i(d)));
+        f.multiplier = self.multiplier.map_or(1., |d| f64::from(xplm.get_i(d)));
         (f, x[14])
     }
 }

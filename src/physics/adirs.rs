@@ -421,6 +421,8 @@ pub struct TrueState {
     /// transport rate the gyros sense.
     pub v_north_ms: f64,
     pub v_east_ms: f64,
+    /// m/s, how fast the aircraft's altitude falls: its own vertical speed times X-Plane's ground speed multiplier, which moves it vertically too.
+    pub v_down_ms: f64,
     /// Whether at least one engine is running (X-Plane's own per-engine
     /// `ENGN_running`), for the probe-heat AUTO logic (see `update_adr`).
     pub any_engine_running: bool,
@@ -434,6 +436,7 @@ pub struct TrueState {
     /// replace it.
     pub lwc_gm3: f64,
     /// X-Plane's time or ground-speed acceleration is on: the aircraft moves faster than its own velocity says.
+    /// Still set for the one frame after it, so the IR does not keep a multiplied vertical speed.
     pub time_compressed: bool,
 }
 
@@ -1126,7 +1129,8 @@ impl Adiru {
                 self.alt_m = t.alt_m;
                 self.v_north = t.v_north_ms;
                 self.v_east = t.v_east_ms;
-                self.v_down = 0.0;
+                // At 0 the autopilot steered for a climb or descent it never saw.
+                self.v_down = if t.time_compressed { t.v_down_ms } else { 0.0 };
             }
             // The vertical channel is always baro-aided: free-inertial
             // altitude is exponentially unstable (gravity falls with height).
@@ -1907,6 +1911,7 @@ struct TrueStateSource {
     local_vz: Option<crate::xp::DataRef>,
     sim_speed: Option<crate::xp::DataRef>,
     ground_speed_mult: Option<crate::xp::DataRef>,
+    was_compressed: bool,
     last_local_v: Option<[f64; 3]>,
     accel_local_ms2: [f64; 3],
     /// The last position fix (lat/lon/alt, and north/east velocity) that
@@ -1954,6 +1959,7 @@ impl TrueStateSource {
             local_vz: xplm.find("sim/flightmodel/position/local_vz"),
             sim_speed: xplm.find("sim/time/sim_speed"),
             ground_speed_mult: xplm.find("sim/time/ground_speed"),
+            was_compressed: false,
             last_local_v: None,
             accel_local_ms2: [0.; 3],
             p: xplm.find("sim/flightmodel/position/P"),
@@ -2023,6 +2029,9 @@ impl TrueStateSource {
         // (e.g. a placement-teleport velocity spike propagating into
         // `om_in_n`'s body-rate term below), never to shape real flight
         // data.
+        let multiplier = self.ground_speed_mult.map_or(1, |d| xplm.get_i(d)).max(1);
+        let compressed = multiplier > 1 || self.sim_speed.is_some_and(|d| xplm.get_i(d) > 1);
+        let was_compressed = std::mem::replace(&mut self.was_compressed, compressed);
         let v_north_raw_ms = -f(self.local_vz);
         let v_east_raw_ms = f(self.local_vx);
         let v_plausible = placed
@@ -2081,13 +2090,14 @@ impl TrueStateSource {
             placed,
             v_north_ms,
             v_east_ms,
+            v_down_ms: if v_plausible && v_local[1].is_finite() { -v_local[1] * multiplier as f64 } else { 0. },
             any_engine_running: self.engine_running.is_some_and(|dr| {
                 let mut running = [0i32; 4];
                 xplm.get_vi(dr, &mut running);
                 running.iter().any(|&r| r != 0)
             }),
             lwc_gm3: f(self.precip_on_aircraft_ratio) * REFERENCE_LWC_GM3,
-            time_compressed: [self.sim_speed, self.ground_speed_mult].iter().any(|d| d.is_some_and(|d| xplm.get_i(d) > 1)),
+            time_compressed: compressed || was_compressed,
         }
     }
 }
@@ -2238,6 +2248,7 @@ mod tests {
             placed: true,
             v_north_ms: 0.,
             v_east_ms: 0.,
+            v_down_ms: 0.,
             any_engine_running: false,
             lwc_gm3: 0.,
             time_compressed: false,
@@ -2557,6 +2568,31 @@ mod tests {
                 assert!(lag_nm > 1.0, "without the flag a 4x move should leave the IR behind ({lag_nm:.2} nm)");
             }
         }
+    }
+
+    /// 28 December 2026, 2x: the IR said 0 ft/min all the way, so the autopilot dived at 4,000 ft/min after the 1,000 it wanted.
+    #[test]
+    fn under_time_acceleration_the_ir_shows_the_descent() {
+        let _g = crate::failures::tests::serial();
+        let mut a = Adiru::new_for_test(1);
+        let mut t = stationary_level_state(45.0);
+        for _ in 0..1_200 {
+            a.update_for_test(0.05, &t, 2.0, true);
+        }
+        (t.on_ground, t.alt_m, t.v_north_ms) = (false, 6_000., 200.);
+        for (compressed, v_down) in [(true, 5.), (true, 40.), (true, 5.)] {
+            (t.time_compressed, t.v_down_ms) = (compressed, v_down);
+            t.alt_m -= v_down * 0.05;
+            a.update_for_test(0.05, &t, 2.0, true);
+            assert!((a.v_down - v_down).abs() < 0.1, "{} for {v_down} m/s", a.v_down);
+        }
+        t.time_compressed = false;
+        for _ in 0..100 {
+            t.alt_m -= 5. * 0.05;
+            t.lat_deg += 200. * 0.05 / EARTH_RADIUS_M * 180.0 / PI;
+            a.update_for_test(0.05, &t, 2.0, true);
+        }
+        assert!((a.v_down - 5.).abs() < 0.5, "back at normal speed: {}", a.v_down);
     }
 
     #[test]

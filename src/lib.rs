@@ -1807,7 +1807,6 @@ struct Computed {
     mass: Option<DataRef>,
     paused: Option<DataRef>,
     sim_step: Option<DataRef>,
-    sim_speed: Option<DataRef>,
     gear_deploy: Option<DataRef>,
     zulu: Option<DataRef>,
     local_time: Option<DataRef>,
@@ -2094,7 +2093,6 @@ impl Plugin {
             mass: xplm.find("sim/flightmodel/weight/m_total"),
             paused: xplm.find("sim/time/paused"),
             sim_step: xplm.find("sim/operation/misc/frame_rate_period"),
-            sim_speed: xplm.find("sim/time/sim_speed_actual"),
             gear_deploy: xplm.find("sim/flightmodel2/gear/deploy_ratio"),
             zulu: xplm.find("sim/time/zulu_time_sec"),
             local_time: xplm.find("sim/time/local_time_sec"),
@@ -2261,7 +2259,7 @@ impl Plugin {
 
     fn sim_delta(&self, elapsed_wall_s: f64) -> f64 {
         let x = self.vars.xplm;
-        sim_delta(elapsed_wall_s, self.computed.sim_step.map(|d| x.get_f(d) as f64), self.computed.sim_speed.map(|d| x.get_f(d) as f64))
+        sim_delta(elapsed_wall_s, self.computed.sim_step.map(|d| x.get_f(d) as f64))
     }
 
     /// Decide the start state again once X-Plane has placed the aircraft,
@@ -3656,11 +3654,10 @@ unsafe extern "C" fn flight_loop(
 
 static mut DIAG_SAMPLER: Option<diag::Sampler> = None;
 
-/// One frame of sim time: X-Plane's physics step times how many of them the
-/// frame ran (`sim_speed_actual`: 4 at 4x time acceleration, per DataRefs.txt).
-fn sim_delta(elapsed_wall_s: f64, sim_step_s: Option<f64>, sim_speed: Option<f64>) -> f64 {
-    let speed = sim_speed.filter(|s| s.is_finite() && *s >= 1.).unwrap_or(1.);
-    let step = sim_step_s.filter(|s| s.is_finite() && *s > 0.).unwrap_or(elapsed_wall_s) * speed;
+/// One frame of sim time. `frame_rate_period` already counts time acceleration: multiplied by the sim speed as well, the
+/// plugin's clock ran 60 s in 30 s of X-Plane's at 2x (flight of 28 December 2026, "state:" lines).
+fn sim_delta(elapsed_wall_s: f64, sim_step_s: Option<f64>) -> f64 {
+    let step = sim_step_s.filter(|s| s.is_finite() && *s > 0.).unwrap_or(elapsed_wall_s);
     step.clamp(0.001, 0.2)
 }
 
@@ -3953,21 +3950,14 @@ mod tests {
 
     #[test]
     fn the_systems_tick_on_x_planes_sim_step_when_low_fps_slows_its_clock() {
-        assert_eq!(sim_delta(0.124, Some(0.05), None), 0.05, "8 fps: X-Plane advanced 0.05 s of flight, not 0.124");
-        assert_eq!(sim_delta(0.033, Some(0.033), None), 0.033);
-        assert_eq!(sim_delta(0.04, None, None), 0.04);
-        assert_eq!(sim_delta(0.04, Some(0.), None), 0.04);
-        assert_eq!(sim_delta(0.04, Some(f64::NAN), None), 0.04);
-        assert_eq!(sim_delta(5.0, Some(3.0), None), 0.2);
-        assert_eq!(sim_delta(0.0, None, None), 0.001);
-    }
-
-    #[test]
-    fn time_acceleration_advances_the_systems_by_the_sims_actual_speed() {
-        assert_eq!(sim_delta(0.025, Some(0.025), Some(4.)), 0.1, "4x: four physics steps per frame");
-        assert_eq!(sim_delta(0.025, Some(0.025), Some(1.)), 0.025);
-        assert_eq!(sim_delta(0.025, Some(0.025), Some(0.)), 0.025, "paused reads 0; the pause check handles it");
-        assert_eq!(sim_delta(0.025, Some(0.025), Some(f64::NAN)), 0.025);
+        assert_eq!(sim_delta(0.124, Some(0.05)), 0.05, "8 fps: X-Plane advanced 0.05 s of flight, not 0.124");
+        assert_eq!(sim_delta(0.033, Some(0.033)), 0.033);
+        assert_eq!(sim_delta(0.018, Some(0.036)), 0.036, "2x: X-Plane's step is already doubled");
+        assert_eq!(sim_delta(0.04, None), 0.04);
+        assert_eq!(sim_delta(0.04, Some(0.)), 0.04);
+        assert_eq!(sim_delta(0.04, Some(f64::NAN)), 0.04);
+        assert_eq!(sim_delta(5.0, Some(3.0)), 0.2);
+        assert_eq!(sim_delta(0.0, None), 0.001);
     }
 
     /// W99: `A32NX_RUDDER_PEDAL_POSITION` read a constant 13.6054% at cold
