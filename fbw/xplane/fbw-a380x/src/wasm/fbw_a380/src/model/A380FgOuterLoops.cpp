@@ -3735,7 +3735,9 @@ void A380FgOuterLoops::step(const ap_laws_input *rtu_in, ap_raw_output *rty_out)
     }
   }
 
-  A380FgOuterLoops_Voter1(rtb_Sum_ik, A380FgOuterLoops_rtP.Gain_Gain_cv * rtb_Switch1_b, A380FgOuterLoops_rtP.VS_Gain_b *
+  // The 18 degree limit gets the speed term's gain. At full gain it closes a pitch loop of its own that swings, growing,
+  // for as long as a go-around at TOGA thrust sits on the limit.
+  A380FgOuterLoops_Voter1(A380FgOuterLoops_rtP.Gain_Gain_cv * rtb_Sum_ik, A380FgOuterLoops_rtP.Gain_Gain_cv * rtb_Switch1_b, A380FgOuterLoops_rtP.VS_Gain_b *
     rtb_Gain_o1, &rtb_lo);
   rtb_Add1_d = 9.81 / (rtu_in->data.V_tas_kn * 0.51444444444444448) * 0.5 * 57.295779513082323;
   if (rtu_in->input.FINAL_DES_mode_active) {

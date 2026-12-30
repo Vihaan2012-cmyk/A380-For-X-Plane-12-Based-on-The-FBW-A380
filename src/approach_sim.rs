@@ -387,3 +387,104 @@ fn the_autopilot_flies_a_steady_glide_slope_and_flares() {
         }
     });
 }
+
+/// TOGA at `toga_ft` on the ILS or in the flare with 4,000 ft selected and a 2,500 ft limit in the missed approach that
+/// goes 20 s after the aircraft levels at it. The FMS's side is played here: the go-around phase on SRS, green dot as the
+/// managed speed, thrust reduction and acceleration at 1,500 ft. The flaps come up over 20 s, by a quarter of the way.
+fn go_around(toga_ft: f64, airframe: Airframe) {
+    const GREEN_DOT: f64 = 210.;
+    const LIMIT_FT: f64 = 2_500.;
+    let mut f = Level::holding(142., 142., airframe);
+    (f.ground_lift, f.ground_cm) = (0.1, -0.12);
+    f.to_go_m = Some((f.alt_m + 90.) / GLIDE_DEG.to_radians().tan());
+    for (name, value) in [("A32NX_FMGC_FLIGHT_PHASE", 5.), ("A32NX_SPEEDS_VAPP", 142.), ("A32NX_SPEEDS_MANAGED_PFD", 142.), ("A32NX_FM_LATERAL_FLIGHTPLAN_AVAIL", 1.), ("A32NX_FM_VERTICAL_PROFILE_AVAIL", 1.), ("AIRLINER_V2_SPEED", 150.)] {
+        f.rig.vars.set(name, value);
+    }
+    f.run(2., false);
+    f.step(&[Event::FcuSpdPush, Event::FcuApprPush]);
+    f.step(&[Event::FcuAp2Push]);
+    while f.alt_m / 0.3048 > 900. {
+        f.step(&[]);
+    }
+    f.step(&[Event::FcuAltSet(4_000.)]);
+    while f.alt_m / 0.3048 > toga_ft {
+        f.step(&[]);
+    }
+
+    let levers = |f: &mut Level, tla: f64| (1..=4).for_each(|n| f.rig.vars.set(&format!("A32NX_AUTOTHRUST_TLA:{n}"), tla));
+    let altitude = |v: f64| crate::prim::to_simvar(crate::fbw_types::BaseArinc429 { SSM: 3, Data: v as f32 });
+    levers(&mut f, 45.);
+    let (landing, mut modes) = (f.a, Vec::new());
+    let (mut lowest, mut swing, mut climb_at, mut levelled_at) = (f64::INFINITY, 0f64, None, None);
+    for tick in 0..(260. / DT) as usize {
+        let t = tick as f64 * DT;
+        f.step(&[]);
+        let (h, vertical) = (f.alt_m / 0.3048, f.rig.vars.value("A32NX_FMA_VERTICAL_MODE"));
+        if f.alt_m < 0. {
+            (f.alt_m, f.gamma) = (0., f.gamma.max(0.));
+        }
+        if t > 0.5 && modes.last() != Some(&vertical) {
+            modes.push(vertical);
+        }
+        if t > 1. && t < 1. + DT {
+            let v = &mut f.rig.vars;
+            assert_eq!([v.value("A32NX_FMA_VERTICAL_MODE"), v.value("A32NX_FMA_LATERAL_MODE"), v.value("A32NX_AUTOTHRUST_MODE")], [41., 50., 1.], "SRS, GA TRK, MAN TOGA");
+        }
+        if vertical == 41. && f.rig.vars.value("A32NX_FMGC_FLIGHT_PHASE") == 5. {
+            for (name, value) in [("A32NX_FMGC_FLIGHT_PHASE", 6.), ("A32NX_SPEEDS_MANAGED_PFD", GREEN_DOT), ("A32NX_FM1_ACC_ALT", altitude(1_500.)), ("A32NX_FM1_THR_RED_ALT", altitude(1_500.)), ("A32NX_FG_ALTITUDE_CONSTRAINT", LIMIT_FT)] {
+                f.rig.vars.set(name, value);
+            }
+        }
+        if t > 15. {
+            f.rig.vars.set("A32NX_FM1_NAV_CAPTURE_CONDITION", 1.);
+        }
+        if t > 5. && climb_at.is_none() && f.rig.vars.value("A32NX_AUTOTHRUST_MODE_MESSAGE") == 3. {
+            climb_at = Some(t);
+        }
+        if climb_at.is_some_and(|at| t > at + 3.) {
+            levers(&mut f, 25.);
+        }
+        if vertical == 20. && levelled_at.is_none() {
+            levelled_at = Some(t);
+            assert!((h - LIMIT_FT).abs() < 150., "levelled at {h:.0} ft");
+        }
+        if levelled_at.is_some_and(|at| t > at + 20.) {
+            f.rig.vars.set("A32NX_FG_ALTITUDE_CONSTRAINT", 0.);
+        }
+        let flaps = 1. - 0.25 * ((t - 3.) / 20.).clamp(0., 1.);
+        let between = |landing: f64, clean: f64| clean + (landing - clean) * flaps;
+        f.a.cl = between(landing.cl, CLEAN.cl);
+        f.a.cd = between(landing.cd, CLEAN.cd);
+        f.a.cd_slope = between(landing.cd_slope, CLEAN.cd_slope);
+        f.a.lift_slope = between(landing.lift_slope, CLEAN.lift_slope);
+        let detent = if t < 3. { 20 } else { 19 };
+        for n in 1..=2 {
+            f.rig.vars.word(&format!("A32NX_SFCC_{n}_SLAT_FLAP_SYSTEM_STATUS_WORD"), (1u32 << detent) as f32);
+        }
+        lowest = lowest.min(h);
+        if t > 15. && vertical == 41. {
+            swing = swing.max(f.q.to_degrees().abs());
+        }
+    }
+    let h = f.alt_m / 0.3048;
+    println!("TOGA at {toga_ft:.0} ft: lowest {lowest:.0} ft, pitch rate on SRS up to {swing:.2} deg/s, modes {modes:?}, ends at {h:.0} ft");
+    assert_eq!(f.rig.vars.value("A32NX_AUTOPILOT_1_ACTIVE"), 1.);
+    assert_eq!(f.rig.vars.value("A32NX_FMA_LATERAL_MODE"), 20.);
+    assert!(lowest > toga_ft - 60., "sank to {lowest:.0} ft");
+    assert!(swing < 1.5, "pitch swings at {swing:.2} deg/s");
+    // The 10 between 20 and 22 is the moment the limit goes, before CLB takes over.
+    assert_eq!(modes, [41., 22., 21., 20., 10., 22., 11., 10.], "SRS, CLB, level at the limit, CLB, level at the selected altitude");
+    assert!((h - 4_000.).abs() < 100., "{h:.0} ft");
+}
+
+#[test]
+fn a_go_around_climbs_steadily_to_the_missed_approach_altitude() {
+    std::thread::scope(|s| {
+        for toga_ft in [400., 100., 30., 5.] {
+            s.spawn(move || go_around(toga_ft, LANDING));
+        }
+        for a in [Airframe { cm_alpha: -1.4, ..LANDING }, Airframe { cm_alpha: -2., ..LANDING }] {
+            s.spawn(move || go_around(100., a));
+        }
+    });
+}
