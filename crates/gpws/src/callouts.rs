@@ -84,7 +84,6 @@ pub enum RetardState {
 #[derive(Clone, Copy, Debug)]
 pub struct CalloutContext {
     pub auto_call_out_pins: u32,
-    pub autopilot_active: bool,
     pub tla: [f64; 4],
     pub go_around_phase: bool,
 }
@@ -128,11 +127,11 @@ impl Callouts {
 
         match self.retard {
             RetardState::OverRetard => {
+                // FlyByWire waits for 10 ft with the autopilot on. At KDEN on 27 December 2026 that was less than a second
+                // before touchdown, too late for the levers and so for the ground spoilers.
                 if radio_alt < 20. {
-                    if !ctx.autopilot_active || radio_alt < 10. {
-                        self.retard = RetardState::RetardPlaying;
-                        events.push(Event::Enqueue("retard"));
-                    }
+                    self.retard = RetardState::RetardPlaying;
+                    events.push(Event::Enqueue("retard"));
                 }
             }
             RetardState::RetardPlaying => {

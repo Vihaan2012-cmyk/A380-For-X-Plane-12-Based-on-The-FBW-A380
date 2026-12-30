@@ -551,7 +551,6 @@ impl Gpws {
     fn update_alt_state(&mut self, radio_alt: f64, inputs: &Inputs) {
         let ctx = CalloutContext {
             auto_call_out_pins: self.auto_call_out_pins,
-            autopilot_active: inputs.autopilot_active,
             tla: inputs.tla,
             go_around_phase: inputs.flight_phase == phase::GO_AROUND,
         };
