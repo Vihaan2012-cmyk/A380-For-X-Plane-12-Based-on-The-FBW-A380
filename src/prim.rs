@@ -2622,6 +2622,43 @@ pub(crate) mod tests {
         }
     }
 
+    /// The stabiliser, in degrees nose up, after `ticks` on the ground with
+    /// `pulse` sent on the ticks `pressed` picks. The hydraulics are a plain
+    /// rate limit towards the commanded position.
+    fn stabiliser_after(pulse: &str, ticks: usize, pressed: impl Fn(usize) -> bool) -> f64 {
+        let mut rig = Rig::new(true, 0., 0.);
+        let mut ths = 2.;
+        for i in 0..ticks + 40 {
+            // The first two seconds only let the computers start.
+            if i >= 40 && pressed(i - 40) {
+                crate::handling::write_trim_pulse(&mut rig.vars, pulse);
+            }
+            rig.vars.set("A32NX_HYD_FINAL_THS_DEFLECTION", ths);
+            rig.tick(&[]);
+            if i < 40 {
+                continue;
+            }
+            let circuit = if rig.vars.value("A32NX_THS_GREEN_SERVO_SOLENOID_ENERGIZED") == 1. { "GREEN" } else { "YELLOW" };
+            let commanded = -rig.vars.value(&format!("A32NX_THS_{circuit}_COMMANDED_POSITION"));
+            ths += (commanded - ths).clamp(-0.6 * DT, 0.6 * DT);
+        }
+        ths
+    }
+
+    #[test]
+    fn a_held_trim_key_moves_the_stabiliser_steadily() {
+        let ticks = (10. / DT) as usize;
+        let rest = stabiliser_after("XP_PITCH_TRIM_UP_PULSE", ticks, |_| false);
+        let press = stabiliser_after("XP_PITCH_TRIM_UP_PULSE", ticks, |i| i == 0);
+        let up = stabiliser_after("XP_PITCH_TRIM_UP_PULSE", ticks, |_| true);
+        let down = stabiliser_after("XP_PITCH_TRIM_DOWN_PULSE", ticks, |_| true);
+        println!("rest {rest:.3} one press {press:.3} held up {up:.3} held down {down:.3}");
+        assert!((rest - 2.).abs() < 0.01, "moved untouched: {rest}");
+        assert!((press - rest).abs() < 0.05, "one press: {press}");
+        assert!((1.4..2.7).contains(&(up - rest)), "10 s held up: {up}");
+        assert!((1.4..2.7).contains(&(rest - down)), "10 s held down: {down}");
+    }
+
     #[test]
     fn arinc_words_round_trip_as_the_rust_systems_pack_them() {
         let w = BaseArinc429 { SSM: SSM_NO, Data: 250.5 };

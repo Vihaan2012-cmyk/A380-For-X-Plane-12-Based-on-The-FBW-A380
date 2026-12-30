@@ -53,6 +53,14 @@ fn is_trim_pulse(event: &str) -> bool {
         && ["_TRIM_UP_PULSE", "_TRIM_DOWN_PULSE", "_TRIM_LEFT_PULSE", "_TRIM_RIGHT_PULSE", "_TRIM_RESET_PULSE"].iter().any(|s| event.ends_with(s))
 }
 
+/// Close a trim switch for this tick. `TrimPulses` and the converted cockpit
+/// both use the pulse's plain name; `get` would add the aircraft's prefix and
+/// name a variable nothing reads.
+pub(crate) fn write_trim_pulse<V: VariableRegistry + SimulatorReaderWriter>(vars: &mut V, event: &str) {
+    let id = vars.get_unprefixed(event.to_owned());
+    vars.write(&id, 1.);
+}
+
 /// The selected autobrake mode after a step command (A32NX.AUTOBRAKE_SET's
 /// data), from the current mode 0 (off) to 5 (HI); the cycle wraps to off.
 fn autobrake_target(event: &str, mode: i32) -> Option<u32> {
@@ -119,6 +127,14 @@ const STOCK: &[(&str, &str, Kind)] = &[
     ("sim/flight_controls/brakes_up_auto", "XP_AUTOBRAKE_UP", Kind::Press),
     // FlyByWire's PEDALS DISC binding (nose_wheel_steering.rs:81-88).
     ("sim/flight_controls/water_rudder_toggle", "TOGGLE_WATER_RUDDER", Kind::Hold),
+];
+
+/// The converted cockpit's pitch trim switch commands. The cockpit's own
+/// handler sends one pulse per press, however long a key is held, so the
+/// plugin holds the switch closed as well; the cockpit still gets the command.
+const COCKPIT_TRIM: &[(&str, &str, &str)] = &[
+    ("fbw/cockpit/SWITCH_TRIM_PITCH_up", "SWITCH_TRIM_PITCH up", "XP_PITCH_TRIM_UP_PULSE"),
+    ("fbw/cockpit/SWITCH_TRIM_PITCH_down", "SWITCH_TRIM_PITCH down", "XP_PITCH_TRIM_DOWN_PULSE"),
 ];
 
 /// FlyByWire's events without data, each also an `fbw/event/` command.
@@ -588,6 +604,12 @@ impl Handling {
                 self.registered.push(Registered { command });
             }
         }
+        for &(name, description, event) in COCKPIT_TRIM {
+            if let Some(command) = xplm.create_command(name, description) {
+                table.push((event, Kind::Hold, false));
+                self.registered.push(Registered { command });
+            }
+        }
         for &(event, kind) in FBW_EVENTS {
             let name = format!("fbw/event/{}", event.replace('.', "_"));
             if let Some(command) = xplm.create_command(&name, &format!("FlyByWire event {event}")) {
@@ -632,8 +654,7 @@ impl Handling {
         let events = events.into_iter().chain(queued.into_iter().map(|e| (e, at)));
         for (event, at) in events {
             if is_trim_pulse(event) {
-                let id = vars.get(event.to_owned());
-                vars.write(&id, 1.);
+                write_trim_pulse(vars, event);
             } else if is_autobrake_step(event) {
                 let mode = vars.read(&self.ids.autobrakes_selected_mode).round() as i32;
                 if let Some(target) = autobrake_target(event, mode) {
@@ -1103,5 +1124,6 @@ mod tests {
             assert!(is_trim_pulse(pulse));
         }
         assert!(!is_trim_pulse("GEAR_UP") && !is_trim_pulse("BRAKES"));
+        assert!(COCKPIT_TRIM.iter().all(|(_, _, event)| is_trim_pulse(event)));
     }
 }
