@@ -439,6 +439,8 @@ struct ViewMix {
     /// view_is_external`, 3 outside and 2 in the flight deck.
     camera: Option<VariableIdentifier>,
     outside: bool,
+    /// The EFB's volume the playing channels were last levelled with.
+    slider: f32,
     live: Vec<Live>,
 }
 
@@ -517,8 +519,10 @@ impl ViewMix {
         let outside = vars.read(&id) > 2.5;
         let now = Instant::now();
         self.live.retain(|l| l.ends.map_or(true, |e| e > now));
-        if outside != self.outside {
+        let slider = crate::sound_levels::fbw_gain();
+        if outside != self.outside || slider != self.slider {
             self.outside = outside;
+            self.slider = slider;
             for l in &self.live {
                 xp::set_audio_volume(l.channel, l.gain * audible(l.outside_only, outside));
             }

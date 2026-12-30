@@ -538,6 +538,9 @@ button.st-cat:hover{background:rgba(255,255,255,0.05);}
 .st-badge.user{color:var(--accent);border-color:var(--accent);}
 .st-ctl{flex:none;display:flex;align-items:center;justify-content:flex-end;}
 .st-inline{display:flex;align-items:center;gap:10px;}
+/* The display's layout gives a range input no width of its own (a browser gives it 129px), so the
+   track was 0px wide: only the knob showed and there was nothing to press or drag. */
+.st-inline input[type=range]{flex:none;width:220px;height:24px;}
 .st-hidden{display:none !important;}
 .st-seg{display:flex;border:1px solid var(--button-line);border-radius:10px;overflow:hidden;}
 .st-seg button{white-space:nowrap;flex:none;height:auto;border:0 !important;border-radius:0 !important;background:transparent;color:var(--text-dim);padding:8px 14px;font:600 12px 'Segoe UI',system-ui,sans-serif;letter-spacing:0.04em;text-transform:none;}

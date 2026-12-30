@@ -465,23 +465,28 @@ fn a_settings_slider_drags_and_saves() {
     efb.activate("tab:settings");
     efb.activate("st-cat:1");
     let html = page(&mut efb);
-    let act = "range:SOUND_LEVEL_MASTER";
-    assert!(html.contains(&format!("data-act=\"{act}\"")), "no slider act in the page");
-    let nodes = efb.nodes().to_vec();
-    let idx = hit::find_act(&nodes, act).unwrap_or_else(|| panic!("no element with act {act}"));
-    let mut boxes = vec![Rect::default(); nodes.len()];
-    boxes[0] = Rect::new(0., 0., 1430., 1000.);
-    let mut p = Some(idx);
-    while let Some(i) = p {
-        boxes[i] = Rect::new(100., 100., 200., 20.);
-        p = nodes[i].parent.filter(|&q| q != 0);
+    for key in ["SOUND_LEVEL_MASTER", "SOUND_LEVEL_FBW"] {
+        let act = &format!("range:{key}");
+        assert!(html.contains(&format!("data-act=\"{act}\"")), "no slider act in the page");
+        let at = html.find(&format!("data-act=\"{act}\"")).unwrap();
+        let tag = &html[html[..at].rfind('<').unwrap()..at + html[at..].find('>').unwrap()];
+        assert!(tag.contains("width:220px"), "the slider has no width, so it can't be drawn or pressed: {tag}");
+        let nodes = efb.nodes().to_vec();
+        let idx = hit::find_act(&nodes, act).unwrap_or_else(|| panic!("no element with act {act}"));
+        let mut boxes = vec![Rect::default(); nodes.len()];
+        boxes[0] = Rect::new(0., 0., 1430., 1000.);
+        let mut p = Some(idx);
+        while let Some(i) = p {
+            boxes[i] = Rect::new(100., 100., 200., 20.);
+            p = nodes[i].parent.filter(|&q| q != 0);
+        }
+        efb.set_boxes(boxes);
+        assert!(efb.pointer(150., 110., 0, 0));
+        assert!(efb.pointer(200., 110., 1, 0));
+        assert!(efb.pointer(200., 110., 2, 0));
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&efb.backend.path).unwrap()).unwrap();
+        assert_eq!(saved[key], "50");
     }
-    efb.set_boxes(boxes);
-    assert!(efb.pointer(150., 110., 0, 0));
-    assert!(efb.pointer(200., 110., 1, 0));
-    assert!(efb.pointer(200., 110., 2, 0));
-    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&efb.backend.path).unwrap()).unwrap();
-    assert_eq!(saved["SOUND_LEVEL_MASTER"], "50");
 }
 
 #[test]

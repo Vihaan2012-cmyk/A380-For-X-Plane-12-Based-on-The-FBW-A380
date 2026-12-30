@@ -74,9 +74,11 @@ struct Sent {
     velocity: [f32; 3],
     aft: [f32; 3],
     in_world: Option<bool>,
+    /// The EFB's volume (`sound_levels::fbw_gain`) that `gain` went out with.
+    slider: f32,
 }
 
-const UNSENT: Sent = Sent { gain: f32::NAN, hz: f32::NAN, at: [f32::NAN; 3], velocity: [f32::NAN; 3], aft: [f32::NAN; 3], in_world: None };
+const UNSENT: Sent = Sent { gain: f32::NAN, hz: f32::NAN, at: [f32::NAN; 3], velocity: [f32::NAN; 3], aft: [f32::NAN; 3], in_world: None, slider: f32::NAN };
 
 const CONE_INSIDE_DEG: f32 = 120.;
 const CONE_OUTSIDE_DEG: f32 = 300.;
@@ -312,12 +314,15 @@ impl Voice {
         let gain = if place.is_none() { 0. } else { 10f32.powf(db / 20.) * fade * at_ear };
         let hz = self.pcm.sample_rate as f32 * 2f32.powf(cents / 1200.);
         let placed = pose.zip(self.spec.position).filter(|_| ear.is_none()).map(|(pose, p)| (pose.to_world(p), pose.velocity, pose.rotate([0., 0., 1.])));
+        let slider = crate::sound_levels::fbw_gain();
         for (i, &c) in self.channels.iter().enumerate() {
             let sent = &mut self.sent[i];
             let g = if i == self.live { gain } else { 0. };
-            if changed(sent.gain, g, 0.005) {
+            // The EFB's slider moves a playing loop too, not only the next sound to start.
+            if changed(sent.gain, g, 0.005) || sent.slider != slider {
                 xp::set_audio_volume(c, g);
                 sent.gain = g;
+                sent.slider = slider;
             }
             if g <= 0. {
                 continue;
@@ -330,7 +335,7 @@ impl Voice {
                 // Negative distances make the channel a flat one again (XPLMSetAudioFadeDistance).
                 let (min, max) = if placed.is_some() { fade_distance(self.spec.exterior) } else { (-1., -1.) };
                 xp::set_audio_fade_distance(c, min, max);
-                *sent = Sent { gain: sent.gain, hz: sent.hz, in_world: Some(placed.is_some()), ..UNSENT };
+                *sent = Sent { gain: sent.gain, hz: sent.hz, slider: sent.slider, in_world: Some(placed.is_some()), ..UNSENT };
             }
             if let Some((at, vel, aft)) = placed {
                 if moved(sent.at, at, 0.02) || moved(sent.velocity, vel, 0.05) {
