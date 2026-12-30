@@ -110,6 +110,8 @@ pub struct PerfLive {
     pub dest_efob_kg: Option<f64>,
     pub dest_seconds: Option<f64>,
     pub cruise_prediction: Option<CruisePrediction>,
+    /// To the top of climb, while it is ahead.
+    pub climb_prediction: Option<CruisePrediction>,
     pub selected_speed: TableSpeed,
     /// ECON climb, and the speed limit while the aircraft is below its altitude.
     pub climb_speed: TableSpeed,
@@ -1600,6 +1602,11 @@ impl FmsCore {
             cg_percent: inputs.fqms_cg_percent,
             dest_efob_kg,
             dest_seconds: dest_pred.map(|p| p.seconds_from_present),
+            climb_prediction: self.vnav.driver.prediction_to(&[fms_vnav::profile::Reason::TopOfClimb]).map(|p| CruisePrediction {
+                is_step: false,
+                distance_nm: p.distance_from_present_position,
+                seconds: p.seconds_from_present,
+            }),
             cruise_prediction: self.vnav.driver.perf_crz_to_prediction().map(|p| CruisePrediction {
                 is_step: p.reason != fms_vnav::profile::Reason::TopOfDescent,
                 distance_nm: p.distance_from_present_position,
@@ -2599,6 +2606,23 @@ mod tests {
             in_cruise += i32::from(core.phase.phase() == FlightPhase::Cruise);
         });
         assert!(seen > 500 && in_cruise > 500, "{seen} {in_cruise}");
+    }
+
+    #[test]
+    fn the_top_of_climb_is_predicted_until_the_cruise() {
+        let (mut seen, mut last) = (0, f64::INFINITY);
+        fly_departure(&DEPARTURE, 0., 15_000., |_, altitude, core| {
+            let ahead = core.perf_live.climb_prediction.filter(|p| p.distance_nm > 0.);
+            if core.phase.phase() == FlightPhase::Cruise {
+                assert!(ahead.is_none_or(|p| p.distance_nm < 1.), "{ahead:?} in cruise");
+            } else if altitude < 14_000. {
+                let Some(p) = ahead else { assert!(altitude < 2_000., "none at {altitude:.0} ft"); return };
+                assert!(p.seconds > 0. && p.distance_nm < 60. && p.distance_nm < last + 5., "{p:?} at {altitude:.0} ft, was {last:.1}");
+                last = p.distance_nm;
+                seen += 1;
+            }
+        });
+        assert!(seen > 200, "{seen}");
     }
 
     /// On TF legs, which carry no course, neither the wind outside nor the TRIP WIND entry reached the predictions.

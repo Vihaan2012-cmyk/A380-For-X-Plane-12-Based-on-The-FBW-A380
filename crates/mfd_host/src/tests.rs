@@ -804,6 +804,27 @@ fn the_perf_crz_tab_counts_down_to_the_top_of_descent() {
 }
 
 #[test]
+fn the_perf_clb_tab_predicts_the_top_of_climb() {
+    let mut snap = snapshot();
+    let ui = UiState::new(true);
+    let clock = |name: &str| if name == "E:ZULU TIME" { 14.0 * 3600.0 + 57.0 * 60.0 } else { 0.0 };
+    let texts = |snap: &Snapshot| {
+        let m = model::perf(&ui, &Sources::from_snapshot(snap, &clock, &[]));
+        (m.climb_pred_ref, m.clb_pred1, m.clb_pred2)
+    };
+    let s = |t: &str| Some(t.to_string());
+    snap.perf.entry(0).or_default().cruise_flight_level = Some(350.0);
+    snap.phase = 2;
+    assert_eq!(texts(&snap), (Some(35_000.0), s("--:-- ----"), None));
+    snap.perf_live.climb_prediction = Some(fms_host::CruisePrediction { is_step: false, distance_nm: 121.6, seconds: 1212.0 });
+    assert_eq!(texts(&snap), (Some(35_000.0), s("15:17  122"), None));
+    snap.phase = 0;
+    assert_eq!(texts(&snap), (Some(35_000.0), None, s("00:20  122")));
+    snap.phase = 3;
+    assert_eq!(texts(&snap), (None, None, None));
+}
+
+#[test]
 fn a_perf_page_with_no_weight_yet_still_reads_dashes() {
     let snap = snapshot();
     let ui = UiState::new(true);

@@ -617,8 +617,18 @@ fn perf_tables(m: &mut PerfModel, plan: Option<&FlightPlan>, src: &Sources) {
     (m.clb_mode1, m.clb_spd1, m.clb_mach1) = first;
     (m.clb_mode2, m.clb_spd2, m.clb_mach2) = second;
     (m.clb_mode3, m.clb_spd3, m.clb_mach3) = third;
-    m.clb_pred1 = None;
-    m.clb_pred2 = dashed().filter(|_| phase < PHASE_CLIMB);
+    // On the ground the time is how long it takes, in flight the UTC time of arrival.
+    let now = src.var("E:ZULU TIME");
+    let time_and_distance = |p: fms_host::CruisePrediction| {
+        let at = if phase == 0 { p.seconds } else { now + p.seconds };
+        format!("{} {:>4.0}", mfd_pages_a::fpln::utc_hhmm(at * 1000.), p.distance_nm)
+    };
+    // FBW leaves this prediction out. PRED TO is the cruise level, so it is the top of climb.
+    let climbing = m.loaded_fp_index == 0 && phase <= PHASE_CLIMB;
+    m.climb_pred_ref = m.crz_fl.map(|fl| fl * 100.).filter(|_| climbing);
+    let to_climb = live.climb_prediction.filter(|p| climbing && p.distance_nm >= 0.).map(time_and_distance).or_else(dashed).filter(|_| phase <= PHASE_CLIMB);
+    let first_row = phase >= PHASE_CLIMB || m.climb_presel_speed.is_some();
+    (m.clb_pred1, m.clb_pred2) = if first_row { (to_climb, None) } else { (None, to_climb) };
 
     let cruise = |mode: &str, s: fms_host::TableSpeed| (Some(mode.to_string()), knots_text(s.knots).or(Some("---".into())), mach_text(s.mach).or(Some(".--".into())));
     let (first, second) = if phase < PHASE_CRUISE {
@@ -637,12 +647,7 @@ fn perf_tables(m: &mut PerfModel, plan: Option<&FlightPlan>, src: &Sources) {
         m.crz_pred_waypoint = plan.element_at(leg).and_then(|e| e.leg()).map(|l| l.ident.clone()).unwrap_or_default();
         m.crz_pred_altitude_target = Some(altitude / 100.);
     }
-    let now = src.var("E:ZULU TIME");
-    let prediction = ahead.map_or_else(dashed, |p| {
-        // On the ground the time is how long it takes, in flight the UTC time of arrival.
-        let at = if phase == 0 { p.seconds } else { now + p.seconds };
-        Some(format!("{} {:>4.0}", mfd_pages_a::fpln::utc_hhmm(at * 1000.), p.distance_nm))
-    });
+    let prediction = ahead.map(time_and_distance).or_else(dashed);
     // The row the aircraft flies, or will fly.
     let first_row = phase >= PHASE_CRUISE || m.cruise_presel_speed.is_some();
     (m.crz_pred1, m.crz_pred2) = if first_row { (prediction, None) } else { (None, prediction) };
