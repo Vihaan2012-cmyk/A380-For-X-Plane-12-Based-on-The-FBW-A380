@@ -440,6 +440,7 @@ dependencies = [
  "efb_pages",
  "flate2",
  "fms",
+ "fms_data",
  "fms_host",
  "fms_lnav",
  "fws",

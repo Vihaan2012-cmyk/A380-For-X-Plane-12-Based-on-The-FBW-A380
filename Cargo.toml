@@ -57,6 +57,7 @@ rmp = { path = "crates/rmp" }
 oans = { path = "crates/oans" }
 fws = { path = "crates/fws" }
 fms_host = { path = "crates/fms_host" }
+fms_data = { path = "crates/fms_data" }
 fms_lnav = { path = "crates/fms_lnav" }
 mfd_tree = { path = "crates/mfd_tree" }
 css_cascade = { path = "crates/css_cascade" }

@@ -269,6 +269,25 @@ pub fn stop() {
     drop(running);
 }
 
+/// Main thread, outside [`tick`].
+fn with_host<R>(f: impl FnOnce(&mut FmsHost) -> R) -> Option<R> {
+    RUNNING.try_with(|cell| Some(f(&mut cell.try_borrow_mut().ok()?.as_mut()?.host))).ok().flatten()
+}
+
+/// The FMS's plans and performance data, for the EFB.
+pub fn snapshot() -> Option<fms_host::Snapshot> {
+    with_host(|h| h.snapshot()).flatten()
+}
+
+/// Commands from the EFB, as the MFD's pages send theirs.
+pub fn send(commands: Vec<fms_host::HostCommand>) {
+    with_host(|h| {
+        for c in commands {
+            h.send(c);
+        }
+    });
+}
+
 static WIND_ROUTE: Mutex<(Option<f64>, Option<WindRoute>)> = Mutex::new((None, None));
 
 /// The active plan as the wind uplink samples it: each terminating fix with

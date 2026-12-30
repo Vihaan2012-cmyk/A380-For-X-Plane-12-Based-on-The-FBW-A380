@@ -1,6 +1,7 @@
 pub mod command;
 pub mod convert;
 pub mod core;
+pub mod efb_perf;
 pub mod efis;
 pub mod facilities;
 pub mod guidance;

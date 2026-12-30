@@ -156,6 +156,18 @@ impl Backend for PluginBackend {
     fn keyboard_capture(&mut self, on: bool) {
         crate::display::set_efb_text_focus(on);
     }
+
+    fn fms_snapshot(&mut self) -> Option<fms_host::Snapshot> {
+        crate::native_fms_shadow::snapshot()
+    }
+
+    fn fms_send(&mut self, commands: Vec<fms_host::HostCommand>) {
+        crate::native_fms_shadow::send(commands);
+    }
+
+    fn navdb(&mut self) -> Option<std::sync::Arc<dyn fms::navdb::NavDatabase + Send + Sync>> {
+        crate::native_fms_shadow::navdb()
+    }
 }
 
 struct Host {

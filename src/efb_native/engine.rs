@@ -8,6 +8,8 @@ use efb_pages::flight::{flight_plan_content, FlightPlanView};
 use efb_pages::home::home_page;
 use efb_pages::model::{ChecklistRow, EfbModel, Landing, Maintenance, StatusModel};
 use efb_pages::settings::{settings_page, Item, SettingsTable, CALLOUTS};
+use fms_data::{TakeoffAntiIce, TakeoffPacks};
+use fms_host::efb_perf;
 use mfd_tree::{Kid, Node, Shape};
 use serde_json::{json, Map, Value};
 
@@ -83,6 +85,11 @@ pub trait Backend {
     fn clipboard_set(&mut self, text: &str);
     /// Take X-Plane's keyboard while a text field has focus.
     fn keyboard_capture(&mut self, on: bool);
+    /// The FMS behind the MFD, or `None` before it runs.
+    fn fms_snapshot(&mut self) -> Option<fms_host::Snapshot>;
+    fn fms_send(&mut self, commands: Vec<fms_host::HostCommand>);
+    /// The navigation database the FMS uses, once loaded.
+    fn navdb(&mut self) -> Option<Arc<dyn fms::navdb::NavDatabase + Send + Sync>>;
 }
 
 pub const SECTIONS: &[(&str, &str, &[(&str, &str)])] = &[
@@ -203,6 +210,8 @@ enum Gesture {
     Pan(f64, f64),
 }
 
+/// The FMS's anti-ice settings as the Performance page names them.
+const ANTI_ICE: [(TakeoffAntiIce, &str); 3] = [(TakeoffAntiIce::Off, "OFF"), (TakeoffAntiIce::EngOnly, "ENG"), (TakeoffAntiIce::EngWings, "ENG+WING")];
 /// What FROM AIRCRAFT reads on the Performance page.
 pub const PERF_VARS: &[&str] = &["A32NX_AIRFRAME_GW", "A32NX_AIRFRAME_GW_CG_PERCENT_MAC", "AMBIENT TEMPERATURE", "SEA LEVEL PRESSURE", "AMBIENT WIND DIRECTION", "AMBIENT WIND VELOCITY"];
 /// What the ATC page reads: the aircraft position and COM 1.
@@ -1869,6 +1878,12 @@ impl<B: Backend> Efb<B> {
             if !self.perf_from_ofp() {
                 self.show("Load a SimBrief flight plan first");
             }
+        } else if let Some(kind) = arg.strip_prefix("mfd:") {
+            let r = if kind == "to" { self.perf_takeoff_from_mfd() } else { self.perf_landing_from_mfd() };
+            self.show(&r.unwrap_or_else(|e| e));
+        } else if let Some(kind) = arg.strip_prefix("send:") {
+            let r = if kind == "to" { self.perf_takeoff_to_mfd() } else { self.perf_landing_to_mfd() };
+            self.show(&r.unwrap_or_else(|e| e));
         } else if let Some(kind) = arg.strip_prefix("aircraft:") {
             self.perf_from_aircraft(kind);
         } else if let Some(kind) = arg.strip_prefix("metar:") {
@@ -1906,9 +1921,7 @@ impl<B: Backend> Efb<B> {
                 Value::Array(a) => a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "),
                 v => v.as_str().unwrap_or("").to_string(),
             };
-            for (k, v) in metar_fields(&raw) {
-                self.perf_set(&format!("{kind}:{k}"), v);
-            }
+            self.perf_set_metar(kind, &raw);
         }
         self.show("Filled from the SimBrief OFP");
         true
@@ -1932,11 +1945,167 @@ impl<B: Backend> Efb<B> {
         }
         if let Some(w) = get("AMBIENT WIND VELOCITY") {
             self.perf_set(&format!("{kind}:wspd"), format!("{}", w.round()));
-            self.perf_set(&format!("{kind}:wdir"), format!("{}", get("AMBIENT WIND DIRECTION").unwrap_or(0.0).round()));
+            let dir = self.perf_magnetic(kind, get("AMBIENT WIND DIRECTION").unwrap_or(0.0));
+            self.perf_set(&format!("{kind}:wdir"), dir);
         }
         if v.is_empty() {
             self.show("Aircraft data not available yet");
         }
+    }
+
+    pub(super) fn perf_set_metar(&mut self, kind: &str, metar: &str) {
+        for (k, v) in metar_fields(metar) {
+            let v = match v.parse::<f64>() {
+                Ok(dir) if k == "wdir" => self.perf_magnetic(kind, dir),
+                _ => v,
+            };
+            self.perf_set(&format!("{kind}:{k}"), v);
+        }
+    }
+
+    /// A true wind direction as the page and the MFD take it: magnetic at the chosen airport.
+    fn perf_magnetic(&self, kind: &str, true_dir: f64) -> String {
+        let airport = if kind == "to" { &self.perf.airport_to } else { &self.perf.airport_ldg };
+        let variation = airport.as_ref().and_then(|a| a["mag_var"].as_f64()).unwrap_or(0.0);
+        format!("{}", (true_dir - variation).round().rem_euclid(360.0))
+    }
+
+    fn fms(&mut self) -> Result<fms_host::Snapshot, String> {
+        self.backend.fms_snapshot().ok_or_else(|| "The MFD is not running yet".into())
+    }
+
+    /// The runway of the MFD's plan and what the plan shortens it by. Says what it filled in.
+    fn perf_mfd_runway(&mut self, kind: &str, airport: &str, runway: Option<&str>, shift_m: Option<f64>) -> String {
+        self.perf_set(&format!("{kind}:icao"), airport.to_string());
+        // An override belongs to the runway it was typed for.
+        self.perf_set(&format!("{kind}:{}", if kind == "to" { "tora" } else { "lda" }), String::new());
+        let Some(runway) = runway else { return format!("{airport} (pick the runway: the MFD has none yet)") };
+        self.perf_set(&format!("{kind}:rwy"), runway.to_string());
+        let ap = if kind == "to" { &self.perf.airport_to } else { &self.perf.airport_ldg };
+        let length = ap.as_ref().and_then(|a| a["runways"].as_array()).and_then(|r| r.iter().find(|r| r["id"] == runway)).and_then(|r| r["tora_m"].as_f64());
+        if let (Some(shift), Some(length)) = (shift_m, length) {
+            self.perf_set(&format!("{kind}:tora"), format!("{}", (length - shift).max(1.0).round()));
+            return format!("{airport} {runway} with the T.O SHIFT");
+        }
+        format!("{airport} {runway}")
+    }
+
+    fn perf_takeoff_from_mfd(&mut self) -> Result<String, String> {
+        let i = efb_perf::takeoff_inputs(&self.fms()?)?;
+        let mut got = vec![self.perf_mfd_runway("to", &i.airport, i.runway.as_deref(), i.shift_m)];
+        if let Some(kg) = i.weight_kg {
+            self.perf_set("to:tow", tenth(kg / 1000.0));
+            got.push("TOW".into());
+        }
+        if let Some(cg) = i.cg_percent {
+            self.perf_set("to:cg", tenth(cg));
+            got.push("CG".into());
+        }
+        if let Some(p) = i.packs {
+            self.perf_set("to:packs", if p == TakeoffPacks::On { "ON" } else { "OFF" }.into());
+            got.push("packs".into());
+        }
+        if let Some((_, text)) = i.anti_ice.and_then(|a| ANTI_ICE.iter().find(|(x, _)| *x == a)) {
+            self.perf_set("to:ai", text.to_string());
+            got.push("anti-ice".into());
+        }
+        Ok(format!("From the MFD: {}. Check the weather", got.join(", ")))
+    }
+
+    fn perf_landing_from_mfd(&mut self) -> Result<String, String> {
+        let i = efb_perf::landing_inputs(&self.fms()?)?;
+        let mut got = vec![self.perf_mfd_runway("ldg", &i.airport, i.runway.as_deref(), None)];
+        let mut missing = Vec::new();
+        let weather = [("wdir", i.wind_direction, "wind"), ("wspd", i.wind_speed_kt, "wind"), ("oat", i.temperature_c, "OAT"), ("qnh", i.qnh_hpa, "QNH")];
+        for (key, value, name) in [("lw", i.weight_kg.map(|kg| kg / 1000.0), "LW"), ("cg", i.cg_percent, "CG")].into_iter().chain(weather) {
+            let list = if value.is_some() { &mut got } else { &mut missing };
+            if list.last().map(String::as_str) != Some(name) {
+                list.push(name.into());
+            }
+            if let Some(v) = value {
+                self.perf_set(&format!("ldg:{key}"), tenth(v));
+            }
+        }
+        self.perf_set("ldg:conf", if i.conf3 { "3" } else { "FULL" }.into());
+        let missing = if missing.is_empty() { String::new() } else { format!(". Not in the MFD yet: {}", missing.join(", ")) };
+        Ok(format!("From the MFD: {}{missing}", got.join(", ")))
+    }
+
+    fn perf_takeoff_to_mfd(&mut self) -> Result<String, String> {
+        let v = self.perf_view();
+        let (p, r) = efb_pages::perf::takeoff_result(&v)?;
+        if p.rw.is_none() {
+            return Err("Not sent: pick the runway first".into());
+        }
+        if !r.ok {
+            return Err("Not sent: this takeoff is not permitted".into());
+        }
+        if p.derate_pct != 0.0 {
+            return Err("Not sent: the MFD does not take a derated takeoff yet. Use FLEX or TOGA".into());
+        }
+        let get = |k: &str| v.to.get(k).map(String::as_str).unwrap_or_default();
+        let result = efb_perf::TakeoffResult {
+            airport: get("icao").to_string(),
+            runway: get("rwy").to_string(),
+            v1: r.v1,
+            vr: r.vr,
+            v2: r.v2,
+            flaps: match r.conf.as_str() {
+                "1+F" => 1,
+                "2" => 2,
+                _ => 3,
+            },
+            flex_c: r.flex,
+            cg_percent: efb_pages::perf::pc_num(get("cg"), 33.0),
+            packs: if get("packs") == "ON" { TakeoffPacks::On } else { TakeoffPacks::OffApu },
+            anti_ice: ANTI_ICE.iter().find(|(_, t)| *t == get("ai")).map_or(TakeoffAntiIce::Off, |(a, _)| *a),
+        };
+        let commands = efb_perf::send_takeoff(&self.fms()?, &result)?;
+        let thrust = r.flex.map_or("TOGA".to_string(), |f| format!("FLEX {f}"));
+        Ok(self.perf_send(commands, format!("V1 {}, VR {}, V2 {}, CONF {}, {thrust}, THS FOR {}%", r.v1, r.vr, r.v2, r.conf, tenth(result.cg_percent))))
+    }
+
+    fn perf_landing_to_mfd(&mut self) -> Result<String, String> {
+        let v = self.perf_view();
+        let (p, r) = efb_pages::perf::landing_result(&v)?;
+        let get = |k: &str| v.ldg.get(k).map(String::as_str).unwrap_or_default();
+        let number = |k: &str, d: f64| efb_pages::perf::pc_num(get(k), d);
+        let Some(heading) = p.rw.as_ref().and_then(|r| r["heading"].as_f64()) else { return Err("Not sent: pick the runway first".into()) };
+        let result = efb_perf::LandingResult {
+            airport: get("icao").to_string(),
+            runway: get("rwy").to_string(),
+            // The calculation takes a wind without a direction along the runway.
+            wind_direction: if get("wdir").is_empty() { heading } else { number("wdir", 0.0) },
+            wind_speed_kt: number("wspd", 0.0),
+            temperature_c: number("oat", 15.0),
+            qnh_hpa: number("qnh", 1013.0),
+            conf3: p.conf == "3",
+            vapp: r.vapp,
+        };
+        let commands = efb_perf::send_landing(&self.fms()?, &result)?;
+        Ok(self.perf_send(commands, format!("VAPP {}, CONF {}, wind, OAT and QNH", r.vapp, p.conf)))
+    }
+
+    fn perf_send(&mut self, commands: Vec<fms_host::HostCommand>, what: String) -> String {
+        if commands.is_empty() {
+            return "The MFD already has this result".into();
+        }
+        self.backend.fms_send(commands);
+        format!("Sent to the MFD: {what}. Check its PERF page")
+    }
+
+    /// The Performance page's inputs over their defaults.
+    pub(super) fn perf_view(&self) -> efb_pages::perf::PerfView {
+        let mut v = self.perf.clone();
+        let mut to = efb_pages::perf::initial("to");
+        to.extend(std::mem::take(&mut v.to));
+        let mut ldg = efb_pages::perf::initial("ldg");
+        ldg.extend(std::mem::take(&mut v.ldg));
+        let mut applied = Default::default();
+        efb_pages::perf::operator_defaults(&mut to, &mut ldg, &mut applied, &v.settings, &self.table.defaults);
+        v.to = to;
+        v.ldg = ldg;
+        v
     }
 
     /// `pcFromMetar`: asks VATSIM for the airport's METAR; [`Self::perf_metar_loaded`] fills it in.
@@ -1958,9 +2127,7 @@ impl<B: Backend> Efb<B> {
             self.show(&format!("No METAR for {icao}"));
             return;
         }
-        for (k, v) in metar_fields(&metar) {
-            self.perf_set(&format!("{kind}:{k}"), v);
-        }
+        self.perf_set_metar(kind, &metar);
         let wet = metar_wet(&metar);
         let cond = if kind == "to" { ("cond", "DRY", "WET") } else { ("cond", "6 DRY", "5 GOOD") };
         let side = if kind == "to" { &self.perf.to } else { &self.perf.ldg };
@@ -2883,7 +3050,7 @@ impl<B: Backend> Efb<B> {
     fn perf_set(&mut self, k: &str, v: String) {
         let Some((kind, key)) = k.split_once(':') else { return };
         if key == "icao" {
-            let ap = crate::native_fms_shadow::navdb().map(|db| perf_airport(&*db as &dyn fms::navdb::NavDatabase, &v)).unwrap_or_else(|| json!({ "error": "Navigation data still loading" }));
+            let ap = self.backend.navdb().map(|db| perf_airport(&*db, &v)).unwrap_or_else(|| json!({ "error": "Navigation data still loading" }));
             let side = if kind == "to" { &mut self.perf.to } else { &mut self.perf.ldg };
             let ids: Vec<String> = ap["runways"].as_array().map(|r| r.iter().filter_map(|x| x["id"].as_str().map(str::to_string)).collect()).unwrap_or_default();
             if !ids.is_empty() && !side.get("rwy").is_some_and(|r| ids.contains(r)) {
@@ -3387,16 +3554,7 @@ impl<B: Backend> Efb<B> {
                 efb_pages::ops::cargo_content(&v)
             }
             "performance" => {
-                let mut v = self.perf.clone();
-                let mut to = efb_pages::perf::initial("to");
-                to.extend(std::mem::take(&mut v.to));
-                let mut ldg = efb_pages::perf::initial("ldg");
-                ldg.extend(std::mem::take(&mut v.ldg));
-                let mut applied = Default::default();
-                efb_pages::perf::operator_defaults(&mut to, &mut ldg, &mut applied, &v.settings, &table.defaults);
-                v.to = to;
-                v.ldg = ldg;
-                let mut node = efb_pages::perf::perf_content(&v);
+                let mut node = efb_pages::perf::perf_content(&self.perf_view());
                 if let Some(Field::Perf(k)) = &self.focus {
                     let text = self.edit.display(self.caret_on());
                     let act = format!("focus:pc:{k}");
@@ -3949,10 +4107,15 @@ fn fo_response(value: &str) -> String {
     }
 }
 
+fn tenth(v: f64) -> String {
+    format!("{}", (v * 10.0).round() / 10.0)
+}
+
 pub(super) fn perf_airport(db: &dyn fms::navdb::NavDatabase, icao: &str) -> Value {
     let Some(ap) = db.airport(icao) else { return json!({ "error": "Unknown airport" }) };
-    let runways: Vec<Value> = db
-        .runways(icao)
+    let ends = db.runways(icao);
+    let mag_var = ends.first().map_or(0.0, |r| (r.bearing - r.magnetic_bearing + 180.0).rem_euclid(360.0) - 180.0);
+    let runways: Vec<Value> = ends
         .iter()
         .map(|r| {
             let id = r.ident().strip_prefix(icao).unwrap_or(r.ident());
@@ -3960,7 +4123,7 @@ pub(super) fn perf_airport(db: &dyn fms::navdb::NavDatabase, icao: &str) -> Valu
             json!({ "id": id, "heading": r.magnetic_bearing, "tora_m": r.length, "toda_m": r.length, "asda_m": r.length, "lda_m": r.length })
         })
         .collect();
-    json!({ "elevation_ft": ap.location.alt.unwrap_or(0.0), "runways": runways })
+    json!({ "elevation_ft": ap.location.alt.unwrap_or(0.0), "mag_var": mag_var, "runways": runways })
 }
 
 fn visit(n: &mut Node, f: &mut dyn FnMut(&mut Node)) {
