@@ -33,6 +33,7 @@
 //! | GPS GROUND TRUE TRACK | flightmodel/position/hpath | [0, 360) |
 //! | GPS GROUND MAGNETIC TRACK | hpath + (mag_psi - psi) | [0, 360) |
 //! | INCIDENCE ALPHA | flightmodel/position/alpha | degrees, same sign |
+//! | MAGVAR | World Magnetic Model (wmm.rs) at latitude, longitude | degrees, east positive |
 //! | PLANE HEADING DEGREES MAGNETIC | flightmodel/position/mag_psi | degrees |
 //! | PLANE LONGITUDE | flightmodel/position/longitude | degrees |
 //! | LIGHT BEACON | cockpit2/switches/beacon_on | bool |
@@ -828,7 +829,7 @@ pub struct Sensors {
     baro_stby: Option<DataRef>,
     alt_stby: Option<DataRef>,
     pressure_alt: Option<DataRef>,
-    // hpath, psi, mag_psi, alpha, longitude, beacon, pushback
+    // hpath, psi, mag_psi, alpha, longitude, beacon, pushback, Better Pushback, latitude
     scalars: Vec<Option<DataRef>>,
     // Variables.
     compression: [VariableIdentifier; 5],
@@ -846,6 +847,7 @@ pub struct Sensors {
     magnetic_track: VariableIdentifier,
     alpha: VariableIdentifier,
     heading_magnetic: VariableIdentifier,
+    magvar: VariableIdentifier,
     longitude: VariableIdentifier,
     beacon: VariableIdentifier,
     pushback: VariableIdentifier,
@@ -898,6 +900,8 @@ impl Sensors {
         let magnetic_track = vars.get("GPS GROUND MAGNETIC TRACK".into());
         let alpha = vars.get("INCIDENCE ALPHA".into());
         let heading_magnetic = vars.get("PLANE HEADING DEGREES MAGNETIC".into());
+        // The FMS takes its variation from here: bearing to the next waypoint, DIR TO.
+        let magvar = vars.get("MAGVAR".into());
         let longitude = vars.get("PLANE LONGITUDE".into());
         let beacon = vars.get("LIGHT BEACON".into());
         let pushback = vars.get("PUSHBACK STATE".into());
@@ -956,6 +960,7 @@ impl Sensors {
                     "sim/cockpit2/switches/beacon_on",
                     "sim/aircraft/overflow/pushback_attached",
                     "bp/connected",
+                    "sim/flightmodel/position/latitude",
                 ],
             ),
             nav_stats_at: None,
@@ -975,6 +980,7 @@ impl Sensors {
             magnetic_track,
             alpha,
             heading_magnetic,
+            magvar,
             longitude,
             beacon,
             pushback,
@@ -1132,6 +1138,9 @@ impl Sensors {
         }
         if let Some(lon) = longitude {
             vars.write_from_xplane(&self.longitude, lon);
+            if let Some(lat) = s[8].map(|d| xplm.get_d(d)) {
+                vars.write_from_xplane(&self.magvar, crate::wmm::declination(lat, lon));
+            }
         }
         if let Some(d) = s[5] {
             vars.write_from_xplane(&self.beacon, (xplm.get_i(d) != 0) as i32 as f64);
