@@ -1099,6 +1099,8 @@ impl Fuel {
         if let (Some(now), Some(written)) = (self.read_xplane(xplm), self.last_written) {
             if now.iter().zip(&written).any(|(a, b)| (a - b).abs() > OUTSIDE_CHANGE_KG) {
                 self.take_changed_from_xplane(&now, Some(&written));
+                let mut by_name = VarsByName { vars: &mut *vars, ids: &mut self.names, msfs: &mut self.msfs };
+                self.legacy.restart_transfers(&mut by_name, &mut self.net);
             }
         }
 
@@ -1401,7 +1403,14 @@ impl Fuel {
                 continue;
             }
             let fill_fraction = self.net.tank_total_gallons(t) / capacity_gal;
-            self.net.set_tank_pump_derate(t, fluids::collector_cell_cover(fill_fraction, pitch, bank, g));
+            let cover = if ENGINE_FEED_TANKS.contains(&t) {
+                fluids::collector_cell_cover(fill_fraction, pitch, bank, g)
+            } else {
+                // A transfer tank is pumped dry: FlyByWire's transfer logic
+                // moves on to the next tank only once this one is empty.
+                fluids::attitude_cover(pitch, bank, g)
+            };
+            self.net.set_tank_pump_derate(t, cover);
         }
     }
 
