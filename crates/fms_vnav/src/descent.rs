@@ -158,11 +158,12 @@ pub struct IdleDescentStrategy<'a> {
     pub atm: Atmosphere,
     pub config: &'a AircraftConfig,
     pub default_config: SurfaceConfig,
+    pub thrust: Option<f64>,
 }
 
 impl<'a> IdleDescentStrategy<'a> {
     pub fn new(params: &'a ComputationParameters, config: &'a AircraftConfig) -> Self {
-        Self { params, atm: params.atmosphere(), config, default_config: SurfaceConfig::default() }
+        Self { params, atm: params.atmosphere(), config, default_config: SurfaceConfig::default(), thrust: None }
     }
 
     pub fn above_profile(params: &'a ComputationParameters, config: &'a AircraftConfig) -> Self {
@@ -171,7 +172,13 @@ impl<'a> IdleDescentStrategy<'a> {
             atm: params.atmosphere(),
             config,
             default_config: SurfaceConfig { flap_conf: FlapConf::Clean, gear_extended: false, speedbrakes_extended: true },
+            thrust: None,
         }
+    }
+
+    /// Clean at idle as this aircraft really flies, see `AircraftConfig::as_flown_at_idle`.
+    pub fn as_flown(params: &'a ComputationParameters, flown: &'a AircraftConfig) -> Self {
+        Self { thrust: Some(FLOWN_IDLE_THRUST), ..Self::new(params, flown) }
     }
 
     fn env(&self, c: SurfaceConfig) -> StepEnv {
@@ -183,6 +190,7 @@ impl<'a> IdleDescentStrategy<'a> {
             speedbrakes_extended: c.speedbrakes_extended,
             flaps: c.flap_conf,
             gear_extended: c.gear_extended,
+            thrust: self.thrust,
         }
     }
 
@@ -216,6 +224,9 @@ impl DescentStrategy for IdleDescentStrategy<'_> {
         pred::speed_change_step(self.config, -1.0, ia, initial_speed, final_speed, initial_mach, final_mach, n1, fob, hw, &self.env(c), None)
     }
 }
+
+/// Pounds for all four engines: 1 to 3 kN of drag each from 30,000 to 7,500 ft (YSNF to YBCG and KMIA to KDEN).
+const FLOWN_IDLE_THRUST: f64 = -2000.0;
 
 const DISTANCE_EPSILON: f64 = 1e-4;
 
@@ -268,7 +279,8 @@ impl<'a> IdlePathBuilder<'a> {
         to_distance: f64,
     ) {
         let managed_descent_mach = self.params.managed_descent_speed_mach;
-        let strategy = IdleDescentStrategy::new(self.params, self.config);
+        let flown = self.config.as_flown_at_idle();
+        let strategy = IdleDescentStrategy::as_flown(self.params, &flown);
         let take_limit = speed_profile.should_take_descent_speed_limit();
         let limit = self.params.descent_speed_limit;
 

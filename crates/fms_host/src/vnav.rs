@@ -386,6 +386,15 @@ impl VnavHost {
             3 | 4 => params.approach_speed,
             _ => c.speeds.vls,
         };
+        // FlyByWire's `getDestEFOB`. Without it the descent was computed for an aircraft landing with 4,000 lb of fuel,
+        // 25 t too light into YBCG, and its idle path was too steep.
+        let on_board = Some(params.fuel_on_board).filter(|f| f.is_finite());
+        let predicted = plan.destination_leg_index().and_then(|i| self.predictions.get(&i)).map(|p| p.estimated_fuel_on_board).filter(|f| f.is_finite());
+        let estimated_destination_fuel = match (predicted, on_board) {
+            (Some(p), Some(f)) => Some(p.min(f)),
+            (None, f) if params.flight_phase >= fms_vnav::profile::FlightPhase::Descent => f,
+            (p, _) => p,
+        };
         let ri = RecomputeInputs {
             modes: self.modes,
             plan: &cplan,
@@ -397,7 +406,7 @@ impl VnavHost {
             green_dot_speed: c.speeds.green_dot.unwrap_or(0.),
             approach_qnh: qnh_to_millibar(c.perf.and_then(|d| d.approach_qnh).unwrap_or(1013.25)),
             approach_temperature: c.perf.and_then(|d| d.approach_temperature).unwrap_or(0.),
-            estimated_destination_fuel: None,
+            estimated_destination_fuel,
             winds: &winds,
         };
         self.driver.recompute(&params, &ri);

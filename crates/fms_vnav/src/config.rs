@@ -62,6 +62,18 @@ fn t(rows: &[&[f64]]) -> Table {
 }
 
 impl AircraftConfig {
+    /// With the clean drag the aircraft has in X-Plane instead of FlyByWire's: from Mach 0.5 up OpenAP's polar, which
+    /// the plugin's `drag_match` holds it to, and below that about a fifth more, X-Plane's own, which it leaves. FlyByWire's
+    /// polar has 15 % more drag at 289 kt and as much less at 250 kt (YSNF to YBCG, 336 t, 28 December 2026): the
+    /// idle path was too steep first (308 kt for 289) and too shallow then (221 kt for 250).
+    pub fn as_flown_at_idle(&self) -> Self {
+        let mut flown = self.clone();
+        flown.flight.drag_polar_coefficients[FlapConf::Clean as usize] = vec![0.0145, 0.0, 0.044, 0.0];
+        flown.flight.mach_values = vec![0.0, 0.47, 0.51, 0.8, 0.85, 0.9, 0.95, 1.0];
+        flown.flight.drag_coefficient_corrections = vec![0.0044, 0.0044, 0.0, 0.0, 0.0008, 0.0021, 0.004, 0.0072];
+        flown
+    }
+
     pub fn a380() -> Self {
         let flight = FlightModelParameters {
             wing_span: 261.65,

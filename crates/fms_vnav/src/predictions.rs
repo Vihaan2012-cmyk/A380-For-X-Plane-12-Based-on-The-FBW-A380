@@ -34,6 +34,8 @@ pub struct StepEnv {
     pub speedbrakes_extended: bool,
     pub flaps: FlapConf,
     pub gear_extended: bool,
+    /// Pounds, all engines, in place of the engine model's thrust.
+    pub thrust: Option<f64>,
 }
 
 impl StepEnv {
@@ -46,6 +48,7 @@ impl StepEnv {
             speedbrakes_extended: false,
             flaps: FlapConf::Clean,
             gear_extended: false,
+            thrust: None,
         }
     }
 }
@@ -85,7 +88,7 @@ fn thrust_and_flow(
     let e = &cfg.engine;
     let corrected_thrust = eng::table_interpolation(&e.table1506, n1, mach) * e.number_of_engines * e.max_thrust;
     let corrected_flow = eng::corrected_fuel_flow(e, n1, mach, alt_for_flow) * e.number_of_engines;
-    let thrust = eng::uncorrected_thrust(corrected_thrust, delta2);
+    let thrust = env.thrust.unwrap_or_else(|| eng::uncorrected_thrust(corrected_thrust, delta2));
     let flow = 0.0f64.max(eng::uncorrected_fuel_flow(corrected_flow, delta2, theta2) * (1.0 + env.perf_factor_percent / 100.0));
     (thrust, flow)
 }

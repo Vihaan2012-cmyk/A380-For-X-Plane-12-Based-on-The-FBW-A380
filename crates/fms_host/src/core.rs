@@ -2418,6 +2418,21 @@ mod tests {
         }
     }
 
+    /// YSNF to YBCG, 28 December 2026: the descent was computed for 4,000 lb left at the runway, 25 t too light.
+    #[test]
+    fn the_descent_path_is_computed_for_the_fuel_left_at_the_destination() {
+        let mut inputs = Inputs { lat: 40.4723, lon: -73.9022, on_ground: false, indicated_altitude_ft: 3500., plane_altitude_ft: 3500., pressure_altitude_ft: Some(3500.), n2: [90.; 4], fcu_selected_altitude_ft: 3500., fcu_speed: -1., fcu_speed_managed: true, lateral_mode: 20, vertical_mode: 10, fqms_gross_weight_kg: Some(396_000.), fqms_fuel_on_board_kg: Some(34_000.), fqms_cg_percent: Some(35.), cas_kt: Some(250.), true_airspeed_kt: 260., ground_speed_kt: 260., ..Inputs::default() };
+        let db = MemoryNavDb::default();
+        let mut core = newark_core(&db, &inputs);
+        enter(&mut core, FlightPhase::Cruise);
+        for _ in 0..20 {
+            inputs.lon -= 0.0001;
+            core.tick(&db, 1000., &inputs);
+        }
+        let landing = core.vnav.driver.descent_profile.as_ref().unwrap().checkpoints.last().unwrap().remaining_fuel_on_board * LB_TO_KG;
+        assert!((30_000. ..34_000.).contains(&landing), "{landing:.0} kg");
+    }
+
     /// Slowing down from DECEL to the approach speed the FMS asked for idle and speed on the elevator from EMBAY on: 2,200
     /// ft/min and 480 ft below the path at KEWR on 27 December 2026.
     #[test]

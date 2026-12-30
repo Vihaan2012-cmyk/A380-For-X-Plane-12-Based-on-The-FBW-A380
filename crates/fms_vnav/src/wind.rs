@@ -73,7 +73,11 @@ pub fn scale_wind_vector(v: WindVector, scale: f64, fixes: WindFixes) -> WindVec
 }
 
 pub fn interpolate_wind_vector(x: f64, x0: f64, x1: f64, v0: WindVector, v1: WindVector, fixes: WindFixes) -> WindVector {
+    let still = |v: WindVector| fixes.shortest_arc_direction && v.magnitude == Some(0.0);
     let direction = match (v0.direction, v1.direction) {
+        // Still air has no direction: a wind fading into it keeps its own instead of turning to north.
+        (a, _) if still(v1) => a,
+        (_, b) if still(v0) => b,
         (Some(a), Some(mut b)) => {
             if fixes.shortest_arc_direction {
                 while b - a > PI {

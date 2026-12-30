@@ -620,10 +620,15 @@ impl DescentGuidance {
             self.is_in_overspeed_condition = true;
             self.is_in_underspeed_condition = false;
         }
-        if !self.is_in_underspeed_condition && airspeed < lower_limit {
+        // The engines need 15 to 20 s from idle. FlyByWire asks for thrust at the lower margin only and takes it away 5 kt
+        // later, which gave 221 kt for 250, a burst to 54 % N1 and idle again. Half way to the margin leaves them that
+        // time, and the thrust stays until the idle path is too steep for the target speed.
+        let margins = self.speed_state == SpeedState::TargetAndMargins;
+        let (ask, release) = if margins { ((self.speed_target + lower_limit) / 2.0, self.speed_target.max(lower_limit) + 5.0) } else { (lower_limit, lower_limit + 5.0) };
+        if !self.is_in_underspeed_condition && airspeed < ask {
             self.is_in_underspeed_condition = true;
             self.is_in_overspeed_condition = false;
-        } else if self.is_in_underspeed_condition && airspeed > lower_limit + 5.0 {
+        } else if self.is_in_underspeed_condition && airspeed > release {
             self.is_in_underspeed_condition = false;
         }
     }

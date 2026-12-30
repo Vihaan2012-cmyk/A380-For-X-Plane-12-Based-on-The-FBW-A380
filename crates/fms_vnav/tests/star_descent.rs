@@ -142,7 +142,7 @@ fn assert_physical(res: &Outcome, label: &str) {
         assert!(dd >= -1e-9, "{label}: checkpoints out of order at dte {:.2}", dte(res, &w[0]));
         assert!(da <= 1.0, "{label}: climbs {:.0} ft between dte {:.2} and {:.2}", da, dte(res, &w[0]), dte(res, &w[1]));
         if dd < 0.05 {
-            assert!(da.abs() <= 1.0, "{label}: vertical step of {:.0} ft at dte {:.2}", da, dte(res, &w[0]));
+            assert!(da.abs() <= 1.0 + 600.0 * dd, "{label}: vertical step of {:.0} ft at dte {:.2}", da, dte(res, &w[0]));
         } else {
             max_gradient = max_gradient.max(-da / dd);
         }

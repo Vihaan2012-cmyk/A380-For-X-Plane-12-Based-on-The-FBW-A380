@@ -238,3 +238,25 @@ fn above_the_geometric_path_the_speed_stays_on_the_autothrust() {
         assert!((g.out.fg_target_altitude - (i.current_pressure_altitude - correction)).abs() < 1., "{deviation} ft");
     }
 }
+
+/// YSNF to YBCG, 28 December 2026: thrust came at 230 kt for a 250 kt target, too late for engines at idle, went at 235 again.
+#[test]
+fn thrust_comes_before_the_lower_margin_and_stays_until_the_target_is_passed() {
+    let cfg = AircraftConfig::a380();
+    let prof = profile(&cfg);
+    let mut p = params();
+    p.present_altitude = 19500.0;
+    let mut rel = AircraftToDescentProfileRelation::default();
+    let mut g = DescentGuidance::new(&cfg);
+    g.update_profile(&mut rel, Some(&prof));
+    let i = inputs(FcuModes { vertical: vertical::DES, speed_managed: true, ..Default::default() });
+    let mut fly = |ias: f64| {
+        for _ in 0..3 {
+            g.update(50.0, 60.0, &mut rel, Some(&prof), &p, &GuidanceInputs { current_airspeed: ias, ..i });
+        }
+        g.des_submode()
+    };
+    for (ias, submode) in [(300., RequestedVerticalMode::VpathThrust), (292., RequestedVerticalMode::VpathThrust), (289., RequestedVerticalMode::VpathSpeed), (304., RequestedVerticalMode::VpathSpeed), (306., RequestedVerticalMode::VpathThrust), (292., RequestedVerticalMode::VpathThrust)] {
+        assert_eq!(fly(ias), submode, "{ias} kt");
+    }
+}
