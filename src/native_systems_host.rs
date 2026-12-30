@@ -784,6 +784,8 @@ struct FwsModule {
     fws: fws::Fws,
     latest: BTreeMap<String, fws::Out>,
     compared_at: f64,
+    /// The ECAM alerts already logged.
+    alerts: Vec<u32>,
 }
 
 impl FwsModule {
@@ -802,6 +804,15 @@ impl FwsModule {
                 }
             };
             self.latest.insert(name, e.out);
+        }
+        let alerts = self.fws.current_procedures();
+        if ctx.authoritative && alerts != self.alerts {
+            for (ids, others, what) in [(&alerts, &self.alerts, "on"), (&self.alerts, &alerts, "off")] {
+                for id in ids.iter().filter(|id| !others.contains(id)) {
+                    crate::flight_events::say(&format!("ecam: {} ({id}) {what}, flight phase {}", fws::Fws::title(*id), self.fws.flight_phase()));
+                }
+            }
+            self.alerts = alerts;
         }
         s.vars.push((crate::native_shadow_patches::FWS_STARTUP_VAR.to_string(), self.fws.startup_completed() as u8 as f64));
         for (_, e) in self.fws.take_extra() {
@@ -1087,7 +1098,7 @@ impl Natives {
             xpdr: Xpdr { unit: rmp::TransponderUnit::new(), vars: rmp::Vars::new(), started: false },
             amu: Amu::new(),
             btv: Btv { oans: None, with_nav: false },
-            fws: FwsModule { fws: fws::Fws::new(0.), latest: BTreeMap::new(), compared_at: f64::NEG_INFINITY },
+            fws: FwsModule { fws: fws::Fws::new(0.), latest: BTreeMap::new(), compared_at: f64::NEG_INFINITY, alerts: Vec::new() },
             light: Light::new(),
             keys: KeyInterceptor::new(),
             seat: Seat { manager: PilotSeatManager::new(A380X_FLIGHT_DECK), started: false, seat: 0., in_deck: 0. },

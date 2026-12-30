@@ -17,7 +17,7 @@ pub const ENV: &str = "FBW_NATIVE_SCREENS";
 /// How long the render thread waits for a sim frame before drawing anyway,
 /// so the screens still move while the flight loop is not ticking (paused).
 pub const IDLE_WAIT: Duration = Duration::from_millis(33);
-const REPORT_EVERY: Duration = Duration::from_secs(10);
+const REPORT_EVERY: Duration = Duration::from_secs(60);
 const SLOW_SCREEN_PERIOD: Duration = Duration::from_millis(33);
 const PASS_BUDGET: Duration = Duration::from_millis(28);
 const STALE_AFTER: Duration = Duration::from_millis(150);

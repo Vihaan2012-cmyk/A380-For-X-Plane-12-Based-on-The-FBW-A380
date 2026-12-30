@@ -75,6 +75,7 @@ mod lights;
 // [slot modules: oxygen] Crew and passenger oxygen quantity, consumption,
 // low-pressure caution and mask deployment.
 mod oxygen;
+mod flight_events;
 mod flight_watch;
 mod cabin_mood;
 #[cfg(feature = "js")]
@@ -1484,6 +1485,7 @@ struct Plugin {
     oxygen: oxygen::Oxygen,
     // [slot fields: cabin option] The EFB's "Passenger cabin" switch.
     flight_watch: flight_watch::FlightWatch,
+    flight_events: flight_events::FlightEvents,
     cabin_mood: cabin_mood::CabinMood,
     spill_lights: spill_lights::SpillLights,
     wing_flex: wing_flex::WingFlexAnims,
@@ -2164,6 +2166,7 @@ impl Plugin {
             // [slot init: oxygen]
             oxygen,
             flight_watch: flight_watch::FlightWatch::default(),
+            flight_events: flight_events::FlightEvents::default(),
             cabin_mood: cabin_mood::CabinMood::default(),
             spill_lights: spill_lights::SpillLights::default(),
             wing_flex: wing_flex::WingFlexAnims::new(),
@@ -2551,6 +2554,7 @@ impl Plugin {
         self.surv_panel.update(&mut self.vars, xplm);
         self.ground_service_panel.update(&mut self.vars);
         let events = afs_events::take();
+        self.flight_events.buttons(&events);
         // Sidestick priority takeover pushbuttons: a held state (see
         // afs_events::PriorityTakeoverCommands), written straight into the
         // LVars the PRIM/SEC discrete inputs read every tick
@@ -2873,6 +2877,7 @@ impl Plugin {
         if !crate::xp_writes_skip("forces") {
             self.drag_match.update(xplm, delta, true, self.engine_forces.applied_thrust_n());
         }
+        self.flight_events.update(&mut self.vars, xplm, delta);
         self.flight_watch.update(&mut self.vars, delta);
         self.cabin_mood.update(&mut self.vars, xplm, delta);
         self.spill_lights.update(&mut self.vars);
@@ -3728,7 +3733,11 @@ pub unsafe extern "C" fn XPluginStart(
     let xplm_ref = &raw mut XPLM;
     *xplm_ref = Some(xplm);
     diag::start();
-    log(&format!("starting on {} {}, X-Plane at {:?}", std::env::consts::OS, std::env::consts::ARCH, xp::system_path()));
+    log(&format!("starting on {} {}, X-Plane at {:?}", std::env::consts::OS, std::env::consts::ARCH, xp::system_path().map(|p| flight_events::without_user(&p.to_string_lossy()))));
+    // Set by whoever builds a test version: which changes it carries.
+    if let Some(build) = option_env!("FBW_TEST_BUILD") {
+        log(&format!("test build: {build}"));
+    }
     if let Some(dir) = diag::dir() {
         log(&format!("diagnostics capture is on: {}", dir.display()));
     }

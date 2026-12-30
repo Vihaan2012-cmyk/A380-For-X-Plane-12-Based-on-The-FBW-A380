@@ -58,6 +58,11 @@ impl Fws {
         self.core.as_ref().map_or(Vec::new(), |c| c.l.presented.iter().map(|p| p.id).collect())
     }
 
+    /// The ECAM title of an alert `current_procedures` names, without its colour codes.
+    pub fn title(id: u32) -> &'static str {
+        fws_data::alert(id).map_or("", |a| a.comment)
+    }
+
     pub fn startup_completed(&self) -> bool {
         self.core.as_ref().is_some_and(|c| c.s.startup_completed)
     }

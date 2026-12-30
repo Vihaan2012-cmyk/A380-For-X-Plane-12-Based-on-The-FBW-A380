@@ -67,7 +67,7 @@ impl FlightWatch {
         });
         let phase = vars.read(&ids.phase);
         if self.phase.is_some_and(|p| p != phase) {
-            crate::log(&format!(
+            crate::flight_events::say(&format!(
                 "fms: flight phase {} -> {} (nose gear compressed {}/{}, N2 engine 2 {:.1} engine 3 {:.1}, altitude {:.0} ft, IAS {:.0} kt)",
                 phase_name(self.phase.unwrap_or(0.)),
                 phase_name(phase),
@@ -83,7 +83,7 @@ impl FlightWatch {
         // The FMS only leaves climb once pressure altitude reaches this, so a stuck CLB shows here.
         let cruise = vars.read(&ids.cruise);
         if self.cruise.is_some_and(|c| c != cruise) {
-            crate::log(&format!("fms: cruise altitude {:.0} -> {cruise:.0} ft at {:.0} ft, phase {}", self.cruise.unwrap_or(0.), vars.read(&ids.altitude), phase_name(phase)));
+            crate::flight_events::say(&format!("fms: cruise altitude {:.0} -> {cruise:.0} ft at {:.0} ft, phase {}", self.cruise.unwrap_or(0.), vars.read(&ids.altitude), phase_name(phase)));
         }
         self.cruise = Some(cruise);
         // The speed the PFD and autothrust aim for against the ADR's own airspeed, which X-Plane's IAS can differ from.
@@ -92,12 +92,12 @@ impl FlightWatch {
         let magenta = if limit.SSM == 3 { format!("{:.0} ft", limit.Data) } else { "none".to_owned() };
         let speeds = format!("target {:.0} kt, ADR {:.1} kt, V2 {v2:.0}, flaps {flaps:.0}, PFD constraint {magenta}", target.Data, cas.Data);
         if self.flaps.is_some_and(|f| f != flaps) {
-            crate::log(&format!("speeds: {speeds} | IAS {:.0} kt at {:.0} ft, phase {}", vars.read(&ids.ias), vars.read(&ids.altitude), phase_name(phase)));
+            crate::flight_events::say(&format!("speeds: {speeds} | IAS {:.0} kt at {:.0} ft, phase {}", vars.read(&ids.ias), vars.read(&ids.altitude), phase_name(phase)));
         }
         self.flaps = Some(flaps);
         let modes = ids.modes.map(|id| vars.read(&id));
         if self.modes.is_some_and(|m| m != modes) {
-            crate::log(&format!(
+            crate::flight_events::say(&format!(
                 "fma: lateral {} vertical {} armed {} | constraint {:.0} ft, AP1 {} | A/THR status {} mode {}, TLA {:.0}/{:.0}/{:.0}/{:.0} | {:.0} ft, VS {:.0} fpm, IAS {:.0} kt, phase {} | {speeds}",
                 modes[0], modes[1], modes[2], modes[3], modes[4], modes[5], modes[6],
                 vars.read(&ids.tla[0]), vars.read(&ids.tla[1]), vars.read(&ids.tla[2]), vars.read(&ids.tla[3]),
@@ -108,7 +108,7 @@ impl FlightWatch {
         let path = ids.path.map(|id| vars.read(&id));
         let td_reached = path[5] != 0.;
         if td_reached && !self.td_reached {
-            crate::log(&format!("fms: top of descent reached at {:.0} ft, phase {}", vars.read(&ids.altitude), phase_name(phase)));
+            crate::flight_events::say(&format!("fms: top of descent reached at {:.0} ft, phase {}", vars.read(&ids.altitude), phase_name(phase)));
         }
         self.td_reached = td_reached;
         // Every minute in climb and every 5 minutes in cruise, so that a flight of several hours adds about 100 lines.
@@ -121,7 +121,7 @@ impl FlightWatch {
         if self.climb_log_s >= climb_period {
             self.climb_log_s = 0.0;
             let d = ids.descent.map(|id| vars.read(&id));
-            crate::log(&format!(
+            crate::flight_events::say(&format!(
                 "profile: {} vertical {} | {:.0} ft, pressure {:.0} ft, VS {:.0} fpm | IAS {:.0} kt, M {:.3}, managed {:.0}, selected {:.2} | cruise {cruise:.0} ft, constraint {:.0} ft | A/THR mode {}, N1 {:.1} | {:.1} t, next fix {:.1} nm | {speeds}",
                 phase_name(phase), modes[1], vars.read(&ids.altitude), vars.read(&ids.pressure_altitude), vars.read(&ids.vs), vars.read(&ids.ias), vars.read(&ids.mach), path[2], d[4],
                 modes[3], modes[6], vars.read(&ids.n1[0]), path[3] / 1000., path[4]
@@ -133,7 +133,7 @@ impl FlightWatch {
             self.descent_log_s = 0.0;
             let d = ids.descent.map(|id| vars.read(&id));
             let n1 = ids.n1.map(|id| vars.read(&id));
-            crate::log(&format!(
+            crate::flight_events::say(&format!(
                 "descent: vertical {} (FG wants mode {} VS {:.0}, FCU VS {:.0}) | VS {:.0} fpm at {:.0} ft | IAS {:.0} kt, managed {:.0}, selected {:.0} | A/THR mode {}, TLA {:.0}, N1 {:.1}/{:.1}/{:.1}/{:.1} | speedbrake {:.2} | M {:.3}, path {}, constraint {:.0} ft, next fix {:.1} nm | {speeds}",
                 modes[1], d[0], d[1], d[2], vars.read(&ids.vs), vars.read(&ids.altitude), vars.read(&ids.ias), path[2], d[4], modes[6], vars.read(&ids.tla[0]), n1[0], n1[1], n1[2], n1[3], d[5],
                 vars.read(&ids.mach),
@@ -146,7 +146,7 @@ impl FlightWatch {
             let low = vars.read(&ids.low[i]) != 0.;
             let level = vars.read(&ids.level[i]);
             if low && !self.low[i] {
-                crate::log(&format!(
+                crate::flight_events::say(&format!(
                     "hyd: {} reservoir level low ({level:.2} gal) at {:.0} ft, {:.0} kt; active failures {:?}",
                     LOOPS[i].to_lowercase(),
                     vars.read(&ids.altitude),
