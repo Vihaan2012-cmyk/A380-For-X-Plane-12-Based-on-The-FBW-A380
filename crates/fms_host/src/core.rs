@@ -156,6 +156,7 @@ const FMS_CYCLE_TIME_MS: f64 = 250.;
 const CONFIG_ACCEL_ALT_FT: f64 = 1500.;
 const LB_TO_KG: f64 = 0.453_592_37;
 const DEST_DATA_CHECK_PERIOD_MS: f64 = 15_000.;
+const CRUISE_LEVEL_CONFIRM_MS: f64 = 3_000.;
 
 #[derive(Default)]
 struct HoldState {
@@ -190,6 +191,8 @@ pub struct FmsCore {
     last_fp_version: Option<(bool, u32)>,
     last_efis: Option<[(i32, f64); 2]>,
     last_master_prim_fcu: Option<[f64; 4]>,
+    /// Time since the FCU altitude was last turned, until `check_cruise_level_change` has dealt with it.
+    fcu_altitude_turned_ms: Option<f64>,
     last: Inputs,
     fms_cycle_ms: f64,
     cruise_latch: Option<f64>,
@@ -277,6 +280,7 @@ impl FmsCore {
             last_fp_version: None,
             last_efis: None,
             last_master_prim_fcu: None,
+            fcu_altitude_turned_ms: None,
             last: Inputs::default(),
             fms_cycle_ms: 0.,
             cruise_latch: None,
@@ -709,6 +713,7 @@ impl FmsCore {
         }
         self.phase.update(dt_ms, &pi);
         self.fcu_phase_events(inputs, &pi);
+        self.check_cruise_level_change(dt_ms, inputs);
         self.process_transitions(db);
         if self.phase.phase() == FlightPhase::Done && self.is_reset && self.fms.active().is_some_and(|p| p.origin_airport.is_some()) {
             let pi = self.current_phase_inputs();
@@ -1038,6 +1043,23 @@ impl FmsCore {
         self.cruise_latch = Some(alt);
         self.sink.set("A32NX_AIRLINER_CRUISE_ALTITUDE", alt);
         self.run_sync_perf();
+    }
+
+    /// `FmcAircraftInterface.checkCruiseLevelChangeDueToFcu`: an FCU altitude turned above the cruise level in a climb
+    /// becomes the new cruise level after 3 s, without a push. FlyByWire resets its own timer, so there it never happens.
+    fn check_cruise_level_change(&mut self, dt_ms: f64, inputs: &Inputs) {
+        let Some(waited) = self.fcu_altitude_turned_ms else { return };
+        let climbing = [11, 13, 17, 18].iter().any(|b| inputs.word3_bit(*b));
+        if self.phase.phase() != FlightPhase::Climb {
+            self.fcu_altitude_turned_ms = None;
+        } else if !climbing {
+            // Level at a constraint, for example: it counts once the climb goes on.
+        } else if waited + dt_ms >= CRUISE_LEVEL_CONFIRM_MS {
+            self.fcu_altitude_turned_ms = None;
+            self.on_step_climb_descent();
+        } else {
+            self.fcu_altitude_turned_ms = Some(waited + dt_ms);
+        }
     }
 
     fn delete_outdated_cruise_steps(&mut self, old_level: f64, new_level: f64) {
@@ -1670,6 +1692,7 @@ impl FmsCore {
         let (vs, fpa) = (arinc_value(now[1]).unwrap_or(0.), arinc_value(now[2]).unwrap_or(0.));
         if now[0] != last[0] && normal(now[0]) {
             self.phase.handle_fcu_alt_knob_turn(dist, vs, fpa, pi);
+            self.fcu_altitude_turned_ms = Some(0.);
         }
         let mut step = false;
         if (now[1] != last[1] && normal(now[1])) || (now[2] != last[2] && normal(now[2])) {
@@ -2639,6 +2662,26 @@ mod tests {
             if late_nm == 0. {
                 assert!((23_950. ..24_100.).contains(&at[&590].0) && (13_950. ..14_100.).contains(&at[&620].0), "{at:?}");
             }
+        }
+    }
+
+    /// Turned up while climbing in CLB: the cruise level follows after 3 s at the new value. Turned down, it stays.
+    #[test]
+    fn an_fcu_altitude_above_the_cruise_level_becomes_the_new_one_in_a_climb() {
+        let db = MemoryNavDb::default();
+        let mut inputs = Inputs { on_ground: false, indicated_altitude_ft: 9_000., pressure_altitude_ft: Some(9_000.), n2: [90.; 4], vertical_mode: 22, ..Inputs::default() };
+        let mut core = newark_core(&db, &inputs);
+        core.fms.perf.ensure(0).cruise_flight_level = Some(310.);
+        inputs.master_prim_fcu = [arinc(31_000.), 0., 0., arinc_word(11)];
+        core.tick(&db, 50., &inputs);
+        enter(&mut core, FlightPhase::Climb);
+        let level = |core: &FmsCore| core.fms.perf.get(0).unwrap().cruise_flight_level;
+        for (selected, seconds, expected) in [(33_000., 2, 310.), (35_000., 2, 310.), (35_000., 2, 350.), (20_000., 5, 350.)] {
+            inputs.master_prim_fcu[0] = arinc(selected);
+            for _ in 0..seconds * 10 {
+                core.tick(&db, 100., &inputs);
+            }
+            assert_eq!(level(&core), Some(expected), "after {seconds} s at {selected}");
         }
     }
 }
