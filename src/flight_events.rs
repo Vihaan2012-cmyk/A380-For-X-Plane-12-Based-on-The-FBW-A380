@@ -7,6 +7,7 @@ use std::time::Instant;
 use systems::simulation::{SimulatorReaderWriter, VariableIdentifier, VariableRegistry};
 
 use crate::afs_events::EventInputs;
+use crate::extra_backend_fbw::{Alignment, Runways};
 use crate::xp::{DataRef, Xplm};
 use crate::Vars;
 
@@ -80,11 +81,30 @@ struct Frame {
     paused: bool,
     sim_rate: f64,
     gpws: bool,
+    /// Magnetic heading, and the runway underneath or just ahead.
+    magnetic_heading: f64,
+    runway: Option<Alignment>,
 }
 
 impl Frame {
     fn main_gear_down(&self) -> bool {
         self.tyres[1..].iter().any(|d| *d > 0.005)
+    }
+
+    fn runway(&self) -> String {
+        let Some(r) = self.runway else { return "no runway".to_owned() };
+        let from_course = |v: f64| (v - r.course_deg + 180.).rem_euclid(360.) - 180.;
+        let crosswind = self.wind[1] * from_course(self.wind[0] + self.heading - self.magnetic_heading).to_radians().sin();
+        format!(
+            "runway {}: {}, {:.0} ft past the threshold of {:.0}, heading {:+.1} track {:+.1} to it, crosswind {:.0} kt from the {}",
+            String::from_utf8_lossy(&r.ident).trim_end(), side(r.offset_ft), r.past_threshold_ft, r.length_ft, from_course(self.heading), from_course(self.track),
+            crosswind.abs(), if crosswind < 0. { "left" } else { "right" }
+        )
+    }
+
+    /// The touchdown zone: the first 3,000 ft from the threshold, or the first third of a shorter runway.
+    fn in_touchdown_zone(&self) -> Option<bool> {
+        self.runway.map(|r| (0. ..=(r.length_ft / 3.).min(3_000.)).contains(&r.past_threshold_ft))
     }
 
     fn state(&self) -> String {
@@ -103,6 +123,10 @@ impl Frame {
             self.tyres[0], self.tyres[1], self.tyres[3], self.tyres[2], self.tyres[4]
         )
     }
+}
+
+fn side(offset_ft: f64) -> String {
+    format!("{:.0} ft {} of the centreline", offset_ft.abs(), if offset_ft < 0. { "left" } else { "right" })
 }
 
 fn altimeter(inhg: f64) -> String {
@@ -158,6 +182,8 @@ struct Recorder {
     no_contact_s: f64,
     contact: Option<Contact>,
     contacts: u32,
+    /// Furthest left (negative) and right of the centreline since touchdown, feet.
+    furthest_ft: [f64; 2],
     since_touchdown_s: f64,
     period_s: f64,
     state_s: f64,
@@ -282,6 +308,7 @@ impl Recorder {
                 self.contacts += 1;
                 if self.contacts == 1 {
                     self.since_touchdown_s = 0.;
+                    self.furthest_ft = [0.; 2];
                 }
                 self.contact = Some(Contact { before: *last, peak_g: f.g, age_s: 0. });
             }
@@ -292,8 +319,8 @@ impl Recorder {
             if c.age_s >= 0.4 {
                 let b = &c.before;
                 out.push(format!(
-                    "touchdown: number {}, VS {:.0}, pitch {:.1} rate {:.2}, bank {:.1}, peak G {:.2}, IAS {:.0} GS {:.0}, heading {:.1} track {:.1}, localizer {:.3} deg, TLA {:.0?}, N1 {:.0?} | {}",
-                    self.contacts, b.vs, b.pitch, b.pitch_rate, b.bank, c.peak_g, b.ias, b.ground_speed, b.heading, b.track, b.ils[1], b.tla, b.n1, b.state()
+                    "touchdown: number {}, VS {:.0}, pitch {:.1} rate {:.2}, bank {:.1}, peak G {:.2}, IAS {:.0} GS {:.0}, heading {:.1} track {:.1}, localizer {:.3} deg, TLA {:.0?}, N1 {:.0?} | {}, touchdown zone {} | {}",
+                    self.contacts, b.vs, b.pitch, b.pitch_rate, b.bank, c.peak_g, b.ias, b.ground_speed, b.heading, b.track, b.ils[1], b.tla, b.n1, b.runway(), b.in_touchdown_zone().map_or("unknown", |z| if z { "yes" } else { "NO" }), b.state()
                 ));
                 self.contact = None;
             }
@@ -303,9 +330,16 @@ impl Recorder {
             self.flown = true;
             self.contacts = 0;
         } else if !self.airborne && f.ground_speed < 30. {
+            if self.flown && self.contacts > 0 {
+                out.push(format!("rollout: over at {:.0} kt, {}; furthest {} and {}", f.ground_speed, f.runway(), side(self.furthest_ft[0]), side(self.furthest_ft[1])));
+            }
             self.flown = false;
         }
         let landed = self.contacts > 0;
+        // Down to 40 kt: slower than that it may be turning off.
+        if let (true, Some(r)) = (landed && f.ground_speed > 40., f.runway) {
+            self.furthest_ft = [self.furthest_ft[0].min(r.offset_ft), self.furthest_ft[1].max(r.offset_ft)];
+        }
         let every = if self.flown && f.height_ft < 100. && f.phase >= 4. {
             Some(("landing", if landed && self.since_touchdown_s > 10. { 1. } else { 0.25 }))
         } else if !self.flown && f.phase == 1. && f.ground_speed > 20. {
@@ -323,7 +357,7 @@ impl Recorder {
                 "ils: {:.2} MHz, localizer {} {:.3} deg, glide slope {} {:.3} deg | {:.0} ft above ground, VS {:.0}, pitch {:.1}, bank {:.1}, heading {:.1} track {:.1}, IAS {:.0} | wind {:.0}/{:.0} kt",
                 f.ils[4] / 100., received(f.ils[0]), f.ils[1], received(f.ils[2]), f.ils[3], f.height_ft, f.vs, f.pitch, f.bank, f.heading, f.track, f.ias, f.wind[0], f.wind[1]
             ),
-            _ => format!("{kind}: {}", f.motion()),
+            _ => format!("{kind}: {} | {}", f.motion(), f.runway()),
         });
     }
 }
@@ -352,7 +386,7 @@ const VARS: [&str; 45] = [
 
 const SPEEDS: [&str; 3] = ["AIRLINER_V1_SPEED", "AIRLINER_VR_SPEED", "AIRLINER_V2_SPEED"];
 
-const DATAREFS: [&str; 15] = [
+const DATAREFS: [&str; 16] = [
     "sim/flightmodel/position/y_agl",
     "sim/flightmodel/position/vh_ind_fpm",
     "sim/flightmodel/position/theta",
@@ -368,12 +402,13 @@ const DATAREFS: [&str; 15] = [
     "sim/cockpit2/gauges/indicators/wind_heading_deg_mag",
     "sim/cockpit2/gauges/indicators/wind_speed_kts",
     "sim/time/zulu_time_sec",
+    "sim/flightmodel/position/mag_psi",
 ];
 
 struct Refs {
     vars: [VariableIdentifier; 45],
     speeds: [VariableIdentifier; 3],
-    floats: [Option<DataRef>; 15],
+    floats: [Option<DataRef>; 16],
     position: [Option<DataRef>; 2],
     tyres: Option<DataRef>,
     frequency: Option<DataRef>,
@@ -424,6 +459,7 @@ impl Refs {
         f.ground_speed = x[9] * 1.943_844;
         (f.weight_t, f.fuel_t) = (x[10] / 1000., x[11] / 1000.);
         f.wind = [x[12], x[13]];
+        f.magnetic_heading = x[15];
         f.position = self.position.map(|d| d.map_or(0., |d| xplm.get_d(d)));
         if let Some(d) = self.tyres {
             xplm.get_vf(d, &mut f.tyres);
@@ -455,9 +491,12 @@ impl FlightEvents {
         }
     }
 
-    pub fn update(&mut self, vars: &mut Vars, xplm: &Xplm, dt: f64) {
+    pub fn update(&mut self, vars: &mut Vars, xplm: &Xplm, runways: Option<&Runways>, dt: f64) {
         let refs = self.refs.get_or_insert_with(|| Refs::new(vars, xplm));
-        let (frame, zulu) = refs.read(vars, xplm);
+        let (mut frame, zulu) = refs.read(vars, xplm);
+        if frame.height_ft < 500. {
+            frame.runway = runways.and_then(|r| r.alignment(frame.position[0], frame.position[1], frame.heading));
+        }
         ZULU.store((zulu.max(0.) * 10.) as u64, Ordering::Relaxed);
         // A freeze: the simulator's clock then falls behind, and the autopilot sees one long step.
         let now = Instant::now();
@@ -510,6 +549,21 @@ mod tests {
         assert!((70..95).contains(&count(&lines, "landing: ")), "{}", count(&lines, "landing: "));
         lines = run(&mut r, &Frame { ground_speed: 10., ..ground(1.) }, 60.);
         assert_eq!(count(&lines, "landing: "), 0, "nothing while taxiing");
+    }
+
+    #[test]
+    fn a_landing_says_where_on_the_runway_it_was() {
+        let on = |offset_ft: f64, past_threshold_ft: f64| Some(Alignment { ident: *b"04L", course_deg: 25.7, offset_ft, past_threshold_ft, length_ft: 9_000. });
+        let mut r = Recorder::default();
+        run(&mut r, &air(2_000.), 40.);
+        let crab = Frame { heading: 22.7, magnetic_heading: 35.7, track: 25.7, wind: [308.7, 20.], runway: on(13., 3_100.), ..air(5.) };
+        run(&mut r, &crab, 1.);
+        let mut lines = run(&mut r, &Frame { runway: on(-17., 4_000.), ..ground(1.2) }, 5.);
+        lines.extend(run(&mut r, &Frame { ground_speed: 20., runway: on(2., 7_000.), ..ground(1.) }, 1.));
+        let touchdown = lines.iter().find(|l| l.starts_with("touchdown: ")).unwrap();
+        assert!(touchdown.contains("runway 04L: 13 ft right of the centreline, 3100 ft past the threshold of 9000, heading -3.0 track +0.0 to it, crosswind 20 kt from the left, touchdown zone NO"), "{touchdown}");
+        let rollout = lines.iter().find(|l| l.starts_with("rollout: ")).unwrap();
+        assert!(rollout.contains("furthest 17 ft left of the centreline and 0 ft right"), "{rollout}");
     }
 
     #[test]

@@ -116,9 +116,53 @@ pub fn source_patches() -> Vec<crate::source_patch::SourcePatch> {
 pub struct Runway {
     pub ends: [(f64, f64); 2],
     pub width_m: f64,
+    /// Each end's number ("04L"), padded with spaces, and how far in its threshold is displaced.
+    pub idents: [[u8; 3]; 2],
+    pub displaced_m: [f64; 2],
+}
+
+/// Where the aircraft is over the runway it points along, feet.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Alignment {
+    pub ident: [u8; 3],
+    /// True.
+    pub course_deg: f64,
+    /// Right of the centreline.
+    pub offset_ft: f64,
+    /// Beyond the landing threshold, a displaced one included.
+    pub past_threshold_ft: f64,
+    /// From the landing threshold to the far end.
+    pub length_ft: f64,
 }
 
 impl Runway {
+    /// Along this runway from the end the aircraft would land over, if it points down it and is within 100 m of its
+    /// centreline and no more than 2 km short of it.
+    pub fn alignment(&self, lat: f64, lon: f64, heading_true_deg: f64) -> Option<Alignment> {
+        const FT: f64 = 1. / 0.3048;
+        let m = 111_319.49;
+        let k = self.ends[0].0.to_radians().cos();
+        (0..2).find_map(|i| {
+            let (from, to) = (self.ends[i], self.ends[1 - i]);
+            let (x, y) = ((to.1 - from.1) * m * k, (to.0 - from.0) * m);
+            let (px, py) = ((lon - from.1) * m * k, (lat - from.0) * m);
+            let length = x.hypot(y);
+            let course = x.atan2(y).to_degrees().rem_euclid(360.);
+            let off = (heading_true_deg - course + 180.).rem_euclid(360.) - 180.;
+            if length < 1. || off.abs() > 30. {
+                return None;
+            }
+            let (along, right) = ((px * x + py * y) / length, (px * y - py * x) / length);
+            (right.abs() < 100. && (-2_000. ..length + 100.).contains(&along)).then(|| Alignment {
+                ident: self.idents[i],
+                course_deg: course,
+                offset_ft: right * FT,
+                past_threshold_ft: (along - self.displaced_m[i]) * FT,
+                length_ft: (length - self.displaced_m[i]) * FT,
+            })
+        })
+    }
+
     /// Whether a point is on the paved rectangle between the thresholds
     /// (apt.dat row 100's end coordinates, which include displaced
     /// thresholds but not blast pads).
@@ -140,14 +184,20 @@ impl Runway {
 }
 
 /// apt.dat 1200 row 100 (land runway): width at field 1, the ends'
-/// latitude and longitude at fields 9-10 and 18-19.
+/// number, latitude, longitude and displaced threshold at fields 8-11 and 17-20.
 pub fn parse_runway(line: &str) -> Option<Runway> {
     let f: Vec<&str> = line.split_whitespace().collect();
     if f.first() != Some(&"100") || f.len() < 20 {
         return None;
     }
     let n = |i: usize| f[i].parse::<f64>().ok();
-    Some(Runway { width_m: n(1)?, ends: [(n(9)?, n(10)?), (n(18)?, n(19)?)] })
+    let ident = |i: usize| {
+        let mut id = [b' '; 3];
+        id.iter_mut().zip(f[i].bytes()).for_each(|(to, from)| *to = from);
+        id
+    };
+    let displaced = |i: usize| f.get(i).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.);
+    Some(Runway { width_m: n(1)?, ends: [(n(9)?, n(10)?), (n(18)?, n(19)?)], idents: [ident(8), ident(17)], displaced_m: [displaced(11), displaced(20)] })
 }
 
 /// Runways by whole-degree cell of their first end.
@@ -160,6 +210,13 @@ impl Runways {
     pub fn add(&mut self, r: Runway) {
         let cell = (r.ends[0].0.floor() as i32, r.ends[0].1.floor() as i32);
         self.cells.entry(cell).or_default().push(r);
+    }
+
+    /// The runway the aircraft points along. Custom Scenery is read after the global airports and wins over them.
+    pub fn alignment(&self, lat: f64, lon: f64, heading_true_deg: f64) -> Option<Alignment> {
+        let (la, lo) = (lat.floor() as i32, lon.floor() as i32);
+        let near = (-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (la + dy, lo + dx)));
+        near.filter_map(|cell| self.cells.get(&cell)).flatten().filter_map(|r| r.alignment(lat, lon, heading_true_deg)).last()
     }
 
     pub fn on_any(&self, lat: f64, lon: f64) -> bool {
@@ -232,6 +289,10 @@ pub struct Readings {
 }
 
 impl FlyByWireGlue {
+    pub fn runways(&self) -> Option<&Runways> {
+        self.runways.as_ref()
+    }
+
     pub fn new<V: VariableRegistry + SimulatorReaderWriter>(vars: &mut V, load_runways: bool) -> Self {
         let g = |vars: &mut V, n: &str| vars.get(n.to_string());
         let ids = Ids {
@@ -407,6 +468,24 @@ mod tests {
     use super::*;
     use crate::aspects::test_vars::TestVars;
     use crate::extra_backend::sim::test_xplane::FakeXplane;
+
+    #[test]
+    fn a_position_is_measured_from_the_landing_threshold_and_the_centreline() {
+        // 3,000 m due east; the threshold of 09 is 300 m in.
+        let degrees = 3_000. / 111_319.49;
+        let line = format!("100 45.00 1 0 0.25 0 2 1 09 0.0 10.0 300.0 0.0 3 0 0 1 27 0.0 {} 0.0 0.0 3 0 0 1", 10. + degrees);
+        let mut all = Runways::default();
+        all.add(parse_runway(&line).unwrap());
+        let at = |east_m: f64, north_m: f64, heading: f64| all.alignment(north_m / 111_319.49, 10. + east_m / 111_319.49, heading);
+        let a = at(600., -5., 92.).unwrap();
+        assert_eq!((&a.ident, a.course_deg.round()), (b"09 ", 90.));
+        assert!((a.offset_ft - 16.4).abs() < 0.1 && (a.past_threshold_ft - 984.3).abs() < 0.5 && (a.length_ft - 8_858.).abs() < 1., "{a:?}");
+        let b = at(2_800., -5., 268.).unwrap();
+        assert_eq!(&b.ident, b"27 ");
+        assert!((b.offset_ft + 16.4).abs() < 0.1 && (b.past_threshold_ft - 656.2).abs() < 0.5, "{b:?}");
+        assert_eq!(at(600., 0., 0.), None);
+        assert_eq!(at(600., 200., 90.), None);
+    }
 
     #[test]
     fn apt_dat_runways_contain_the_centreline_and_not_beside_it() {
