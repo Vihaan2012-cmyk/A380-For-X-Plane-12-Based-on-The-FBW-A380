@@ -5015,6 +5015,16 @@ void A380PrimComputerFg::step()
     } else if (A380PrimComputerFg_DWork.Memory_PreviousInput_gd) {
       absAdvRateToMaintain = A380PrimComputerFg_P.RETARD_Value;
     } else if (A380PrimComputerFg_DWork.Memory_PreviousInput_hs) {
+      // X-Plane port: in altitude hold at cruise level the first 4 kt of speed error count for less than a third. A percent of
+      // N1 moves the speed slowly up there, so chasing each knot of moving air swung N1 between 73 and 85 % (KMIA to KDEN,
+      // 27 December 2026; src/approach_sim.rs).
+      if (A380PrimComputerFg_B.BusAssignment_ic.fg_mode_logic.longitudinal_modes.alt_hold_active) {
+        const real_T high = std::fmin(std::fmax((static_cast<real_T>
+          (A380PrimComputerFg_B.BusAssignment_i.data.bus_inputs.adr_3_bus.altitude_standard_ft.Data) - 20000.0) / 8000.0,
+          0.0), 1.0);
+        absAdvRateToMaintain -= 0.71 * high * std::fmin(std::fmax(absAdvRateToMaintain, -4.0), 4.0);
+      }
+
       absAdvRateToMaintain = ((A380PrimComputerFg_P.Gain_Gain * absAdvRateToMaintain + rtb_Mod2_j) +
         (A380PrimComputerFg_P.Gain1_Gain_ix * rtb_Y_m + A380PrimComputerFg_P.Gain3_Gain_ka *
          A380PrimComputerFg_DWork.pY_j)) * look1_binlxpw(A380PrimComputerFg_DWork.Delay_DSTATE_i,

@@ -212,6 +212,7 @@ impl Level {
         let (ias, height_ft) = (tas * self.a.ias_per_tas() as f32, (self.height_m() / 0.3048) as f32);
         let alt_ft = (self.alt_m / 0.3048) as f32 + self.a.field_ft as f32;
         let q_deg = self.q.to_degrees();
+        let mach = tas / (661.47 * (self.a.air().0 / 288.15).sqrt() as f32);
         self.ra_age_s += DT;
         if self.ra_age_s >= 0.08 {
             (self.ra_ft, self.ra_age_s) = (height_ft, self.ra_age_s - 0.08);
@@ -224,7 +225,7 @@ impl Level {
             }
         }
         for n in 1..=3 {
-            for (name, value) in [("COMPUTED_AIRSPEED", ias), ("TRUE_AIRSPEED", tas), ("ALTITUDE", alt_ft), ("BARO_CORRECTED_ALTITUDE_1", alt_ft), ("BARO_CORRECTED_ALTITUDE_2", alt_ft), ("ANGLE_OF_ATTACK", ad as f32), ("MACH", ias / 661.)] {
+            for (name, value) in [("COMPUTED_AIRSPEED", ias), ("TRUE_AIRSPEED", tas), ("ALTITUDE", alt_ft), ("BARO_CORRECTED_ALTITUDE_1", alt_ft), ("BARO_CORRECTED_ALTITUDE_2", alt_ft), ("ANGLE_OF_ATTACK", ad as f32), ("MACH", mach)] {
                 vars.word(&format!("A32NX_ADIRS_ADR_{n}_{name}"), value);
             }
             let vs = (self.v * self.gamma.sin() * 196.85) as f32;
@@ -872,6 +873,46 @@ fn the_flare_allows_for_a_tailwind_and_rising_ground() {
             s.spawn(move || {
                 let (_, _, touchdown) = autoland_at(142., ground_lift, ground_cm, Airframe { mass_kg: 386_200., ..DENVER }, 10., KDEN_16R);
                 assert!((-400. ..-100.).contains(&touchdown), "{touchdown}");
+            });
+        }
+    });
+}
+
+/// FL350, M0.84, 408 t, over Oklahoma on 27 December 2026. The pitch damping keeps the incidence as steady as it was there.
+const CRUISE: Airframe = Airframe { mass_kg: 408_000., field_ft: 33_000., cm_q: -20., ..CLEAN };
+
+/// Air that moves by 1 m/s over half a minute swung N1 by 3.4 % (one standard deviation) here, as on that flight.
+#[test]
+fn the_autothrust_does_not_chase_the_wind_at_cruise() {
+    std::thread::scope(|s| {
+        // The centre of gravity at 29 %, and at 40 % with a full tail.
+        for cm_alpha in [CRUISE.cm_alpha, -0.97] {
+            s.spawn(move || {
+                let ias = |f: &Level| (f.v + f.headwind) / KT * f.a.ias_per_tas();
+                let mut f = Level::holding(285., 285., Airframe { cm_alpha, ..CRUISE });
+                f.rig.clb_percent = 94.;
+                f.run(60., false);
+                f.v += 5.;
+                let settling = f.run(120., false);
+                assert!((ias(&f) - 285.).abs() < 1.5, "{:.1} kt, {settling:?}", ias(&f));
+                f.run(60., false);
+                let (mut n1, mut speed, mut alt) = (vec![], vec![], vec![]);
+                let mut wind = 0.;
+                for _ in 0..(1_200. / DT) as usize {
+                    wind += -wind * DT / 30. + f.gaussian() * (2. * DT / 30f64).sqrt();
+                    f.headwind = wind;
+                    f.gust_up += -f.gust_up * DT / 0.7 + f.gaussian() * 0.15 * DT.sqrt();
+                    f.step(&[]);
+                    n1.push(f.out.n1_pct);
+                    speed.push(ias(&f));
+                    alt.push(f.alt_m / 0.3048);
+                }
+                let sd = |x: &[f64]| {
+                    let mean = x.iter().sum::<f64>() / x.len() as f64;
+                    (x.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / x.len() as f64).sqrt()
+                };
+                println!("cm_alpha {cm_alpha}: N1 {:.2} %, {:.2} kt, {:.0} ft", sd(&n1), sd(&speed), sd(&alt));
+                assert!(sd(&n1) < 2.4 && sd(&speed) < 1.2 && sd(&alt) < 20.);
             });
         }
     });

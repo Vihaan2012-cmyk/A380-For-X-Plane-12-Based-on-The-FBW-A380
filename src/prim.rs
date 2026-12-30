@@ -2212,6 +2212,7 @@ pub(crate) mod tests {
         dt: f64,
         time: f64,
         tla: f64,
+        clb_percent: f64,
         n1: &mut [f64; 4],
     ) -> ([BaseEec; 4], [AthrOut; 4]) {
         let mut eec = [BaseEec::default(); 4];
@@ -2229,7 +2230,7 @@ pub(crate) mod tests {
             input.data.TAT_degC = 15.;
             input.input.TLA_deg = tla;
             input.input.thrust_limit_IDLE_percent = 19.;
-            input.input.thrust_limit_CLB_percent = 82.;
+            input.input.thrust_limit_CLB_percent = clb_percent;
             input.input.thrust_limit_MCT_percent = 88.;
             input.input.thrust_limit_FLEX_percent = 85.;
             input.input.thrust_limit_TOGA_percent = 90.;
@@ -2255,6 +2256,8 @@ pub(crate) mod tests {
         pub dt: f64,
         pub on_ground: bool,
         pub ias: f64,
+        /// The climb thrust limit, N1.
+        pub clb_percent: f64,
         pub buses: [BasePrimOutBus; 3],
         pub fadec_out: [AthrOut; 4],
         /// What the plugin hands the computers each frame outside the
@@ -2311,6 +2314,7 @@ pub(crate) mod tests {
                 dt: DT,
                 on_ground,
                 ias: ias as f64,
+                clb_percent: 82.,
                 buses: Default::default(),
                 fadec_out: Default::default(),
                 readings: SimReadings { nz_g: 1.0, ..Default::default() },
@@ -2331,7 +2335,7 @@ pub(crate) mod tests {
             self.buses =
                 self.prims.update_with(&mut self.vars, &self.readings, &inputs, self.dt, self.time, active_failures);
             let (eec, outs) =
-                step_fadecs(&mut self.fadecs, &self.buses, self.on_ground, self.ias, self.dt, self.time, self.vars.value("A32NX_AUTOTHRUST_TLA:1"), &mut self.n1);
+                step_fadecs(&mut self.fadecs, &self.buses, self.on_ground, self.ias, self.dt, self.time, self.vars.value("A32NX_AUTOTHRUST_TLA:1"), self.clb_percent, &mut self.n1);
             self.fadec_out = outs;
             self.prims.update_after_fadecs(&mut self.vars, eec);
             self.time += self.dt;
@@ -3012,7 +3016,7 @@ pub(crate) mod tests {
         // The FADECs (fed this bus by the same step_fadecs helper
         // engine_commands.rs uses) still see a sane, engaged, in-range N1
         // command and a finite lever position throughout.
-        let (_eec, outs) = step_fadecs(&mut rig.fadecs, &rig.buses, false, rig.ias, DT, rig.time, 25., &mut rig.n1);
+        let (_eec, outs) = step_fadecs(&mut rig.fadecs, &rig.buses, false, rig.ias, DT, rig.time, 25., 82., &mut rig.n1);
         for out in &outs {
             assert_eq!(out.output.athr_control_active, 1);
             assert!(out.output.sim_throttle_lever_pos.is_finite() && out.output.sim_throttle_lever_pos <= 100.);
