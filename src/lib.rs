@@ -2390,6 +2390,17 @@ impl Plugin {
             if let Some(copy) = aircraft_reset::backup(self.persistence.path()) {
                 log(&format!("reset: the old airframe is kept as {}", copy.display()));
             }
+        }
+        self.persistence.repair_structure();
+        if kind == aircraft_reset::Kind::Repair {
+            for (id, _) in self.damage.structure.strength.overstress_levels() {
+                mel::request_repair(id);
+            }
+            self.damage.structure.strength = Default::default();
+            log("reset: wings, tail and engine pylons repaired to full strength");
+            return;
+        }
+        if kind == aircraft_reset::Kind::Airframe {
             let (config, _) = self.random_failures.snapshot();
             self.persistence.reset();
             self.persistence.state.random_failures_config = config;
@@ -2415,6 +2426,7 @@ impl Plugin {
         crate::spawn::mark_new_spawn();
         let _ = self.persistence.save();
         log(match kind {
+            aircraft_reset::Kind::Repair => return,
             aircraft_reset::Kind::Airframe => "reset: new airframe (wear, hours, MEL, tech log, walkaround) and every system back to its start state",
             aircraft_reset::Kind::AircraftState => "reset: failures cleared, damage repaired, breakers reset, systems back to their start state",
         });

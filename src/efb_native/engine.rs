@@ -1567,6 +1567,11 @@ impl<B: Backend> Efb<B> {
                     self.show(&m);
                 }
             }
+            "plugin" if arg == "repairAirframe" => {
+                if self.study_action(json!({ "kind": arg })) {
+                    self.show("Wings, tail and engine pylons repaired");
+                }
+            }
             "plugin" => {
                 if self.armed.as_ref().map(|a| a.0.as_str()) != Some(arg) {
                     self.armed = Some((arg.to_string(), self.now_ms + ARM_MS));
@@ -3976,7 +3981,7 @@ impl<B: Backend> Efb<B> {
                 }
             }
         } else if it.reset {
-            for (c, kind) in nodes_mut(control).zip(["resetAircraftState", "resetAirframe"]) {
+            for (c, kind) in nodes_mut(control).zip(["repairAirframe", "resetAircraftState", "resetAirframe"]) {
                 c.data.insert("act".into(), format!("plugin:{kind}"));
                 if armed.as_deref() == Some(kind) {
                     c.kids = vec![Kid::Text { text: "Press again to confirm".into() }];

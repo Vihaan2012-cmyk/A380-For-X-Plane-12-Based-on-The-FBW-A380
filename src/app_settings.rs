@@ -26,6 +26,7 @@
 //!   disk is left untouched either way, and in-memory wear/damage/failure
 //!   state keeps updating regardless (this setting is about the file, not
 //!   the simulation).
+//!   Loading the file is decided at the next aircraft load.
 //! - `stateDumps` / `stateDumpFrames` / `stateDumpKeep`: live.
 //!   `state_dump.rs`'s `StateDump::tick`/`write` check every call.
 //! - `coldStartGroundPower`: next aircraft load. `efb.rs`'s cold-start

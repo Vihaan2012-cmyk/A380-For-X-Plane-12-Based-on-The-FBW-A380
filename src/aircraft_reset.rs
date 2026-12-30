@@ -1,7 +1,10 @@
 use std::sync::Mutex;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Each also does what the ones before it do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Kind {
+    /// The strength overstresses took from the wings, tail and pylons. Nothing restarts.
+    Repair,
     AircraftState,
     Airframe,
 }
@@ -10,7 +13,7 @@ static REQUEST: Mutex<Option<Kind>> = Mutex::new(None);
 
 pub fn request(kind: Kind) {
     if let Ok(mut r) = REQUEST.lock() {
-        *r = Some(if *r == Some(Kind::Airframe) { Kind::Airframe } else { kind });
+        *r = (*r).max(Some(kind));
     }
 }
 
@@ -40,6 +43,7 @@ mod tests {
         assert_eq!(take(), Some(Kind::Airframe));
         assert_eq!(take(), None);
         request(Kind::AircraftState);
+        request(Kind::Repair);
         assert_eq!(take(), Some(Kind::AircraftState));
     }
 

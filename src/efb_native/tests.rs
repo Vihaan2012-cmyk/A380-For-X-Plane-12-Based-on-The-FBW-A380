@@ -190,6 +190,19 @@ fn settings_toggle_round_trips_through_the_settings_file() {
 }
 
 #[test]
+fn the_aircraft_state_buttons_do_what_they_say() {
+    let mut efb = Efb::new(FileBackend::new("state-buttons"));
+    efb.locked = false;
+    efb.activate("tab:settings");
+    efb.activate(&format!("st-cat:{}", efb_pages::settings::SettingsTable::bundled().categories.iter().position(|c| c.name == "Realism").unwrap()));
+    let html = page(&mut efb);
+    for (kind, label) in [("repairAirframe", "Repair airframe"), ("resetAircraftState", "Reset state"), ("resetAirframe", "New airframe")] {
+        let at = html.find(&format!("data-act=\"plugin:{kind}\"")).unwrap();
+        assert!(html[at..].split("</button>").next().unwrap().ends_with(label), "{kind}");
+    }
+}
+
+#[test]
 fn text_field_focus_keyboard_and_commit() {
     let mut efb = Efb::new(FileBackend::new("text"));
     efb.locked = false;
