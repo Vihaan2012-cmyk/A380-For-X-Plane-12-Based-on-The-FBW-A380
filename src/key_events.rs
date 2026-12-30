@@ -117,6 +117,21 @@ pub fn push(name: &str, args: &[f64]) {
     }
 }
 
+/// Forget the engine master OFF commands queued while a flight loaded, for a
+/// start with the engines running. X-Plane sends the position of a hardware
+/// switch as it loads a flight, and takes one it has not seen move since
+/// X-Plane started for OFF, so all its engines stopped on the first tick.
+/// How many were forgotten.
+pub fn forget_queued_master_off() -> usize {
+    PENDING.lock().map_or(0, |mut p| forget_master_off(&mut p))
+}
+
+fn forget_master_off(queue: &mut Vec<(String, Vec<f64>)>) -> usize {
+    let before = queue.len();
+    queue.retain(|(name, args)| !(name == "FUELSYSTEM_VALVE_CLOSE" && args.first().is_some_and(|n| (1. ..=4.).contains(n))));
+    before - queue.len()
+}
+
 /// A script's `K:` write as event name and arguments: `K:NAME` or
 /// `K:2:NAME` with its one value.
 pub fn parse(name: &str, value: f64) -> (String, Vec<f64>) {
@@ -390,6 +405,19 @@ mod tests {
     use super::*;
     use crate::aspects::test_vars::TestVars;
     use crate::extra_backend::sim::test_xplane::FakeXplane;
+
+    /// What a hardware quadrant sends while a flight loads: only the master
+    /// OFF goes, a master ON, the mode selector and another valve stay.
+    #[test]
+    fn a_running_start_forgets_a_master_off_from_the_loading_and_nothing_else() {
+        let event = |name: &str, n: f64| (name.to_string(), vec![n]);
+        let mut queue: Vec<_> = (1..=4).map(|n| event("FUELSYSTEM_VALVE_CLOSE", n as f64)).collect();
+        let kept = vec![event("TURBINE_IGNITION_SWITCH_SET1", 1.), event("FUELSYSTEM_VALVE_OPEN", 2.), event("FUELSYSTEM_VALVE_CLOSE", 46.)];
+        queue.extend(kept.clone());
+        assert_eq!(forget_master_off(&mut queue), 4);
+        assert_eq!(queue, kept);
+        assert_eq!(forget_master_off(&mut queue), 0);
+    }
 
     #[test]
     fn script_forms_parse_into_name_and_arguments() {
