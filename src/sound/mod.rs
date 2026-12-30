@@ -582,7 +582,7 @@ pub struct Sound {
     xp_muted: Vec<(xp::DataRef, f32)>,
     xplm: Option<&'static xp::Xplm>,
     sound_nodes: HashMap<String, ([f32; 3], bool)>,
-    pose_refs: Option<[Option<xp::DataRef>; 9]>,
+    pose_refs: Option<[Option<xp::DataRef>; 12]>,
     plans: HashMap<u32, Arc<LoopPlan>>,
     stats_since: Option<Instant>,
     stats_frames: u32,
@@ -782,6 +782,9 @@ impl Sound {
                 "sim/flightmodel/position/psi",
                 "sim/flightmodel/position/theta",
                 "sim/flightmodel/position/phi",
+                "sim/graphics/view/pilots_head_x",
+                "sim/graphics/view/pilots_head_y",
+                "sim/graphics/view/pilots_head_z",
             ]
             .map(|n| x.find(n))
         });
@@ -794,6 +797,7 @@ impl Sound {
             psi: f(6)? as f64,
             theta: f(7)? as f64,
             phi: f(8)? as f64,
+            head: f(9).zip(f(10)).zip(f(11)).map(|((x, y), z)| [x, y, z]),
         })
     }
 
