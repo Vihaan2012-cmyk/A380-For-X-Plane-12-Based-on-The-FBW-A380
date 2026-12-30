@@ -2640,6 +2640,87 @@ pub(crate) mod tests {
         assert_eq!(rig.vars.value("A32NX_AUTOTHRUST_STATUS"), 0.);
     }
 
+    /// A rig on the runway with takeoff data in, flaps 2, the flight directors on and the levers at idle.
+    fn ready_for_takeoff(flex_deg_c: f64) -> Rig {
+        let mut rig = Rig::new(true, 0., 0.);
+        rig.vars.set("AIRLINER_V2_SPEED", 150.);
+        rig.vars.set("A32NX_AIRLINER_TO_FLEX_TEMP", flex_deg_c);
+        for n in 1..=2 {
+            rig.vars.word(&format!("A32NX_SFCC_{n}_SLAT_FLAP_SYSTEM_STATUS_WORD"), (1u32 << 19) as f32);
+        }
+        levers(&mut rig, 0.);
+        // SRS takeoff wants 30 s on the ground.
+        rig.run(660);
+        if rig.vars.value("A32NX_FCU_FD_LIGHT_ON") == 0. {
+            rig.tick(&[Event::FcuFdPush]);
+        }
+        rig.run(40);
+        rig
+    }
+
+    fn levers(rig: &mut Rig, tla: f64) {
+        for n in 1..=4 {
+            rig.vars.set(&format!("A32NX_AUTOTHRUST_TLA:{n}"), tla);
+        }
+    }
+
+    /// Autothrust status (0 off, 1 armed, 2 active), autothrust mode and vertical mode, as the PFD reads them.
+    fn fma(rig: &mut Rig) -> [f64; 3] {
+        ["A32NX_AUTOTHRUST_STATUS", "A32NX_AUTOTHRUST_MODE", "A32NX_FMA_VERTICAL_MODE"].map(|n| rig.vars.value(n))
+    }
+
+    #[test]
+    fn the_levers_arm_athr_again_after_a_rejected_takeoff() {
+        for (flex, tla, mode) in [(0., 45., 1.), (57., 35., 3.)] {
+            let mut rig = ready_for_takeoff(flex);
+            assert_eq!(fma(&mut rig), [0., 0., 0.]);
+            levers(&mut rig, tla);
+            rig.run(40);
+            assert_eq!(fma(&mut rig), [1., mode, 40.], "first takeoff, levers at {tla}");
+            for reject in 1..=2 {
+                levers(&mut rig, 0.);
+                rig.run(200);
+                assert_eq!(fma(&mut rig)[..2], [0., 0.], "levers at idle, reject {reject}");
+                // Taxi thrust does not arm it.
+                levers(&mut rig, 8.);
+                rig.run(200);
+                assert_eq!(fma(&mut rig)[..2], [0., 0.], "taxi thrust, reject {reject}");
+                levers(&mut rig, tla);
+                rig.run(40);
+                assert_eq!(fma(&mut rig), [1., mode, 40.], "takeoff after reject {reject}, levers at {tla}");
+            }
+        }
+    }
+
+    #[test]
+    fn athr_disconnected_on_the_takeoff_roll_stays_off_while_the_levers_stay_up() {
+        let mut rig = ready_for_takeoff(0.);
+        levers(&mut rig, 45.);
+        rig.run(40);
+        rig.vars.set("A32NX_AUTOTHRUST_DISCONNECT", 1.);
+        rig.run(4);
+        rig.vars.set("A32NX_AUTOTHRUST_DISCONNECT", 0.);
+        rig.run(200);
+        assert_eq!(fma(&mut rig), [0., 0., 40.]);
+    }
+
+    #[test]
+    fn cycling_the_flight_directors_resets_a_rejected_takeoff() {
+        let mut rig = ready_for_takeoff(0.);
+        levers(&mut rig, 45.);
+        rig.run(40);
+        levers(&mut rig, 0.);
+        rig.run(200);
+        rig.tick(&[Event::FcuFdPush]);
+        rig.run(20);
+        rig.tick(&[Event::FcuFdPush]);
+        rig.run(20);
+        assert_eq!(fma(&mut rig), [0., 0., 0.]);
+        levers(&mut rig, 45.);
+        rig.run(40);
+        assert_eq!(fma(&mut rig), [1., 1., 40.]);
+    }
+
     #[test]
     fn athr_pushbutton_below_100_ft_does_not_engage() {
         // Fg.cpp:1185-1187: the pushbutton engages only above 100 ft RA.

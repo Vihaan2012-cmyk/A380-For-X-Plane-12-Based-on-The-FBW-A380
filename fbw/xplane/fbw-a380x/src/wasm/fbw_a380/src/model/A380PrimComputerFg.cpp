@@ -553,6 +553,7 @@ void A380PrimComputerFg::step()
       A380PrimComputerFg_DWork.DelayOneStep1_DSTATE = A380PrimComputerFg_P.DelayOneStep1_InitialCondition;
       A380PrimComputerFg_DWork.Memory_PreviousInput = A380PrimComputerFg_P.SRFlipFlop1_initial_condition;
       A380PrimComputerFg_DWork.Delay_DSTATE_m = A380PrimComputerFg_P.Delay_InitialCondition_ir;
+      A380PrimComputerFg_DWork.takeoff_rejected = false;
       A380PrimComputerFg_DWork.Delay_DSTATE_me = A380PrimComputerFg_P.Delay_InitialCondition_n;
       A380PrimComputerFg_DWork.Memory_PreviousInput_g = A380PrimComputerFg_P.SRFlipFlop_initial_condition;
       A380PrimComputerFg_DWork.Delay1_DSTATE = A380PrimComputerFg_P.Delay1_InitialCondition;
@@ -1149,9 +1150,11 @@ void A380PrimComputerFg::step()
     A380PrimComputerFg_MATLABFunction_c(A380PrimComputerFg_U.in.data.discrete_inputs.athr_pushbutton,
       A380PrimComputerFg_P.PulseNode_isRisingEdge_p, &rtb_ap_fd_1_condition,
       &A380PrimComputerFg_DWork.sf_MATLABFunction_gf);
+    // SRS stays on through a rejected takeoff, so its engagement alone would arm the autothrust for the first attempt only.
     A380PrimComputerFg_MATLABFunction_a
-      ((A380PrimComputerFg_DWork.Delay_DSTATE_c.longitudinal_modes.pitch_goaround_active ||
-        A380PrimComputerFg_DWork.Delay_DSTATE_c.longitudinal_modes.pitch_takeoff_active),
+      (((A380PrimComputerFg_DWork.Delay_DSTATE_c.longitudinal_modes.pitch_goaround_active ||
+         A380PrimComputerFg_DWork.Delay_DSTATE_c.longitudinal_modes.pitch_takeoff_active) &&
+        (!A380PrimComputerFg_DWork.takeoff_rejected)),
        A380PrimComputerFg_U.in.data.time.dt, A380PrimComputerFg_P.ConfirmNode2_isRisingEdge,
        A380PrimComputerFg_P.ConfirmNode2_timeDelay, &rtb_y_av, &A380PrimComputerFg_DWork.sf_MATLABFunction_cj);
     A380PrimComputerFg_MATLABFunction_c(rtb_y_av, A380PrimComputerFg_P.PulseNode1_isRisingEdge_pq, &rtb_y_p3,
@@ -1167,6 +1170,10 @@ void A380PrimComputerFg::step()
     rtb_OR2 = (rtb_Y_m < A380PrimComputerFg_P.CompareToConstant2_const_o);
     A380PrimComputerFg_MATLABFunction(&A380PrimComputerFg_U.in.data.adcn_inputs.eec_4.selected_tla_deg,
       A380PrimComputerFg_P.A429ValueOrDefault3_defaultValue_a, &rtb_Y_m);
+    // Levers at idle on the ground: SRS arms the autothrust again once they are back at a takeoff setting.
+    A380PrimComputerFg_DWork.takeoff_rejected = (A380PrimComputerFg_U.in.general_logic.on_ground &&
+      (A380PrimComputerFg_DWork.takeoff_rejected || (rtb_ap_fd_2_condition && rtb_y_ld && rtb_OR2 && (rtb_Y_m <
+      A380PrimComputerFg_P.CompareToConstant3_const))));
     A380PrimComputerFg_MATLABFunction_c((rtb_ap_fd_2_condition && rtb_y_ld && rtb_OR2 && (rtb_Y_m <
       A380PrimComputerFg_P.CompareToConstant3_const)), A380PrimComputerFg_P.PulseNode2_isRisingEdge_m,
       &rtb_disengagementCondition, &A380PrimComputerFg_DWork.sf_MATLABFunction_mp);
@@ -1985,6 +1992,7 @@ void A380PrimComputerFg::step()
     rtb_OR3_hg = ((rtb_OR3_hg || rtb_ap_fd_condition) && (rtb_engagementCondition || rtb_y_av) &&
                   (rtb_disengagementCondition || rtb_AND7_b) && ((!rtb_NOT1_it) || (rtb_NOT1_it && (rtb_mach_b >
       A380PrimComputerFg_P.CompareToConstant10_const) && rtb_LowerRelop1)));
+    A380PrimComputerFg_DWork.takeoff_rejected = (A380PrimComputerFg_DWork.takeoff_rejected && (!rtb_OR3_hg));
     A380PrimComputerFg_MATLABFunction_c(rtb_OR3_hg, A380PrimComputerFg_P.PulseNode_isRisingEdge_n, &rtb_LowerRelop1,
       &A380PrimComputerFg_DWork.sf_MATLABFunction_c4);
     rtb_ap_fd_condition = (((A380PrimComputerFg_U.in.data.adcn_inputs.fms.v_2_kts >
