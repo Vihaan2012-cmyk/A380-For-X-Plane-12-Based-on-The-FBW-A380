@@ -943,7 +943,7 @@ void A380PrimComputerFg::step()
         (!A380PrimComputerFg_DWork.Delay_DSTATE_c.longitudinal_modes.gs_trk_active) &&
         (!A380PrimComputerFg_DWork.Delay_DSTATE_c.lateral_modes.land_active))));
     A380PrimComputerFg_MATLABFunction_hf((A380PrimComputerFg_DWork.Delay_DSTATE_c.lateral_modes.rollout_submode_active &&
-      (std::abs(A380PrimComputerFg_B.u_lyjj - A380PrimComputerFg_DWork.DelayOneStep_DSTATE) >
+      (std::abs(std::remainder(A380PrimComputerFg_B.u_lyjj - A380PrimComputerFg_DWork.DelayOneStep_DSTATE, 360.0)) >
        A380PrimComputerFg_P.CompareToConstant_const_f)), A380PrimComputerFg_U.in.data.time.dt, &rtb_y_ld,
       A380PrimComputerFg_P.MTrigNode_isRisingEdge, A380PrimComputerFg_P.MTrigNode_retriggerable,
       A380PrimComputerFg_P.MTrigNode_triggerDuration, &A380PrimComputerFg_DWork.sf_MATLABFunction_hf);

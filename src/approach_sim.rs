@@ -75,6 +75,8 @@ struct Level {
     /// The radio altimeters' last word and its age.
     ra_ft: f32,
     ra_age_s: f64,
+    /// The runway, once the landing is simulated past touchdown.
+    ground: Option<Ground>,
 }
 
 impl Level {
@@ -101,7 +103,7 @@ impl Level {
             rig.vars.word(&format!("A32NX_SFCC_{n}_SLAT_FLAP_SYSTEM_STATUS_WORD"), if a.flaps_full { (1u32 << 20) as f32 } else { 0. });
         }
         rig.vars.word("A32NX_FQMS_GROSS_WEIGHT", a.mass_kg as f32);
-        let mut f = Self { rig, engine, out, a, v, gamma: 0., theta: alpha_deg.to_radians(), q: 0., alt_m: ALTITUDE_FT * 0.3048, elev: 0., ths: 4., cm0: 0., nz: 1., nx: alpha_deg.to_radians().sin(), q_dot: 0., trim_thrust_n, headwind: 0., gust_up: 0., noise: 7, to_go_m: None, gs_range_m: f64::INFINITY, ground_lift: 0., ground_cm: 0., ra_ft: ALTITUDE_FT as f32, ra_age_s: 0. };
+        let mut f = Self { rig, engine, out, a, v, gamma: 0., theta: alpha_deg.to_radians(), q: 0., alt_m: ALTITUDE_FT * 0.3048, elev: 0., ths: 4., cm0: 0., nz: 1., nx: alpha_deg.to_radians().sin(), q_dot: 0., trim_thrust_n, headwind: 0., gust_up: 0., noise: 7, to_go_m: None, gs_range_m: f64::INFINITY, ground_lift: 0., ground_cm: 0., ra_ft: ALTITUDE_FT as f32, ra_age_s: 0., ground: None };
         f.cm0 = -f.moment(f.theta, 0.);
         f.rig.vars.set("A32NX_HYD_FINAL_THS_DEFLECTION", f.ths);
         // The computers settle on the trimmed aircraft before it is let go.
@@ -117,7 +119,8 @@ impl Level {
     }
 
     fn step(&mut self, events: &[Event]) {
-        let thrust = 4. * self.out.net_thrust_n;
+        let levers_idle = self.ground.as_ref().is_some_and(|g| g.levers_idle);
+        let thrust = 4. * self.out.net_thrust_n * if levers_idle { 0.4 } else { 1. };
         let w = self.a.mass_kg * G;
         let airspeed = self.v + self.headwind;
         let qs = 0.6125 * airspeed * airspeed * WING_AREA_M2;
@@ -125,12 +128,15 @@ impl Level {
         let ad = alpha.to_degrees();
         let cl = (self.a.cl + self.a.lift_slope * (ad - 5.1) / 57.3) * (1. + self.ground_lift * (-self.alt_m / 10.).exp());
         let cd = self.a.cd + self.a.cd_slope * (ad - 5.1);
-        let normal = qs * cl + thrust * alpha.sin();
+        let spoilers = self.ground.as_ref().map_or(0., |g| g.spoilers);
+        let (cl, cd) = (cl * (1. - 0.7 * spoilers), cd + 0.08 * spoilers);
+        let (load, gear_moment, drag) = self.ground.as_mut().map_or((0., 0., 0.), |g| g.gear(self.alt_m, self.v * self.gamma.sin(), self.theta, self.q));
+        let normal = qs * cl + thrust * alpha.sin() + load;
         self.nz = normal / w;
         self.nx = (thrust - qs * cd * alpha.cos() + qs * cl * alpha.sin()) / w;
         let gamma_dot = (normal - w * self.gamma.cos()) / (self.a.mass_kg * self.v);
-        self.v += ((thrust * alpha.cos() - qs * cd) / self.a.mass_kg - G * self.gamma.sin()) * DT;
-        let m = qs * CHORD_M * self.moment(alpha, self.q) + (thrust - self.trim_thrust_n) * THRUST_ARM_M;
+        self.v += ((thrust * alpha.cos() - qs * cd - drag) / self.a.mass_kg - G * self.gamma.sin()) * DT;
+        let m = qs * CHORD_M * self.moment(alpha, self.q) + (thrust - self.trim_thrust_n) * THRUST_ARM_M + gear_moment;
         self.q_dot = m / (self.a.mass_kg * PITCH_GYRATION_M.powi(2));
         self.q += self.q_dot * DT;
         self.theta += self.q * DT;
@@ -138,6 +144,9 @@ impl Level {
         self.alt_m += self.v * self.gamma.sin() * DT;
         if let Some(d) = &mut self.to_go_m {
             *d -= self.v * DT;
+        }
+        if self.ground.is_some() {
+            self.roll_out(qs);
         }
         self.publish(events);
         let target = self.rig.fadec_out[0].output.N1_c_percent;
@@ -487,4 +496,158 @@ fn a_go_around_climbs_steadily_to_the_missed_approach_altitude() {
             s.spawn(move || go_around(100., a));
         }
     });
+}
+
+/// Main and nose gear distances from the centre of gravity.
+const MAIN_ARM_M: f64 = 2.2;
+const NOSE_ARM_M: f64 = 28.;
+
+/// The landing gear on a runway pointing to 000. The gear, tyre, brake and
+/// spoiler strengths are estimates, not X-Plane's: good for what the
+/// computers order, not for how hard the aircraft bounces or how well it
+/// tracks.
+#[derive(Default)]
+struct Ground {
+    levers_idle: bool,
+    armed: bool,
+    brake: f64,
+    spoilers: f64,
+    /// Gear loads.
+    main_n: f64,
+    nose_n: f64,
+    /// Metres right of the centerline, heading (rad), side speed, yaw rate.
+    y: f64,
+    psi: f64,
+    vy: f64,
+    r: f64,
+    rudder: f64,
+    nws: f64,
+}
+impl Ground {
+    /// The gear's lift, pitching moment and drag.
+    fn gear(&mut self, alt: f64, vz: f64, theta: f64, q: f64) -> (f64, f64, f64) {
+        let leg = |h: f64, rate: f64, k: f64, c: f64| if h < 0. { (-h * k - rate * c).max(0.) } else { 0. };
+        self.main_n = leg(alt - MAIN_ARM_M * theta, vz - MAIN_ARM_M * q, 1.2e7, 1.1e6);
+        self.nose_n = leg(alt + NOSE_ARM_M * theta, vz + NOSE_ARM_M * q, 1.4e6, 2.5e5);
+        let n = self.main_n + self.nose_n;
+        let drag = 0.02 * n + self.brake * self.main_n / G;
+        (n, NOSE_ARM_M * self.nose_n - MAIN_ARM_M * self.main_n - 5. * drag, drag)
+    }
+}
+
+impl Level {
+    /// The yaw and sideways motion, and the ground signals the PRIMs read.
+    fn roll_out(&mut self, qs: f64) {
+        let (v, m, dist) = (self.v, self.a.mass_kg, self.to_go_m.unwrap() + 3_300.);
+        let g = self.ground.as_mut().unwrap();
+        let vars = &mut self.rig.vars;
+        let main = g.main_n > 1e5;
+        let nose = g.nose_n > 2e4;
+        let word = (main as u32 * (1 << 10 | 1 << 12 | 1 << 13) | (nose as u32) << 11) as f32;
+        for n in 1..=2 { vars.word(&format!("A32NX_LGCIU_{n}_DISCRETE_WORD_2"), word); }
+        for n in 1..=4 {
+            if main { vars.set(&format!("A32NX_WHEEL_RPM_{n}"), v / KT / 0.146189); }
+            vars.set(&format!("A32NX_AUTOTHRUST_TLA:{n}"), if g.levers_idle { 0. } else { 25. });
+        }
+        self.rig.on_ground = main;
+        self.rig.readings.spoilers_armed = g.armed;
+        let order = vars.value("A32NX_LEFT_SPOILER_4_COMMANDED_POSITION") / 50.;
+        g.spoilers += (order - g.spoilers).clamp(-DT, DT);
+        let order = -vars.value("A32NX_UPPER_RUDDER_YELLOW_EBHA_COMMANDED_POSITION");
+        g.rudder += (order - g.rudder).clamp(-25. * DT, 25. * DT);
+        for which in ["UPPER", "LOWER"] { vars.set(&format!("A32NX_HYD_{which}_RUD_DEFLECTION"), (g.rudder + 30.) / 60.); }
+        let limit = ((150. - v / KT) / 50.).clamp(0., 1.);
+        let order = if nose { (6. * vars.value("A32NX_AUTOPILOT_NOSEWHEEL_DEMAND")).clamp(-6., 6.) * limit } else { 0. };
+        g.nws += (order - g.nws).clamp(-15. * DT, 15. * DT);
+        let tyre = |n: f64, slip: f64| -(6. * slip).clamp(-0.5, 0.5) * n;
+        let (fm, fnose) = (tyre(g.main_n, (g.vy - MAIN_ARM_M * g.r) / v), tyre(g.nose_n, (g.vy + NOSE_ARM_M * g.r) / v - g.nws.to_radians()));
+        let beta = g.vy / v;
+        let b = 79.7;
+        let yaw = qs * b * (0.075 * g.rudder.to_radians() + 0.12 * beta - 0.25 * g.r * b / (2. * v));
+        let side = -qs * 0.8 * beta;
+        g.vy += ((fm + fnose + side) / m - v * g.r) * DT;
+        g.r += (NOSE_ARM_M * fnose - MAIN_ARM_M * fm + yaw) / (m * 17f64.powi(2)) * DT;
+        g.psi += g.r * DT;
+        g.y += (v * g.psi + g.vy) * DT;
+        let hdg = (g.psi.to_degrees() + 360.) % 360.;
+        let trk = ((g.psi + g.vy / v).to_degrees() + 360.) % 360.;
+        for n in 1..=3 {
+            for (k, x) in [("TRUE_HEADING", hdg), ("HEADING", hdg), ("TRUE_TRACK", trk), ("TRACK", trk), ("BODY_YAW_RATE", g.r.to_degrees()), ("HEADING_RATE", g.r.to_degrees())] {
+                vars.word(&format!("A32NX_ADIRS_IR_{n}_{k}"), x as f32);
+            }
+        }
+        vars.set("NAV RADIAL ERROR:3", -(g.y / dist).atan().to_degrees());
+        self.rig.readings.body_rotation_velocity_rad_s.1 = g.r;
+    }
+}
+
+/// What happened between the first touchdown and 60 kt, or 25 s.
+struct Landing {
+    contacts: u32,
+    full_spoilers: bool,
+    autopilot_stayed_on: bool,
+    furthest_off_m: f64,
+}
+
+/// An ILS autoland on a runway pointing to magnetic north, touching down
+/// `y` m right of the centerline with the nose `psi` deg off it. `sink_fpm`
+/// replaces the flare's own touchdown for a hard one. With `idle` the
+/// levers go to idle at the touchdown, else they stay at CLB.
+fn landing(armed: bool, idle: bool, sink_fpm: Option<f64>, y: f64, psi: f64) -> Landing {
+    let mut f = Level::holding(142., 142., LANDING);
+    (f.ground_lift, f.ground_cm) = (0.1, -0.12);
+    f.to_go_m = Some((f.alt_m + 90.) / GLIDE_DEG.to_radians().tan());
+    f.run(2., false);
+    f.step(&[Event::FcuApprPush]);
+    while f.alt_m > 3. {
+        f.step(&[]);
+    }
+    if let Some(sink) = sink_fpm {
+        f.gamma = -sink / 196.85 / f.v;
+    }
+    f.ground = Some(Ground { armed, y, psi: psi.to_radians(), ..Default::default() });
+    let mut seen = Landing { contacts: 0, full_spoilers: false, autopilot_stayed_on: true, furthest_off_m: 0. };
+    let (mut since_touchdown, mut down) = (0., false);
+    while f.v > 60. * KT && since_touchdown < 25. {
+        f.step(&[]);
+        let g = f.ground.as_mut().unwrap();
+        let on = g.main_n > 0.;
+        seen.contacts += (on && !down) as u32;
+        down = on;
+        if seen.contacts == 0 {
+            continue;
+        }
+        since_touchdown += DT;
+        g.levers_idle = idle;
+        if g.nose_n > 0. && g.spoilers > 0.5 {
+            g.brake = 2.5;
+        }
+        seen.full_spoilers |= g.spoilers > 0.9;
+        seen.furthest_off_m = seen.furthest_off_m.max(g.y.abs());
+        seen.autopilot_stayed_on &= f.rig.vars.value("A32NX_AUTOPILOT_1_ACTIVE") == 1.;
+    }
+    seen
+}
+
+/// ROLLOUT drops the autopilot when the heading is 20 deg off the runway's;
+/// 359 against 001 is 2 deg, not 358.
+#[test]
+fn rollout_keeps_the_autopilot_on_a_runway_to_the_north() {
+    let l = landing(true, true, None, 3., 0.6);
+    assert!(l.autopilot_stayed_on);
+    assert!(l.furthest_off_m < 8.2, "{:.1} m off the centerline", l.furthest_off_m);
+    assert!(l.full_spoilers);
+}
+
+#[test]
+fn armed_spoilers_come_out_through_a_bounce_with_the_levers_at_idle() {
+    let l = landing(true, true, Some(818.), 3., 0.);
+    assert!(l.contacts > 1, "no bounce");
+    assert!(l.full_spoilers && l.autopilot_stayed_on);
+}
+
+#[test]
+fn spoilers_stay_in_with_the_levers_at_climb() {
+    let l = landing(true, false, None, 3., 0.);
+    assert!(!l.full_spoilers && l.autopilot_stayed_on);
 }
