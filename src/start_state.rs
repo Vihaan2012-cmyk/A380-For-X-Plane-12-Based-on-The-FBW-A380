@@ -551,7 +551,7 @@ pub fn spawn_cockpit(state: StartState) -> Vec<(String, f64)> {
         .map(|name| (prefixed(name), 1.))
         .chain(crate::OVERHEAD_DEFAULT_VALUES.iter().map(|(name, value)| (prefixed(name), *value)))
         .chain(SPAWN_OFF.iter().map(|name| (prefixed(name), 0.)))
-        .chain([(PARK_BRAKE_VAR.to_string(), 0.)])
+        .chain([(PARK_BRAKE_VAR.to_string(), 0.), (crate::fuel_transfer::TRIM_TK_XFR_BUTTON.to_string(), 1.)])
         .collect();
     let mut set = |name: &str, value: f64| match cockpit.iter_mut().find(|(n, _)| n == name) {
         Some(entry) => entry.1 = value,

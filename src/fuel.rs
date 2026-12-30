@@ -642,7 +642,7 @@ impl VarsByName<'_> {
         }
         // The registry adds FlyByWire's prefix itself.
         let bare = name.strip_prefix("A32NX_").unwrap_or(name);
-        let id = self.vars.get(bare.to_string());
+        let id = if name.starts_with("A380X_") { self.vars.get_unprefixed(name.to_string()) } else { self.vars.get(bare.to_string()) };
         self.ids.insert(name.to_string(), id);
         id
     }

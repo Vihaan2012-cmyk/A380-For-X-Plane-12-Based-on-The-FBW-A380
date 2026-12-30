@@ -170,6 +170,9 @@ pub struct LegacyFuel {
     init_called: bool,
     /// LegacyFuel.ts:68-73 `trimTransfersActiveForFeedTank`, index 1..4.
     trim_transfers_active_for_feed_tank: [bool; 5],
+    /// TRIM TK XFR as last read, and whether the crew has it out of AUTO.
+    trim_xfr_auto: Option<bool>,
+    trim_xfr_manual: bool,
     /// The next update restarts the transfers (`restart_transfers`).
     restart_wanted: bool,
     /// LegacyFuel.ts:76-81 `innerAndMidTransfersActiveForFeedTank`, index 1..4.
@@ -183,6 +186,9 @@ impl Default for LegacyFuel {
     }
 }
 
+/// The overhead TRIM TK XFR pushbutton: 1 AUTO, 0 pushed for a manual transfer.
+pub const TRIM_TK_XFR_BUTTON: &str = "A380X_OVHD_FUEL_TRIMTK_XFR_PB_IS_AUTO";
+
 impl LegacyFuel {
     /// LegacyFuel.ts:83-100.
     pub fn new() -> Self {
@@ -191,6 +197,8 @@ impl LegacyFuel {
             refuel_in_progress: false,
             has_init: false,
             init_called: false,
+            trim_xfr_auto: None,
+            trim_xfr_manual: false,
             restart_wanted: false,
             trim_transfers_active_for_feed_tank: [false; 5],
             inner_and_mid_transfers_active_for_feed_tank: [false; 5],
@@ -261,6 +269,7 @@ impl LegacyFuel {
             return;
         }
 
+        self.read_trim_xfr_button(vars);
         if std::mem::take(&mut self.restart_wanted) {
             self.restart_transfers(vars, net);
             return;
@@ -426,7 +435,8 @@ impl LegacyFuel {
             }
             // LegacyFuel.ts:420-447
             for (trigger, qty, tank) in [(24, feed1, 1), (25, feed2, 2), (26, feed3, 3), (27, feed4, 4)] {
-                if (qty < 1974.0 && !self.active(trigger) && !self.active(34)) || (qty >= 1975.0 && self.active(trigger)) {
+                let low = qty < 1974.0 || self.trim_xfr_manual;
+                if (low && !self.active(trigger) && !self.active(34)) || (qty >= 1975.0 && !self.trim_xfr_manual && self.active(trigger)) {
                     self.toggle_trigger(net, trigger);
                     if !self.active(trigger) {
                         self.trim_transfers_active_for_feed_tank[tank] = true;
@@ -545,6 +555,21 @@ impl LegacyFuel {
                 if was_transferring && [left_inner, right_inner, left_mid, right_mid].iter().any(|&q| q >= 1.0) {
                     self.restart_wanted = true;
                 }
+            }
+        }
+    }
+
+    /// The overhead TRIM TK XFR pushbutton, which FlyByWire's cockpit has but
+    /// none of its code reads: pushed out of AUTO it sends the trim tank to
+    /// the feed tanks whatever they hold, until it is empty or the button goes
+    /// back to AUTO. Only a push counts, not the value a flight starts with.
+    fn read_trim_xfr_button(&mut self, vars: &mut dyn FuelVars) {
+        let auto = vars.read(TRIM_TK_XFR_BUTTON) != 0.0;
+        if let Some(was) = self.trim_xfr_auto.replace(auto) {
+            if was && !auto {
+                self.trim_xfr_manual = true;
+            } else if auto && std::mem::take(&mut self.trim_xfr_manual) {
+                self.restart_wanted = true;
             }
         }
     }
@@ -1165,6 +1190,35 @@ mod tests {
         cg(&mut vars, target - 3.);
         cruise(&mut fuel, &mut vars, &mut net, 2500., |_| {});
         assert!(net.tank_gallons(11) < 1.0, "trim tank kept {:.0} gal", net.tank_gallons(11));
+    }
+
+    /// TRIM TK XFR empties the trim tank into full enough feed tanks, stops
+    /// when set back to AUTO, and does nothing before it is pushed.
+    #[test]
+    fn the_trim_tank_transfer_button_empties_the_trim_tank() {
+        let _serial = crate::failures::tests::serial();
+        let Some(mut net) = network("cruise.FLT") else { return };
+        load(&mut net, [3980., 9000., 0., 5400., 9000., 9000., 5400., 0., 9000., 3980., 6000.]);
+        let mut vars = in_flight_vars();
+        let mut fuel = LegacyFuel::new();
+        fuel.init(&mut vars);
+        cruise(&mut fuel, &mut vars, &mut net, 60., |_| {});
+        vars.v.insert(TRIM_TK_XFR_BUTTON.into(), 1.0);
+        cruise(&mut fuel, &mut vars, &mut net, 60., |_| {});
+        let full = net.tank_gallons(11);
+        assert!((full * 3.039 - 6000.).abs() < 1.0);
+        vars.v.insert(TRIM_TK_XFR_BUTTON.into(), 0.0);
+        cruise(&mut fuel, &mut vars, &mut net, 300., |_| {});
+        let part = net.tank_gallons(11);
+        assert!(part < full - 100., "nothing moved in five minutes");
+        vars.v.insert(TRIM_TK_XFR_BUTTON.into(), 1.0);
+        cruise(&mut fuel, &mut vars, &mut net, 300., |_| {});
+        assert!((net.tank_gallons(11) - part).abs() < 5., "AUTO did not stop the transfer");
+        assert!(net.tank_gallons(4) < 5300. / 3.039, "the inner tanks did not take over again");
+        vars.v.insert(TRIM_TK_XFR_BUTTON.into(), 0.0);
+        cruise(&mut fuel, &mut vars, &mut net, 3000., |_| {});
+        assert!(net.tank_gallons(11) < 1.0, "trim tank kept {:.0} gal", net.tank_gallons(11));
+        println!("feeds {:?}", [2, 5, 6, 9].map(|t| net.tank_gallons(t) * 3.039));
     }
 
     #[test]
