@@ -3828,8 +3828,9 @@ void A380FgOuterLoops::step(const ap_laws_input *rtu_in, ap_raw_output *rty_out)
     rtb_ManualSwitch;
 
   // X-Plane port: 14.0 in FlyByWire's, about 55 ft on a 3 degree slope. The pitch answers more slowly here, so the
-  // flare starts near 75 ft (KEWR, 27 December 2026; src/approach_sim.rs).
-  rty_out->flare_law.condition_Flare = (rtb_Compare_mk || ((rtu_in->data.H_radio_ft < 80.0) && ((rtu_in->data.H_radio_ft
+  // flare starts near 75 ft (KEWR, 27 December 2026; src/approach_sim.rs). The limit was 80 ft: ground that climbs before
+  // the runway comes up faster than that allows for (KDEN 16R, -599 fpm, 27 December 2026).
+  rty_out->flare_law.condition_Flare = (rtb_Compare_mk || ((rtu_in->data.H_radio_ft < 95.0) && ((rtu_in->data.H_radio_ft
     * 10.0 <= std::abs(std::fmin(std::fmax(rtb_Y_ex - H_dot, A380FgOuterLoops_rtP.Gain7_Gain_k * rtb_Mod2), H_dot +
     rtb_Y_ex))) || (rtu_in->data.H_radio_ft <= 42.0))));
   rty_out->flare_law.H_dot_radio_fpm = rtb_MaxH_dot_RA1;

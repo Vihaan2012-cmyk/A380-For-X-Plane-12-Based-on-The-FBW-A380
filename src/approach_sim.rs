@@ -86,6 +86,10 @@ struct Level {
     headwind: f64,
     gust_up: f64,
     noise: u64,
+    /// Tailwind at height, m/s; two fifths of it are gone at the ground.
+    tailwind: f64,
+    /// Metres to the glide slope's foot and the ground's height there, above that foot's.
+    terrain: &'static [(f64, f64)],
     /// Metres to the glide slope's foot; no ILS when `None`.
     to_go_m: Option<f64>,
     /// The glide slope is received within this distance.
@@ -124,7 +128,7 @@ impl Level {
             rig.vars.word(&format!("A32NX_SFCC_{n}_SLAT_FLAP_SYSTEM_STATUS_WORD"), if a.flaps_full { (1u32 << 20) as f32 } else { 0. });
         }
         rig.vars.word("A32NX_FQMS_GROSS_WEIGHT", a.mass_kg as f32);
-        let mut f = Self { rig, engine, out, a, v, gamma: 0., theta: alpha_deg.to_radians(), q: 0., alt_m: ALTITUDE_FT * 0.3048, elev: 0., ths: 4., cm0: 0., nz: 1., nx: alpha_deg.to_radians().sin(), q_dot: 0., trim_thrust_n, headwind: 0., gust_up: 0., noise: 7, to_go_m: None, gs_range_m: f64::INFINITY, ground_lift: 0., ground_cm: 0., ra_ft: ALTITUDE_FT as f32, ra_age_s: 0., ground: None };
+        let mut f = Self { rig, engine, out, a, v, gamma: 0., theta: alpha_deg.to_radians(), q: 0., alt_m: ALTITUDE_FT * 0.3048, elev: 0., ths: 4., cm0: 0., nz: 1., nx: alpha_deg.to_radians().sin(), q_dot: 0., trim_thrust_n, headwind: 0., gust_up: 0., noise: 7, tailwind: 0., terrain: &[], to_go_m: None, gs_range_m: f64::INFINITY, ground_lift: 0., ground_cm: 0., ra_ft: ALTITUDE_FT as f32, ra_age_s: 0., ground: None };
         f.cm0 = -f.moment(f.theta, 0.);
         f.rig.vars.set("A32NX_HYD_FINAL_THS_DEFLECTION", f.ths);
         // The computers settle on the trimmed aircraft before it is let go.
@@ -134,24 +138,40 @@ impl Level {
         f
     }
 
+    /// Metres above the ground.
+    fn height_m(&self) -> f64 {
+        let (Some(d), Some(&first)) = (self.to_go_m, self.terrain.first()) else { return self.alt_m };
+        let i = self.terrain.partition_point(|p| p.0 > d);
+        let ground = match (i.checked_sub(1).map(|i| self.terrain[i]), self.terrain.get(i)) {
+            (Some(a), Some(b)) => a.1 + (b.1 - a.1) * (a.0 - d) / (a.0 - b.0),
+            (Some(a), None) => a.1,
+            _ => first.1,
+        };
+        self.alt_m - ground
+    }
+
     fn moment(&self, alpha: f64, q_rate: f64) -> f64 {
         let hat = CHORD_M / (2. * self.v);
-        self.a.cm_alpha * alpha + self.a.cm_q * q_rate * hat + (self.a.cm_elev - EXTRA_CM_PER_RAD) * self.elev.to_radians() + self.a.cm_ths * self.ths.to_radians() + self.cm0 + self.ground_cm * (-self.alt_m / 10.).exp()
+        self.a.cm_alpha * alpha + self.a.cm_q * q_rate * hat + (self.a.cm_elev - EXTRA_CM_PER_RAD) * self.elev.to_radians() + self.a.cm_ths * self.ths.to_radians() + self.cm0 + self.ground_cm * (-self.height_m() / 10.).exp()
     }
 
     fn step(&mut self, events: &[Event]) {
         let levers_idle = self.ground.as_ref().is_some_and(|g| g.levers_idle);
         let thrust = 4. * self.out.net_thrust_n * if levers_idle { 0.4 } else { 1. };
         let w = self.a.mass_kg * G;
+        let height_m = self.height_m();
+        if self.tailwind != 0. {
+            self.headwind = -self.tailwind * (0.6 + 0.4 * (height_m / 25.).clamp(0., 1.));
+        }
         let airspeed = self.v + self.headwind;
         let qs = 0.6125 * self.a.air().2 * airspeed * airspeed * WING_AREA_M2;
         let alpha = self.theta - self.gamma + self.gust_up / airspeed;
         let ad = alpha.to_degrees();
-        let cl = (self.a.cl + self.a.lift_slope * (ad - 5.1) / 57.3) * (1. + self.ground_lift * (-self.alt_m / 10.).exp());
+        let cl = (self.a.cl + self.a.lift_slope * (ad - 5.1) / 57.3) * (1. + self.ground_lift * (-height_m / 10.).exp());
         let cd = self.a.cd + self.a.cd_slope * (ad - 5.1);
         let spoilers = self.ground.as_ref().map_or(0., |g| g.spoilers);
         let (cl, cd) = (cl * (1. - 0.7 * spoilers), cd + 0.08 * spoilers);
-        let (load, gear_moment, drag) = self.ground.as_mut().map_or((0., 0., 0.), |g| g.gear(self.alt_m, self.v * self.gamma.sin(), self.theta, self.q));
+        let (load, gear_moment, drag) = self.ground.as_mut().map_or((0., 0., 0.), |g| g.gear(height_m, self.v * self.gamma.sin(), self.theta, self.q));
         let normal = qs * cl + thrust * alpha.sin() + load;
         self.nz = normal / w;
         self.nx = (thrust - qs * cd * alpha.cos() + qs * cl * alpha.sin()) / w;
@@ -189,8 +209,8 @@ impl Level {
     fn publish(&mut self, events: &[Event]) {
         let ad = (self.theta - self.gamma).to_degrees();
         let tas = ((self.v + self.headwind) / KT) as f32;
-        let (ias, height_ft) = (tas * self.a.ias_per_tas() as f32, (self.alt_m / 0.3048) as f32);
-        let alt_ft = height_ft + self.a.field_ft as f32;
+        let (ias, height_ft) = (tas * self.a.ias_per_tas() as f32, (self.height_m() / 0.3048) as f32);
+        let alt_ft = (self.alt_m / 0.3048) as f32 + self.a.field_ft as f32;
         let q_deg = self.q.to_degrees();
         self.ra_age_s += DT;
         if self.ra_age_s >= 0.08 {
@@ -376,15 +396,26 @@ fn the_glide_slope_is_captured_at_the_beam_from_below() {
 
 /// Autopilot 1 down the ILS to the runway: the vertical speeds from 1,000 ft to the flare, and the flare.
 fn autoland(ias_kt: f64, ground_lift: f64, a: Airframe) {
+    let (glide, highest, touchdown) = autoland_at(ias_kt, ground_lift, -0.12, a, 0., &[]);
+    assert!(glide.1 - glide.0 < 150., "{glide:?}");
+    assert!(highest < -50., "floated: {highest}");
+    assert!((-400. ..-100.).contains(&touchdown), "{touchdown}");
+}
+
+/// [`autoland`] with a tailwind and ground that is not level: the glide's vertical speeds, the flare's highest and the last one.
+fn autoland_at(ias_kt: f64, ground_lift: f64, ground_cm: f64, a: Airframe, tailwind_kt: f64, terrain: &'static [(f64, f64)]) -> ((f64, f64), f64, f64) {
     let mut f = Level::holding(ias_kt, ias_kt, a);
-    (f.ground_lift, f.ground_cm) = (ground_lift, -0.12);
+    f.v += tailwind_kt * KT;
+    f.tailwind = tailwind_kt * KT;
+    (f.ground_lift, f.ground_cm) = (ground_lift, ground_cm);
     f.to_go_m = Some((f.alt_m + 90.) / GLIDE_DEG.to_radians().tan());
+    f.terrain = terrain;
     f.run(2., false);
     f.step(&[Event::FcuApprPush]);
     let (mut glide, mut highest, mut alpha, mut flared) = ((0f64, -9999f64), -9999f64, 0f64, false);
     for _ in 0..(300. / DT) as usize {
         f.step(&[]);
-        let (h, vs) = (f.alt_m / 0.3048, f.v * f.gamma.sin() * 196.85);
+        let (h, vs) = (f.height_m() / 0.3048, f.v * f.gamma.sin() * 196.85);
         flared |= f.rig.vars.value("A32NX_FMA_LATERAL_MODE") == 33.;
         if flared {
             highest = highest.max(vs);
@@ -398,12 +429,10 @@ fn autoland(ias_kt: f64, ground_lift: f64, a: Airframe) {
     }
     let touchdown = f.v * f.gamma.sin() * 196.85;
     println!("{ias_kt} kt, ground lift {ground_lift}, cm_alpha {}, cm_elev {}: glide {glide:?}, flare up to {highest:.0} fpm and {alpha:.1} deg, touchdown {touchdown:.0} fpm at {:.0} kt, {:.0} m on", a.cm_alpha, a.cm_elev, f.v / KT, -f.to_go_m.unwrap());
-    assert!(flared && f.alt_m <= 0.);
+    assert!(flared && f.height_m() <= 0.);
     assert_eq!(f.rig.vars.value("A32NX_AUTOPILOT_1_ACTIVE"), 1.);
-    assert!(glide.1 - glide.0 < 150., "{glide:?}");
-    assert!(highest < -50., "floated: {highest}");
     assert!(alpha < 12.5, "near alpha max: {alpha}");
-    assert!((-400. ..-100.).contains(&touchdown), "{touchdown}");
+    (glide, highest, touchdown)
 }
 
 /// Two tenths of a knot apart, the flare engages at another point between two radio altimeter samples. Before
@@ -829,4 +858,21 @@ fn rollout_at_a_high_airport() {
     println!("{l:.1?}");
     assert!(l.autopilot_stayed_on && l.full_spoilers);
     assert!(l.furthest_off_m < 9., "{:.1} m off the centerline", l.furthest_off_m);
+}
+
+/// KDEN 16R on 27 December 2026: 10 kt of tailwind, and ground that climbs 2 % to the threshold and 1.2 % beyond it, so
+/// the wheels close on it at 1,180 fpm while the vertical speed reads 860. Touchdown was at -599 fpm.
+const KDEN_16R: &[(f64, f64)] = &[(2_130., -10.), (503., -4.6), (415., -3.), (290., -0.4), (0., 3.)];
+
+/// The ground effect of the first guess is what matched the flight.
+#[test]
+fn the_flare_allows_for_a_tailwind_and_rising_ground() {
+    std::thread::scope(|s| {
+        for (ground_lift, ground_cm) in [(0., -0.2), (0.04, -0.2), (0.07, -0.16), (0.1, -0.12)] {
+            s.spawn(move || {
+                let (_, _, touchdown) = autoland_at(142., ground_lift, ground_cm, Airframe { mass_kg: 386_200., ..DENVER }, 10., KDEN_16R);
+                assert!((-400. ..-100.).contains(&touchdown), "{touchdown}");
+            });
+        }
+    });
 }
