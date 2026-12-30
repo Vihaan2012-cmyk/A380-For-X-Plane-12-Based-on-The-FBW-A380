@@ -1627,8 +1627,10 @@ impl Fuel {
             // figure, not a sourced count.
             let probe_count = (4.0 + capacity_gal / 1200.0).round().clamp(4., 14.) as u32;
             let indicated_fraction = fluids::probe_indicated_fill_fraction(fill_fraction, tilt_fraction, probe_count);
-            let density = fluids::jet_a_density_kg_m3(self.temp_c[i]);
-            let indicated_kg = indicated_fraction * capacity_gal * GAL_TO_M3 * density;
+            // The network's gallons are mass at one density, as FlyByWire's
+            // total fuel on board reads them; a colder tank holds the same
+            // mass, so its temperature does not come in here.
+            let indicated_kg = indicated_fraction * capacity_gal * JET_A_LBS_PER_GAL * LB_TO_KG;
 
             reindicate(vars, format!("FQDC_1_{name}_TANK_QUANTITY"), indicated_kg);
             reindicate(vars, format!("FQDC_2_{name}_TANK_QUANTITY"), indicated_kg);

@@ -727,8 +727,8 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    const CFG: &str = r"D:\fbw-aircraft\fbw-a380x\src\base\flybywire-aircraft-a380-842\SimObjects\AirPlanes\FlyByWire_A380X\common\config\flight_model.cfg";
-    const FLT_DIR: &str = r"D:\fbw-aircraft\fbw-a380x\src\base\flybywire-aircraft-a380-842\SimObjects\AirPlanes\FlyByWire_A380X\common\flt";
+    const CFG: &str = concat!(env!("FBW_TREE"), "/fbw-a380x/src/base/flybywire-aircraft-a380-842/SimObjects/AirPlanes/FlyByWire_A380X/common/config/flight_model.cfg");
+    const FLT_DIR: &str = concat!(env!("FBW_TREE"), "/fbw-a380x/src/base/flybywire-aircraft-a380-842/SimObjects/AirPlanes/FlyByWire_A380X/common/flt");
 
     #[derive(Default)]
     struct FakeVars {
@@ -748,7 +748,7 @@ mod tests {
     fn network(flt: &str) -> Option<FuelNetwork> {
         let text = std::fs::read_to_string(CFG).ok()?;
         let mut net = FuelNetwork::from_cfg(&text).unwrap();
-        if let Ok(f) = std::fs::read_to_string(format!(r"{FLT_DIR}\{flt}")) {
+        if let Ok(f) = std::fs::read_to_string(format!("{FLT_DIR}/{flt}")) {
             net.apply_flt_state(&f);
         } else {
             for v in [1, 2, 3, 4, 37, 40] {
@@ -924,6 +924,33 @@ mod tests {
         let (li, ri, lm, rm) = (net.tank_gallons(4), net.tank_gallons(7), net.tank_gallons(3), net.tank_gallons(8));
         eprintln!("cg {cg_transfers}, after 90 min: inner L {li:.0} R {ri:.0}, mid L {lm:.0} R {rm:.0}; worst gap {:.0} gal at {:.0} s", worst.0, worst.1);
         assert!(worst.0 < 300.0, "wings drifted {:.0} gal apart", worst.0);
+    }
+
+    /// About 1,000 nm of fuel: the inner tanks, then the outer tanks, go into the feed tanks two at a time.
+    #[test]
+    fn feed_tanks_stay_level_while_the_other_tanks_empty() {
+        let _serial = crate::failures::tests::serial();
+        let mut net = network("cruise.FLT").expect("the A380's flight_model.cfg");
+        for (t, g) in [(1, 1300.0), (3, 0.0), (4, 1800.0), (7, 1800.0), (8, 0.0), (10, 1300.0), (11, 0.0)] {
+            net.set_tank_gallons(t, g);
+        }
+        for f in [2, 5, 6, 9] {
+            net.set_tank_gallons(f, 2950.0);
+        }
+        for e in 12..=16 {
+            net.set_tank_gallons(e, 1.0);
+        }
+        let mut vars = in_flight_vars();
+        let mut fuel = LegacyFuel::new();
+        fuel.init(&mut vars);
+        let mut worst = 0.0f64;
+        while (1..=16).map(|t| net.tank_gallons(t)).sum::<f64>() > 4000.0 {
+            fuel.update(250.0, true, &mut vars, &mut net);
+            net.update(0.25, [1500.0; 4], 0.0);
+            worst = worst.max((net.tank_gallons(5) - net.tank_gallons(6)).abs()).max((net.tank_gallons(2) - net.tank_gallons(9)).abs());
+        }
+        assert!(net.tank_gallons(4) + net.tank_gallons(7) < 1.0 && net.tank_gallons(1) + net.tank_gallons(10) < 1300.0);
+        assert!(worst < 150.0, "feed tanks drifted {worst:.0} gal apart");
     }
 
     #[test]
