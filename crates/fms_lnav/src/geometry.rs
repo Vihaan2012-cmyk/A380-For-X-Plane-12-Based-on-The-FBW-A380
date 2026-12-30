@@ -188,11 +188,11 @@ impl CourseCapture {
 
 fn recompute_course_capture(cc: &mut CourseCapture, prev: &LegCtx, next: &LegCtx, prev_end: Coord, tas: f64, gs: f64) {
     cc.computed_turn = TurnDirection::Either;
-    let delta_track = (diff_angle(prev.outbound_course, next.inbound_course) * 10.).round() / 10.;
+    let delta_track = (diff_angle(prev.end_course, next.inbound_course) * 10.).round() / 10.;
     let course_change = diff_angle_dir(0., delta_track, next.turn);
     let radius = gs * gs / (G * max_bank(tas, false).abs().to_radians().tan()) / G_RADIUS * TURN_RADIUS_FACTOR;
-    let centre = place_bearing_distance(prev_end, prev.outbound_course + 90. * sign(course_change), radius);
-    let end = place_bearing_distance(centre, prev.outbound_course - 90. * sign(course_change) + course_change, radius);
+    let centre = place_bearing_distance(prev_end, prev.end_course + 90. * sign(course_change), radius);
+    let end = place_bearing_distance(centre, prev.end_course - 90. * sign(course_change) + course_change, radius);
     cc.radius = radius;
     cc.clockwise = course_change >= 0.;
     if course_change == 0. {
@@ -273,6 +273,7 @@ struct LegCtx {
     tf: bool,
     inbound_course: f64,
     outbound_course: f64,
+    end_course: f64,
     turn: TurnDirection,
     enroute: bool,
     overfly: bool,
@@ -332,7 +333,7 @@ fn compare_turn_directions(sign: f64, data: TurnDirection) -> bool {
 
 fn direct_intercept(pc: &mut PathCapture, prev: &LegCtx, next: &LegCtx) {
     let prev_end = prev.fix;
-    let intercept = leg_intercept(prev_end, prev.outbound_course, next);
+    let intercept = leg_intercept(prev_end, prev.end_course, next);
     pc.itp = prev_end;
     pc.ftp = intercept;
     pc.path.push(PathVector::Line { start: prev_end, end: intercept });
@@ -343,7 +344,7 @@ fn recompute_path_capture(pc: &mut PathCapture, prev: &LegCtx, next: &LegCtx, ta
     if pc.frozen {
         return;
     }
-    let target_track = prev.outbound_course;
+    let target_track = prev.end_course;
     let natural_sign = sign(diff_angle(target_track, next.inbound_course));
     pc.computed_turn = TurnDirection::Either;
     pc.target_track = next.inbound_course;
@@ -356,7 +357,7 @@ fn recompute_path_capture(pc: &mut PathCapture, prev: &LegCtx, next: &LegCtx, ta
                 let length = distance_to(start, prev.fix);
                 get_intermediate_point(start, prev.fix, (length - pc.tad) / length)
             }
-            _ => place_bearing_distance(prev.fix, reciprocal(prev.outbound_course), pc.tad),
+            _ => place_bearing_distance(prev.fix, reciprocal(prev.end_course), pc.tad),
         };
     } else {
         pc.tad = 0.;
@@ -455,7 +456,7 @@ fn recompute_path_capture(pc: &mut PathCapture, prev: &LegCtx, next: &LegCtx, ta
         }
     }
 
-    pc.target_track = (360. + prev.outbound_course + course_change) % 360.;
+    pc.target_track = (360. + prev.end_course + course_change) % 360.;
     let final_turning_point = place_bearing_distance(turn_center, target_track + course_change - 90. * turn_direction, radius);
     let course = normalise360(target_track + course_change);
     let intercept = if next.tf {
@@ -483,7 +484,7 @@ fn recompute_fixed_radius(fx: &mut FixedRadius, prev: &LegCtx, prev_overshot: bo
     if fx.frozen {
         return;
     }
-    fx.sweep = diff_angle(prev.outbound_course, next.inbound_course);
+    fx.sweep = diff_angle(prev.end_course, next.inbound_course);
     let bank = fx.sweep.abs() / 2.;
     let final_bank = bank.min(max_bank(tas, true)).max(min_bank(next.enroute));
     fx.radius = tas * tas / (9.81 * final_bank.to_radians().tan()) / G_RADIUS * TURN_RADIUS_FACTOR;
@@ -528,9 +529,9 @@ fn recompute_fixed_radius(fx: &mut FixedRadius, prev: &LegCtx, prev_overshot: bo
     }
 
     fx.clockwise = fx.sweep >= 0.;
-    let inbound = place_bearing_distance(prev.fix, reciprocal(prev.outbound_course), fx.tad);
+    let inbound = place_bearing_distance(prev.fix, reciprocal(prev.end_course), fx.tad);
     let outbound = place_bearing_distance(prev.fix, next.inbound_course, fx.tad);
-    fx.centre = place_bearing_distance(inbound, normalise360(prev.outbound_course + if fx.clockwise { 90. } else { -90. }), fx.radius);
+    fx.centre = place_bearing_distance(inbound, normalise360(prev.end_course + if fx.clockwise { 90. } else { -90. }), fx.radius);
     fx.turning_points = [inbound, outbound];
     fx.computed = true;
 }
@@ -948,6 +949,23 @@ impl Geometry {
         }
     }
 
+    /// The course over the leg's last fix, where the turn onto the next leg begins. X-Plane port:
+    /// FlyByWire uses the course over the first fix, but a great circle's course changes along the
+    /// way: by 4.5 degrees over 408 nm from VEGUC to CAASK, which put the start of the turn, and with
+    /// it the line on the ND, a third of a mile beside the route.
+    pub fn end_course(&self, i: usize) -> Option<f64> {
+        let l = self.legs[i].as_ref()?;
+        let from = match &l.input.spec {
+            LegSpec::Tf { from } => Some(*from),
+            LegSpec::Df => l.df_start,
+            _ => None,
+        };
+        match from.filter(|f| distance_to(*f, l.input.fix) > 0.01) {
+            Some(from) => Some(reciprocal(bearing_to(l.input.fix, from))),
+            None => self.outbound_course(i),
+        }
+    }
+
     pub fn overshot(&self, i: usize) -> bool {
         let Some(l) = self.legs[i].as_ref() else { return false };
         if !matches!(l.input.spec, LegSpec::Tf { .. } | LegSpec::Cf { .. } | LegSpec::Df | LegSpec::Af { .. }) {
@@ -1050,6 +1068,7 @@ impl Geometry {
             tf: matches!(l.input.spec, LegSpec::Tf { .. }),
             inbound_course: self.inbound_course(i).unwrap_or(f64::NAN),
             outbound_course: self.outbound_course(i).unwrap_or(f64::NAN),
+            end_course: self.end_course(i).unwrap_or(f64::NAN),
             turn: l.input.turn,
             enroute: l.input.enroute,
             overfly: l.input.overfly,
@@ -1275,7 +1294,7 @@ impl Geometry {
                     Some(Transition::DirectToFix(d)) => d,
                     _ => DirectToFix::new(),
                 };
-                d.recompute(is_active, tas, gs, prev_end, prev.outbound_course, next_input.fix, next_input.turn, bank);
+                d.recompute(is_active, tas, gs, prev_end, prev.end_course, next_input.fix, next_input.turn, bank);
                 self.trans[t] = Some(Transition::DirectToFix(d));
             }
             Some(TransitionKind::DmeArc) => {
@@ -1287,10 +1306,10 @@ impl Geometry {
                 let nl = self.legs[n].as_ref().unwrap();
                 if let Some((arc, ..)) = af_parts(&pl.input.spec, pl.input.fix, pl.input.turn) {
                     let next_start = self.leg_start(n).unwrap_or(nl.input.fix);
-                    d.from_arc(tas, gs, &arc, prev.outbound_course, next.inbound_course, next_start);
+                    d.from_arc(tas, gs, &arc, prev.end_course, next.inbound_course, next_start);
                 } else if let Some((arc, ..)) = af_parts(&nl.input.spec, nl.input.fix, nl.input.turn) {
                     let prev_is_xf = is_xf_leg(&pl.input.spec);
-                    d.to_arc(tas, gs, self.leg_end(p), prev.outbound_course, prev_is_xf, &arc, next.inbound_course);
+                    d.to_arc(tas, gs, self.leg_end(p), prev.end_course, prev_is_xf, &arc, next.inbound_course);
                 }
                 self.trans[t] = Some(Transition::DmeArc(d));
             }
@@ -1300,7 +1319,7 @@ impl Geometry {
                     _ => HoldEntry::new(),
                 };
                 if let Some(h) = self.legs[n].as_mut().and_then(|l| l.hold.as_mut()) {
-                    e.recompute(is_active, true, prev.outbound_course, h);
+                    e.recompute(is_active, true, prev.end_course, h);
                 }
                 self.trans[t] = Some(Transition::HoldEntry(e));
             }
@@ -1640,7 +1659,7 @@ impl Geometry {
             Guidable::Transition(t) => {
                 let (p, n) = self.ends[t];
                 let prev_dtg = self.leg_distance_to_go(p, ppos).unwrap_or(f64::INFINITY);
-                let prev_outbound = self.outbound_course(p).unwrap_or(0.);
+                let prev_outbound = self.end_course(p).unwrap_or(0.);
                 let next_inbound = self.inbound_course(n).unwrap_or(0.);
                 match self.trans[t].as_mut() {
                     Some(Transition::PathCapture(pc)) => pc_abeam(pc, prev_dtg),
@@ -2005,6 +2024,26 @@ mod tests {
         g.recompute(2, past, 287., 380., 380.);
         let after = g.guidance_parameters(2, past, 287., 380., 380.).unwrap();
         assert!(after.cross_track_error.abs() < 1., "before {before:?} after {after:?}");
+    }
+
+    /// VEGUC to CAASK on the way to Denver: 408 nm, then a 56 degree turn.
+    #[test]
+    fn the_drawn_line_stays_on_a_long_leg_that_ends_in_a_turn() {
+        let veguc = c(36.814475, -96.012431);
+        let caask = c(40.634922, -103.229333);
+        let els = vec![
+            PlanElement::Leg(LegInput::initial_fix("VEGUC", veguc)),
+            PlanElement::Leg(LegInput::track_to_fix("CAASK", veguc, caask)),
+            PlanElement::Leg(LegInput::track_to_fix("FOAMM", caask, place_bearing_distance(caask, 245.8, 12.))),
+        ];
+        let mut g = Geometry::new(&els);
+        // On the route, 48 nm before CAASK.
+        let ppos = place_bearing_distance(caask, bearing_to(caask, veguc), 48.);
+        g.recompute(1, ppos, 302., 485., 434.);
+        assert!(g.guidance_parameters(1, ppos, 302., 434., 485.).unwrap().cross_track_error.abs() < 0.01);
+        let line = g.efis_path_vectors(1, false).into_iter().find(|v| matches!(v, PathVector::Line { .. }) && v.length() > 300.).unwrap();
+        let off = fix_to_fix_guidance(ppos, 302., line.start(), line.end()).cross_track_error;
+        assert!(off.abs() < 0.02, "the line passes {off:.2} nm beside the aircraft");
     }
 
     #[test]
