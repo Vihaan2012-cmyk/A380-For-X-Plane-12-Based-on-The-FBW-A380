@@ -1658,15 +1658,53 @@ fn weather_symbol() -> Option<usize> {
     *SYMBOL.get_or_init(|| Xplm::xplm_symbol("XPLMGetWeatherAtLocation").map(|p| p as usize))
 }
 
-/// `XPLMGetWeatherAtLocation`: X-Plane's weather at a point (main thread
-/// only; see the module comment above). `None` if this X-Plane has no
-/// weather API (pre-12 SDKs) or the call is unavailable outside X-Plane.
-pub fn weather_at_location(lat: f64, lon: f64, alt_m: f64) -> Option<WeatherSample> {
+fn weather_raw(lat: f64, lon: f64, alt_m: f64) -> Option<(WeatherInfoRaw, bool)> {
     let f = weather_symbol()?;
     let f = unsafe { std::mem::transmute::<usize, GetWeatherAtLocationFn>(f) };
     let mut raw: WeatherInfoRaw = unsafe { std::mem::zeroed() };
     raw.struct_size = std::mem::size_of::<WeatherInfoRaw>() as c_int;
     let detailed = unsafe { f(lat, lon, alt_m, &mut raw) } != 0;
+    Some((raw, detailed))
+}
+
+/// What an airport's weather report gives, out of X-Plane's own weather.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SurfaceWeather {
+    /// Degrees true.
+    pub wind_direction: f64,
+    pub wind_speed_kt: f64,
+    pub temperature_c: f64,
+    pub qnh_hpa: f64,
+    /// Backed by the airport's own report.
+    pub detailed: bool,
+}
+
+/// X-Plane's weather over an airport, at the height wind is reported for
+/// (main thread, flight loop only). X-Plane has it only for the region around
+/// the aircraft: the caller decides how far to trust it.
+pub fn surface_weather(lat: f64, lon: f64, elevation_m: f64) -> Option<SurfaceWeather> {
+    let (raw, detailed) = weather_raw(lat, lon, elevation_m + 10.)?;
+    surface_of(&raw, detailed)
+}
+
+/// `None` for a sample X-Plane did not fill in.
+fn surface_of(raw: &WeatherInfoRaw, detailed: bool) -> Option<SurfaceWeather> {
+    let w = SurfaceWeather {
+        wind_direction: f64::from(raw.wind_dir_alt).rem_euclid(360.),
+        wind_speed_kt: f64::from(raw.wind_spd_alt) * 3600. / 1852.,
+        temperature_c: f64::from(raw.temperature_alt),
+        qnh_hpa: f64::from(raw.pressure_sl) / 100.,
+        detailed,
+    };
+    let sane = w.wind_direction.is_finite() && (0. ..200.).contains(&w.wind_speed_kt) && (-90. ..70.).contains(&w.temperature_c) && (850. ..1100.).contains(&w.qnh_hpa);
+    sane.then_some(w)
+}
+
+/// `XPLMGetWeatherAtLocation`: X-Plane's weather at a point (main thread
+/// only; see the module comment above). `None` if this X-Plane has no
+/// weather API (pre-12 SDKs) or the call is unavailable outside X-Plane.
+pub fn weather_at_location(lat: f64, lon: f64, alt_m: f64) -> Option<WeatherSample> {
+    let (raw, detailed) = weather_raw(lat, lon, alt_m)?;
     Some(WeatherSample {
         temperature_alt_c: raw.temperature_alt.is_finite().then_some(raw.temperature_alt),
         precip_rate_alt: raw.precip_rate_alt,

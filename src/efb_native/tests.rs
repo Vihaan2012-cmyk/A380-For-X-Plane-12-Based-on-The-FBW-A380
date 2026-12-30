@@ -571,7 +571,7 @@ fn a_takeoff_shift_shortens_the_runway() {
 fn landing_performance_goes_from_the_mfd_and_back() {
     let mut efb = efb_with_fms("perf-mfd-ldg");
     efb.activate("pc:mfd:ldg");
-    assert!(page(&mut efb).contains("From the MFD: KJFK 04R. Not in the MFD yet: LW, CG, wind, OAT, QNH"));
+    assert!(page(&mut efb).contains("From the MFD: KJFK 04R. Not in the MFD yet: LW, CG"));
     for set in ["lw=380", "wdir=20", "wspd=15", "oat=4", "qnh=1009", "conf=3"] {
         efb.activate(&format!("pc:ldg:{set}"));
     }
@@ -586,6 +586,144 @@ fn landing_performance_goes_from_the_mfd_and_back() {
     efb.activate("pc:mfd:ldg");
     let g = |k: &str| efb.perf.ldg.get(k).cloned().unwrap_or_default();
     assert_eq!((g("icao"), g("rwy"), g("wdir"), g("wspd"), g("oat"), g("qnh"), g("conf")), ("KJFK".into(), "04R".into(), "20".into(), "15".into(), "4".into(), "1009".into(), "3".into()));
+}
+
+/// One flight loop of the host's weather, with X-Plane's answer for every airport.
+fn weather_tick(efb: &mut Efb<FileBackend>, now: f64, weather: Option<(f64, f64, f64, f64)>) -> usize {
+    let due = efb.perf_weather_due(now);
+    for (kind, ap) in &due {
+        efb.perf_weather_in(kind, &ap.icao, weather.map(|(d, s, t, q)| super::engine::PerfWeather::simulated(&ap.icao, d, s, t, q)));
+    }
+    due.len()
+}
+
+fn landing_weather(efb: &Efb<FileBackend>) -> [String; 4] {
+    ["wdir", "wspd", "oat", "qnh"].map(|k| efb.perf.ldg.get(k).cloned().unwrap_or("-".into()))
+}
+
+fn mfd_weather(efb: &mut Efb<FileBackend>) -> [Option<f64>; 4] {
+    let pd = efb.backend.fms_snapshot().unwrap().perf[&0].clone();
+    [pd.approach_wind_direction, pd.approach_wind_magnitude, pd.approach_temperature, pd.approach_qnh]
+}
+
+#[test]
+fn default_weather_is_never_sent() {
+    let mut efb = efb_with_fms("perf-no-weather");
+    efb.activate("pc:mfd:ldg");
+    efb.activate("pc:tab:ldg");
+    assert_eq!(weather_tick(&mut efb, 0., None), 1);
+    assert!(page(&mut efb).contains("No weather for KJFK: wind, OAT, QNH at default values"));
+    efb.activate("pc:ldg:lw=380");
+    efb.activate("pc:calc:ldg");
+    efb.activate("pc:send:ldg");
+    assert!(page(&mut efb).contains("Left out, not known: wind, OAT, QNH"));
+    assert_eq!(mfd_weather(&mut efb), [None; 4]);
+    assert!(efb.backend.fms_snapshot().unwrap().perf[&0].pilot_vapp.is_some());
+
+    // One value typed: that one goes.
+    efb.activate("pc:ldg:qnh=1021");
+    efb.activate("pc:calc:ldg");
+    efb.activate("pc:send:ldg");
+    assert!(page(&mut efb).contains("QNH. Check its PERF page. Left out, not known: wind, OAT"));
+    assert_eq!(mfd_weather(&mut efb), [None, None, None, Some(1021.)]);
+}
+
+#[test]
+fn the_destinations_weather_fills_in_and_goes_to_the_mfd() {
+    let mut efb = efb_with_fms("perf-weather");
+    efb.activate("pc:tab:ldg");
+    assert_eq!(weather_tick(&mut efb, 0., None), 0, "no airport yet");
+    efb.activate("pc:mfd:ldg");
+    assert_eq!(weather_tick(&mut efb, 0., Some((30., 8.2, 5.6, 1028.4))), 1);
+    let magnetic = efb.perf.ldg["wdir"].clone();
+    assert!(["42", "43"].contains(&magnetic.as_str()), "{magnetic}");
+    assert_eq!(landing_weather(&efb), [magnetic.as_str(), "8", "6", "1028"]);
+    assert!(page(&mut efb).contains("Weather from X-Plane at KJFK"));
+    efb.activate("pc:ldg:lw=380");
+    efb.activate("pc:calc:ldg");
+    efb.activate("pc:send:ldg");
+    assert!(page(&mut efb).contains("CONF FULL, wind, OAT, QNH. Check"));
+    assert_eq!(mfd_weather(&mut efb), [magnetic.parse().ok(), Some(8.), Some(6.), Some(1028.)]);
+
+    // A shown result keeps its weather until the next CALCULATE.
+    assert_eq!(weather_tick(&mut efb, 30_000., None), 0);
+    assert_eq!(weather_tick(&mut efb, 61_000., Some((30., 12., 7., 1026.))), 1);
+    assert!(efb.perf.calc_ldg);
+    assert_eq!(landing_weather(&efb)[1..], ["8", "6", "1028"]);
+    // What this page sent is not taken for the pilot's own.
+    efb.activate("pc:mfd:ldg");
+    efb.activate("pc:calc:ldg");
+    assert_eq!(landing_weather(&efb)[1..], ["12", "7", "1026"]);
+
+    // The pilot's own is.
+    efb.backend.fms_send(vec![fms_host::HostCommand::Perf(fms_data::Command::Enter { plan: 0, entry: fms_data::Entry::ApproachQnh(Some(1001.)) })]);
+    efb.activate("pc:mfd:ldg");
+    weather_tick(&mut efb, 130_000., Some((30., 14., 9., 1025.)));
+    assert_eq!(landing_weather(&efb)[1..], ["14", "9", "1001"]);
+
+    // The air at altitude does not replace it.
+    efb.perf_vars = [("A32NX_AIRFRAME_GW".to_string(), 390_000.), ("AMBIENT TEMPERATURE".into(), -50.), ("AMBIENT WIND VELOCITY".into(), 90.)].into();
+    efb.activate("pc:aircraft:ldg");
+    assert_eq!((efb.perf.ldg["lw"].as_str(), efb.perf.ldg["oat"].as_str(), efb.perf.ldg["wspd"].as_str()), ("390", "9", "14"));
+
+    // Another airport drops all but typed values.
+    efb.activate("pc:ldg:icao=EGLL");
+    assert_eq!(landing_weather(&efb), ["-", "-", "-", "-"]);
+}
+
+#[test]
+fn typed_weather_stays_until_it_is_emptied() {
+    let mut efb = efb_with_fms("perf-typed");
+    efb.activate("pc:tab:ldg");
+    efb.activate("pc:mfd:ldg");
+    let type_in = |efb: &mut Efb<FileBackend>, key: &str, text: &str| {
+        efb.activate(&format!("focus:pc:ldg:{key}"));
+        for _ in 0..6 {
+            efb.key(8, vk::BACK, vk::DOWN_FLAG);
+        }
+        text.chars().for_each(|c| efb.activate(&format!("kb:char:{}", c as u32)));
+        efb.key(27, vk::ESCAPE, vk::DOWN_FLAG);
+    };
+    type_in(&mut efb, "wspd", "20");
+    type_in(&mut efb, "oat", "-3");
+    weather_tick(&mut efb, 0., Some((30., 8., 6., 1028.)));
+    assert_eq!(landing_weather(&efb), ["-", "20", "-3", "1028"], "a typed wind is not given another direction");
+    efb.activate("focus:pc:ldg:qnh");
+    efb.key(27, vk::ESCAPE, vk::DOWN_FLAG);
+    weather_tick(&mut efb, 61_000., Some((30., 8., 6., 1027.)));
+    assert_eq!(landing_weather(&efb)[3], "1027", "looking at a field is not typing in it");
+    type_in(&mut efb, "oat", "");
+    assert_eq!(landing_weather(&efb)[2], "6");
+    efb.activate("pc:ldg:icao=EGLL");
+    assert_eq!(landing_weather(&efb), ["-", "20", "-", "-"]);
+}
+
+#[test]
+fn a_metar_or_a_calm_wind_fills_in_too() {
+    use super::engine::PerfWeather;
+    let mut efb = efb_with_fms("perf-metar-auto");
+    efb.activate("pc:mfd:ldg");
+    efb.perf_weather_due(0.);
+    efb.perf_weather_in("ldg", "KJFK", PerfWeather::reported("KJFK", "KJFK 271451Z VRB03KT 10SM 06/M02 A3037"));
+    assert_eq!(landing_weather(&efb), ["", "3", "6", "1028"]);
+    efb.perf_weather_in("ldg", "KJFK", Some(PerfWeather::simulated("KJFK", 210., 0.3, -0.4, 1028.)));
+    assert_eq!(landing_weather(&efb), ["", "0", "0", "1028"]);
+    assert!(PerfWeather::reported("KJFK", "").is_none());
+}
+
+/// SEND TO MFD replaces the FMS's VAPP: both must read the speed tables alike.
+#[test]
+fn the_landing_speeds_are_the_fmss() {
+    for tonnes in [280., 300., 328.8, 350., 391.] {
+        let mut efb = efb_with_fms("perf-vapp");
+        efb.activate("pc:mfd:ldg");
+        efb.activate(&format!("pc:ldg:lw={tonnes}"));
+        efb.activate("pc:ldg:cg=35.6");
+        efb.activate("pc:calc:ldg");
+        let (_, r) = efb_pages::perf::landing_result(&efb.perf_view()).unwrap();
+        let fms = fms_host::fms_perf::speeds::SpeedsLookupTables::approach_vls(5, 35.6, tonnes * 1000.);
+        assert!((r.vls - fms).abs() <= 0.51 && (r.vapp - fms - 5.).abs() <= 0.51, "{tonnes}: {} {} {fms}", r.vls, r.vapp);
+    }
 }
 
 #[test]

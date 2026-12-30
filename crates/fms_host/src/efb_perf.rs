@@ -60,10 +60,10 @@ pub struct TakeoffResult {
 pub struct LandingResult {
     pub airport: String,
     pub runway: String,
-    pub wind_direction: f64,
-    pub wind_speed_kt: f64,
-    pub temperature_c: f64,
-    pub qnh_hpa: f64,
+    /// Direction and speed. Weather that is not known is `None` and leaves the FMS's own alone.
+    pub wind: Option<(f64, f64)>,
+    pub temperature_c: Option<f64>,
+    pub qnh_hpa: Option<f64>,
     pub conf3: bool,
     pub vapp: f64,
 }
@@ -186,15 +186,19 @@ pub fn send_landing(s: &Snapshot, r: &LandingResult) -> Result<Vec<HostCommand>,
     let plan = active(s)?;
     same_runway("landing", &r.airport, &r.runway, plan.destination_airport.as_ref(), plan.destination_runway.as_ref())?;
     let inhg = s.perf.get(&ACTIVE).and_then(|p| p.approach_qnh).is_some_and(qnh_is_inhg);
-    let qnh = if inhg { (r.qnh_hpa / HPA_PER_INHG * 100.).round() / 100. } else { r.qnh_hpa.round() };
-    let entries = vec![
-        ("wind direction", Entry::ApproachWindDirection(Some(r.wind_direction.round().rem_euclid(360.)))),
-        ("wind speed", Entry::ApproachWindMagnitude(Some(r.wind_speed_kt.round()))),
-        ("OAT", Entry::ApproachTemperature(Some(r.temperature_c.round()))),
-        ("QNH", Entry::ApproachQnh(Some(qnh))),
-        ("flaps", Entry::ApproachFlapsThree(r.conf3)),
-        ("VAPP", Entry::Vapp(Some(r.vapp))),
-    ];
+    let mut entries = Vec::new();
+    if let Some((direction, speed)) = r.wind {
+        entries.push(("wind direction", Entry::ApproachWindDirection(Some(direction.round().rem_euclid(360.)))));
+        entries.push(("wind speed", Entry::ApproachWindMagnitude(Some(speed.round()))));
+    }
+    if let Some(t) = r.temperature_c {
+        entries.push(("OAT", Entry::ApproachTemperature(Some(t.round()))));
+    }
+    if let Some(q) = r.qnh_hpa {
+        entries.push(("QNH", Entry::ApproachQnh(Some(if inhg { (q / HPA_PER_INHG * 100.).round() / 100. } else { q.round() }))));
+    }
+    entries.push(("flaps", Entry::ApproachFlapsThree(r.conf3)));
+    entries.push(("VAPP", Entry::Vapp(Some(r.vapp))));
     commands(s, plan, entries)
 }
 
@@ -256,7 +260,7 @@ mod tests {
     }
 
     fn landing() -> LandingResult {
-        LandingResult { airport: "KJFK".into(), runway: "04R".into(), wind_direction: 360., wind_speed_kt: 12., temperature_c: -4., qnh_hpa: 1013.2, conf3: true, vapp: 141. }
+        LandingResult { airport: "KJFK".into(), runway: "04R".into(), wind: Some((360., 12.)), temperature_c: Some(-4.), qnh_hpa: Some(1013.2), conf3: true, vapp: 141. }
     }
 
     #[test]
@@ -300,13 +304,24 @@ mod tests {
     }
 
     #[test]
+    fn unknown_weather_is_left_alone() {
+        let mut f = Fms::new();
+        f.enter(Entry::ApproachQnh(Some(1021.)));
+        let r = LandingResult { wind: None, temperature_c: None, qnh_hpa: None, ..landing() };
+        send_landing(&f.snapshot(), &r).unwrap().into_iter().for_each(|c| f.send(c));
+        let pd = f.pd();
+        assert_eq!((pd.approach_wind_direction, pd.approach_wind_magnitude, pd.approach_temperature, pd.approach_qnh), (None, None, None, Some(1021.)));
+        assert_eq!(pd.pilot_vapp, Some(141.));
+    }
+
+    #[test]
     fn an_inhg_qnh_comes_back_as_entered() {
         let mut f = Fms::new();
         for hundredths in 2800..=3100 {
             let q = f64::from(hundredths) / 100.;
             f.enter(Entry::ApproachQnh(Some(q)));
             let hpa = landing_inputs(&f.snapshot()).unwrap().qnh_hpa.unwrap();
-            send_landing(&f.snapshot(), &LandingResult { qnh_hpa: hpa, ..landing() }).unwrap().into_iter().for_each(|c| f.send(c));
+            send_landing(&f.snapshot(), &LandingResult { qnh_hpa: Some(hpa), ..landing() }).unwrap().into_iter().for_each(|c| f.send(c));
             assert_eq!(f.pd().approach_qnh, Some(q));
         }
     }
@@ -317,7 +332,7 @@ mod tests {
         let e = send_takeoff(&f.snapshot(), &TakeoffResult { runway: "27R".into(), ..takeoff() }).unwrap_err();
         assert!(e.contains("EGLL 09L") && e.contains("EGLL 27R"), "{e}");
         assert!(send_landing(&f.snapshot(), &LandingResult { airport: "KEWR".into(), ..landing() }).is_err());
-        assert_eq!(send_landing(&f.snapshot(), &LandingResult { qnh_hpa: 10130., ..landing() }).unwrap_err(), "Not sent: QNH is outside the MFD's limits");
+        assert_eq!(send_landing(&f.snapshot(), &LandingResult { qnh_hpa: Some(10130.), ..landing() }).unwrap_err(), "Not sent: QNH is outside the MFD's limits");
         let mut flying = f.snapshot();
         flying.phase = FlightPhase::Takeoff as u8;
         assert!(send_takeoff(&flying, &takeoff()).is_err());

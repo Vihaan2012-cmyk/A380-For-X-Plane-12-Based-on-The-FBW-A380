@@ -16,7 +16,7 @@ pub mod vnav;
 
 pub use command::{Envelope, HostCommand, NavaidEntry};
 pub use core::{CruisePrediction, FmsCore, NavaidsView, PerfLive, PlanFileResult, PseudoWaypointPrediction, Snapshot, TableSpeed, TunedView, WaypointPrediction};
-pub use fms_perf::FlightPhase;
+pub use fms_perf::{self, FlightPhase};
 pub use host::FmsHost;
 pub use inputs::Inputs;
 pub use outputs::{Outputs, Reply};

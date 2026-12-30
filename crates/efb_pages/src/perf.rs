@@ -183,12 +183,16 @@ fn atmos(elev: f64, qnh: f64, oat: f64) -> Atm {
 }
 
 fn vls(conf: &str, tons: f64, cg: f64) -> f64 {
+    vls_in_table(conf, tons.max(350.0), cg) * if tons >= 350.0 { 1.0 } else { (tons / 350.0).sqrt() }
+}
+
+/// The VLS table as the FMS reads it, down to its lightest weights, where VMCL holds it up.
+fn vls_in_table(conf: &str, tons: f64, cg: f64) -> f64 {
     let t = vls_table(conf);
     let at = |row: &[f64; 8]| {
-        let x = tons.min(600.0).max(350.0);
+        let x = tons.min(600.0).max(250.0);
         let i = (((x - 250.0) / 50.0).floor() as usize).min(6);
-        let v = row[i] + (row[i + 1] - row[i]) * ((x - 250.0) / 50.0 - i as f64);
-        if tons >= 350.0 { v } else { v * (tons / 350.0).sqrt() }
+        row[i] + (row[i + 1] - row[i]) * ((x - 250.0) / 50.0 - i as f64)
     };
     let k = ((cg - 29.0) / 14.0).min(1.0).max(0.0);
     at(&t[0]) * (1.0 - k) + at(&t[1]) * k
@@ -520,7 +524,8 @@ pub struct LdgOut {
 pub fn landing(p: &LdgParams) -> LdgOut {
     let atm = &p.atm;
     let m = p.lw * 1000.0;
-    let vls_v = vls(&p.conf, p.lw, p.cg).max(123.0) + if p.ice { 5.0 } else { 0.0 };
+    // SEND TO MFD puts this VAPP in place of the FMS's own, so both read the same table.
+    let vls_v = vls_in_table(&p.conf, p.lw, p.cg).max(123.0) + if p.ice { 5.0 } else { 0.0 };
     let wind_add = (p.hw / 3.0).max(5.0).min(15.0);
     let vapp = round(vls_v + wind_add);
     let hw_f = if p.hw >= 0.0 { p.hw * 0.5 } else { p.hw * 1.5 };
@@ -569,6 +574,9 @@ pub struct PerfView {
     pub calc_to: bool,
     pub calc_ldg: bool,
     pub settings: BTreeMap<String, String>,
+    /// Where the weather is from, or what of it is missing.
+    pub weather_to: String,
+    pub weather_ldg: String,
     /// How the page shows weights; the inputs above hold tonnes.
     pub unit: crate::WeightUnit,
 }
@@ -861,6 +869,7 @@ fn takeoff_view(v: &PerfView) -> Node {
             field(v, "to", "oat", "OAT", text(""), "\u{b0}C"),
             field(v, "to", "qnh", "QNH", text(""), "hPa"),
         ]))
+        .children((!v.weather_to.is_empty()).then(|| label("pc-note", &v.weather_to)))
         .child(label("pc-h", "AIRCRAFT"))
         .child(grid(vec![weight_field(v, "to", "tow", "TOW"), field(v, "to", "cg", "CG", text(""), "% MAC")]))
         .child(field(v, "to", "conf", "Config", seg(&["AUTO", "1+F", "2", "3"]), ""))
@@ -933,6 +942,7 @@ fn landing_view(v: &PerfView) -> Node {
             field(v, "ldg", "oat", "OAT", text(""), "\u{b0}C"),
             field(v, "ldg", "qnh", "QNH", text(""), "hPa"),
         ]))
+        .children((!v.weather_ldg.is_empty()).then(|| label("pc-note", &v.weather_ldg)))
         .child(label("pc-h", "AIRCRAFT"))
         .child(grid(vec![weight_field(v, "ldg", "lw", "Landing weight"), field(v, "ldg", "cg", "CG", text(""), "% MAC")]))
         .child(field(v, "ldg", "conf", "Config", seg(&["3", "FULL"]), ""))

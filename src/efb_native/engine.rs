@@ -72,6 +72,49 @@ use super::text::{self, Key, Outcome, TextEdit};
 /// Everything the EFB reads from or does to the rest of the plugin. The
 /// plugin implements it with the functions its HTTP routes call
 /// (`host::PluginBackend`); tests use an in-memory one.
+/// An airport on the Performance page that wants its weather.
+pub struct PerfAirport {
+    pub icao: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub elevation_ft: f64,
+}
+
+/// The page's weather inputs an airport's weather fills in; the wind direction is true.
+#[derive(Clone, Debug)]
+pub struct PerfWeather {
+    source: String,
+    fields: Vec<(&'static str, String)>,
+}
+
+impl PerfWeather {
+    pub fn simulated(icao: &str, wind_direction: f64, wind_speed_kt: f64, temperature_c: f64, qnh_hpa: f64) -> Self {
+        let speed = wind_speed_kt.round();
+        let direction = if speed > 0.0 { format!("{}", wind_direction.round()) } else { String::new() };
+        let fields = vec![("wdir", direction), ("wspd", whole(speed)), ("oat", whole(temperature_c)), ("qnh", whole(qnh_hpa))];
+        PerfWeather { source: format!("Weather from X-Plane at {icao}"), fields }
+    }
+
+    pub fn reported(icao: &str, metar: &str) -> Option<Self> {
+        let fields = metar_fields(metar);
+        (!fields.is_empty()).then(|| PerfWeather { source: format!("Weather from X-Plane's METAR for {icao}"), fields })
+    }
+}
+
+/// Where a weather input on the Performance page came from. One without an entry is a default.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PerfSource {
+    /// Typed: nothing but the pilot replaces it.
+    Typed,
+    /// A FROM button: stays until another airport is picked.
+    Picked,
+    /// Filled in by itself, and kept up to date.
+    Auto,
+}
+
+const PERF_WEATHER: [(&str, &str); 4] = [("wdir", "wind"), ("wspd", "wind"), ("oat", "OAT"), ("qnh", "QNH")];
+const PERF_WEATHER_EVERY_MS: f64 = 60_000.0;
+
 pub trait Backend {
     fn load_settings(&mut self) -> Map<String, Value>;
     fn save_settings(&mut self, values: &Map<String, Value>) -> Result<(), String>;
@@ -294,6 +337,12 @@ pub struct Efb<B: Backend> {
     /// FROM METAR: the side (`to`/`ldg`), the airport and the METAR url being fetched.
     metar_pending: Option<(String, String, String)>,
     pub perf_vars: HashMap<String, f64>,
+    /// `ldg:oat` and so on.
+    perf_sources: HashMap<String, PerfSource>,
+    /// What SEND TO MFD sent of the weather that filled itself in.
+    perf_sent: HashMap<String, f64>,
+    /// The last weather asked for per side: the airport, when, and what came.
+    perf_weather: HashMap<&'static str, (String, f64, Option<PerfWeather>)>,
     /// The Throttle page: the draft calibration and the levers as the plugin last read them.
     thr: Option<efb_pages::misc::ThrottleModel>,
     thr_at: f64,
@@ -420,6 +469,9 @@ impl<B: Backend> Efb<B> {
             fp_pending: None,
             metar_pending: None,
             perf_vars: HashMap::new(),
+            perf_sources: HashMap::new(),
+            perf_sent: HashMap::new(),
+            perf_weather: HashMap::new(),
             thr: None,
             thr_at: f64::NEG_INFINITY,
             cargo: Default::default(),
@@ -1358,7 +1410,11 @@ impl<B: Backend> Efb<B> {
             Field::Perf(k) => {
                 let t = t.trim().to_uppercase();
                 let weight = k.split_once(':').is_some_and(|(_, key)| efb_pages::perf::is_weight(key));
-                self.perf_set(&k, if weight { self.weight_unit().metric_field(&t) } else { t });
+                // Leaving a field as it was is not typing in it.
+                if t != self.field_value(&Field::Perf(k.clone())) {
+                    self.perf_set(&k, if weight { self.weight_unit().metric_field(&t) } else { t });
+                    self.perf_typed(&k);
+                }
             }
             Field::Efb(k) => {
                 if let Ok(v) = t.trim().parse::<f64>() {
@@ -1845,6 +1901,8 @@ impl<B: Backend> Efb<B> {
         }
         if tab == "performance" && self.perf.to.get("icao").is_none_or(|i| i.is_empty()) && self.ofp.is_some() {
             self.perf_from_ofp();
+            // Not asked for: today's weather replaces it when there is some.
+            self.perf_sources.values_mut().filter(|s| **s == PerfSource::Picked).for_each(|s| *s = PerfSource::Auto);
         }
     }
 
@@ -1880,8 +1938,10 @@ impl<B: Backend> Efb<B> {
             self.perf.tab = t.to_string();
         } else if let Some(k) = arg.strip_prefix("calc:") {
             if k == "to" {
+                self.perf_weather_apply("to");
                 self.perf.calc_to = true;
             } else {
+                self.perf_weather_apply("ldg");
                 self.perf.calc_ldg = true;
             }
         } else if arg == "ofp" {
@@ -1946,6 +2006,10 @@ impl<B: Backend> Efb<B> {
         }
         if let Some(cg) = get("A32NX_AIRFRAME_GW_CG_PERCENT_MAC").filter(|c| *c > 0.0) {
             self.perf_set(&format!("{kind}:cg"), format!("{}", (cg * 10.0).round() / 10.0));
+        }
+        // The air around the aircraft is not the weather at the destination.
+        if kind == "ldg" && self.perf_weather.get("ldg").is_some_and(|(_, _, w)| w.is_some()) {
+            return;
         }
         if let Some(t) = get("AMBIENT TEMPERATURE") {
             self.perf_set(&format!("{kind}:oat"), format!("{}", t.round()));
@@ -2019,22 +2083,33 @@ impl<B: Backend> Efb<B> {
             self.perf_set("to:ai", text.to_string());
             got.push("anti-ice".into());
         }
-        Ok(format!("From the MFD: {}. Check the weather", got.join(", ")))
+        Ok(format!("From the MFD: {}", got.join(", ")))
     }
 
     fn perf_landing_from_mfd(&mut self) -> Result<String, String> {
         let i = efb_perf::landing_inputs(&self.fms()?)?;
         let mut got = vec![self.perf_mfd_runway("ldg", &i.airport, i.runway.as_deref(), None)];
         let mut missing = Vec::new();
-        let weather = [("wdir", i.wind_direction, "wind"), ("wspd", i.wind_speed_kt, "wind"), ("oat", i.temperature_c, "OAT"), ("qnh", i.qnh_hpa, "QNH")];
-        for (key, value, name) in [("lw", i.weight_kg.map(|kg| kg / 1000.0), "LW"), ("cg", i.cg_percent, "CG")].into_iter().chain(weather) {
+        for (key, value, name) in [("lw", i.weight_kg.map(|kg| kg / 1000.0), "LW"), ("cg", i.cg_percent, "CG")] {
             let list = if value.is_some() { &mut got } else { &mut missing };
-            if list.last().map(String::as_str) != Some(name) {
-                list.push(name.into());
-            }
+            list.push(name.into());
             if let Some(v) = value {
                 self.perf_set(&format!("ldg:{key}"), tenth(v));
             }
+        }
+        // Weather this page filled in and sent earlier is not the pilot's: the page has it newer.
+        // (An inHg entry comes back within a hundredth, under half a hectopascal.)
+        let new = |k: &str, v: Option<f64>| v.filter(|v| self.perf_sent.get(k).is_none_or(|s| (s - v).abs() >= 0.5));
+        let mut weather = [("wdir", new("wdir", i.wind_direction)), ("wspd", new("wspd", i.wind_speed_kt)), ("oat", new("oat", i.temperature_c)), ("qnh", new("qnh", i.qnh_hpa))];
+        if weather[0].1.is_some() || weather[1].1.is_some() {
+            (weather[0].1, weather[1].1) = (i.wind_direction, i.wind_speed_kt);
+        }
+        for ((key, value), (_, name)) in weather.into_iter().zip(PERF_WEATHER) {
+            let Some(v) = value else { continue };
+            if got.last().map(String::as_str) != Some(name) {
+                got.push(name.into());
+            }
+            self.perf_set(&format!("ldg:{key}"), tenth(v));
         }
         self.perf_set("ldg:conf", if i.conf3 { "3" } else { "FULL" }.into());
         let missing = if missing.is_empty() { String::new() } else { format!(". Not in the MFD yet: {}", missing.join(", ")) };
@@ -2079,21 +2154,33 @@ impl<B: Backend> Efb<B> {
         let v = self.perf_view();
         let (p, r) = efb_pages::perf::landing_result(&v)?;
         let get = |k: &str| v.ldg.get(k).map(String::as_str).unwrap_or_default();
-        let number = |k: &str, d: f64| efb_pages::perf::pc_num(get(k), d);
+        // Only what was filled in: a default is not the weather.
+        let known = |k: &str| self.perf.ldg.get(k).map(|t| efb_pages::perf::pc_num(t, f64::NAN)).filter(|v| v.is_finite());
         let Some(heading) = p.rw.as_ref().and_then(|r| r["heading"].as_f64()) else { return Err("Not sent: pick the runway first".into()) };
         let result = efb_perf::LandingResult {
             airport: get("icao").to_string(),
             runway: get("rwy").to_string(),
             // The calculation takes a wind without a direction along the runway.
-            wind_direction: if get("wdir").is_empty() { heading } else { number("wdir", 0.0) },
-            wind_speed_kt: number("wspd", 0.0),
-            temperature_c: number("oat", 15.0),
-            qnh_hpa: number("qnh", 1013.0),
+            wind: known("wspd").map(|speed| (known("wdir").unwrap_or(heading), speed)),
+            temperature_c: known("oat"),
+            qnh_hpa: known("qnh"),
             conf3: p.conf == "3",
             vapp: r.vapp,
         };
         let commands = efb_perf::send_landing(&self.fms()?, &result)?;
-        Ok(self.perf_send(commands, format!("VAPP {}, CONF {}, wind, OAT and QNH", r.vapp, p.conf)))
+        let values = [("wdir", result.wind.map(|w| w.0.round().rem_euclid(360.0))), ("wspd", result.wind.map(|w| w.1)), ("oat", result.temperature_c), ("qnh", result.qnh_hpa)];
+        for (key, value) in values {
+            match value.filter(|_| self.perf_sources.get(&format!("ldg:{key}")) == Some(&PerfSource::Auto)) {
+                Some(v) => self.perf_sent.insert(key.into(), v),
+                None => self.perf_sent.remove(key),
+            };
+        }
+        let (mut sent, mut left) = (vec![format!("VAPP {}, CONF {}", r.vapp, p.conf)], Vec::new());
+        for (name, has) in [("wind", result.wind.is_some()), ("OAT", result.temperature_c.is_some()), ("QNH", result.qnh_hpa.is_some())] {
+            if has { sent.push(name.into()) } else { left.push(name) }
+        }
+        let done = self.perf_send(commands, sent.join(", "));
+        Ok(if left.is_empty() { done } else { format!("{done}. Left out, not known: {}", left.join(", ")) })
     }
 
     fn perf_send(&mut self, commands: Vec<fms_host::HostCommand>, what: String) -> String {
@@ -2116,7 +2203,97 @@ impl<B: Backend> Efb<B> {
         efb_pages::perf::operator_defaults(&mut to, &mut ldg, &mut applied, &v.settings, &self.table.defaults);
         v.to = to;
         v.ldg = ldg;
+        v.weather_to = self.perf_weather_note("to");
+        v.weather_ldg = self.perf_weather_note("ldg");
         v
+    }
+
+    fn perf_side(&self, kind: &str) -> (&std::collections::BTreeMap<String, String>, Option<&Value>) {
+        if kind == "to" { (&self.perf.to, self.perf.airport_to.as_ref()) } else { (&self.perf.ldg, self.perf.airport_ldg.as_ref()) }
+    }
+
+    /// The airports whose weather is missing or a minute old. The host answers with [`Self::perf_weather_in`].
+    pub fn perf_weather_due(&mut self, now_ms: f64) -> Vec<(&'static str, PerfAirport)> {
+        let mut out = Vec::new();
+        for kind in ["to", "ldg"] {
+            let (side, airport) = self.perf_side(kind);
+            let icao = side.get("icao").cloned().unwrap_or_default();
+            let Some((lat, lon)) = airport.and_then(|a| a["lat"].as_f64().zip(a["lon"].as_f64())) else { continue };
+            let elevation_ft = airport.and_then(|a| a["elevation_ft"].as_f64()).unwrap_or(0.0);
+            if self.perf_weather.get(kind).is_some_and(|(i, at, _)| *i == icao && now_ms - at < PERF_WEATHER_EVERY_MS) {
+                continue;
+            }
+            // Until the answer, what came before for this airport stands.
+            let before = self.perf_weather.remove(kind).filter(|(i, ..)| *i == icao).and_then(|(.., w)| w);
+            self.perf_weather.insert(kind, (icao.clone(), now_ms, before));
+            out.push((kind, PerfAirport { icao, lat, lon, elevation_ft }));
+        }
+        out
+    }
+
+    /// The weather for an airport, or `None` when X-Plane has none there. A shown result keeps
+    /// the weather it was calculated with; the next CALCULATE takes this one.
+    pub fn perf_weather_in(&mut self, kind: &'static str, icao: &str, weather: Option<PerfWeather>) {
+        let Some(entry) = self.perf_weather.get_mut(kind).filter(|(i, ..)| i == icao) else { return };
+        if weather.is_some() {
+            entry.2 = weather;
+        }
+        if !(if kind == "to" { self.perf.calc_to } else { self.perf.calc_ldg }) {
+            self.perf_weather_apply(kind);
+        }
+        self.dirty = true;
+    }
+
+    /// Fills in the weather inputs nobody chose a value for.
+    fn perf_weather_apply(&mut self, kind: &'static str) {
+        let icao = self.perf_side(kind).0.get("icao").cloned().unwrap_or_default();
+        let Some(weather) = self.perf_weather.get(kind).filter(|(i, ..)| *i == icao).and_then(|(.., w)| w.clone()) else { return };
+        let chosen = |k: &str| matches!(self.perf_sources.get(&format!("{kind}:{k}")), Some(PerfSource::Typed | PerfSource::Picked));
+        let wind_chosen = chosen("wdir") || chosen("wspd");
+        let free: Vec<_> = weather.fields.into_iter().filter(|(k, _)| if name_of(k) == "wind" { !wind_chosen } else { !chosen(k) }).collect();
+        for (k, v) in free {
+            let v = match v.parse::<f64>() {
+                Ok(dir) if k == "wdir" => self.perf_magnetic(kind, dir),
+                _ => v,
+            };
+            let key = format!("{kind}:{k}");
+            if self.perf_side(kind).0.get(k) != Some(&v) {
+                self.perf_set(&key, v);
+            }
+            self.perf_sources.insert(key, PerfSource::Auto);
+        }
+    }
+
+    /// An input the pilot typed. An emptied weather field is handed back to the automatic weather.
+    fn perf_typed(&mut self, k: &str) {
+        let Some((kind, key)) = k.split_once(':').filter(|(_, key)| !name_of(key).is_empty()) else { return };
+        let kind = if kind == "to" { "to" } else { "ldg" };
+        if self.perf_side(kind).0.get(key).is_some_and(|v| !v.is_empty()) {
+            self.perf_sources.insert(k.into(), PerfSource::Typed);
+        } else {
+            self.perf_forget(kind, key);
+            self.perf_weather_apply(kind);
+        }
+    }
+
+    fn perf_forget(&mut self, kind: &str, key: &str) {
+        self.perf_sources.remove(&format!("{kind}:{key}"));
+        if kind == "to" { &mut self.perf.to } else { &mut self.perf.ldg }.remove(key);
+    }
+
+    /// Under the page's weather: where it is from, or which of it is still a default.
+    fn perf_weather_note(&self, kind: &str) -> String {
+        let (side, airport) = self.perf_side(kind);
+        let icao = side.get("icao").map(String::as_str).unwrap_or_default();
+        if icao.is_empty() || airport.is_none_or(|a| a.get("error").is_some()) {
+            return String::new();
+        }
+        let missing: Vec<&str> = PERF_WEATHER.iter().filter(|(k, _)| *k != "wdir" && side.get(*k).is_none_or(|v| v.is_empty())).map(|(_, name)| *name).collect();
+        if !missing.is_empty() {
+            return format!("No weather for {icao}: {} at default values, not sent to the MFD", missing.join(", "));
+        }
+        let auto = PERF_WEATHER.iter().any(|(k, _)| self.perf_sources.get(&format!("{kind}:{k}")) == Some(&PerfSource::Auto));
+        self.perf_weather.get(kind).filter(|(i, ..)| auto && i == icao).and_then(|(.., w)| w.as_ref()).map(|w| w.source.clone()).unwrap_or_default()
     }
 
     /// `pcFromMetar`: asks VATSIM for the airport's METAR; [`Self::perf_metar_loaded`] fills it in.
@@ -3064,7 +3241,18 @@ impl<B: Backend> Efb<B> {
     /// One Performance input (`to:oat`); a change drops that side's last result.
     fn perf_set(&mut self, k: &str, v: String) {
         let Some((kind, key)) = k.split_once(':') else { return };
+        if !name_of(key).is_empty() {
+            self.perf_sources.insert(k.to_string(), PerfSource::Picked);
+        }
         if key == "icao" {
+            // Another airport's weather goes with it; typed values stay.
+            if self.perf_side(kind).0.get("icao").is_some_and(|old| *old != v) {
+                for (key, _) in PERF_WEATHER {
+                    if self.perf_sources.get(&format!("{kind}:{key}")) != Some(&PerfSource::Typed) {
+                        self.perf_forget(kind, key);
+                    }
+                }
+            }
             let ap = self.backend.navdb().map(|db| perf_airport(&*db, &v)).unwrap_or_else(|| json!({ "error": "Navigation data still loading" }));
             let side = if kind == "to" { &mut self.perf.to } else { &mut self.perf.ldg };
             let ids: Vec<String> = ap["runways"].as_array().map(|r| r.iter().filter_map(|x| x["id"].as_str().map(str::to_string)).collect()).unwrap_or_default();
@@ -4132,6 +4320,16 @@ fn fo_response(value: &str) -> String {
     }
 }
 
+/// What a weather input is called in messages; empty for the other inputs.
+fn name_of(key: &str) -> &'static str {
+    PERF_WEATHER.iter().find(|(k, _)| *k == key).map_or("", |(_, name)| name)
+}
+
+/// Rounded, without a minus on zero.
+fn whole(v: f64) -> String {
+    format!("{}", v.round() as i64)
+}
+
 fn tenth(v: f64) -> String {
     format!("{}", (v * 10.0).round() / 10.0)
 }
@@ -4148,7 +4346,7 @@ pub(super) fn perf_airport(db: &dyn fms::navdb::NavDatabase, icao: &str) -> Valu
             json!({ "id": id, "heading": r.magnetic_bearing, "tora_m": r.length, "toda_m": r.length, "asda_m": r.length, "lda_m": r.length })
         })
         .collect();
-    json!({ "elevation_ft": ap.location.alt.unwrap_or(0.0), "mag_var": mag_var, "runways": runways })
+    json!({ "elevation_ft": ap.location.alt.unwrap_or(0.0), "lat": ap.location.lat, "lon": ap.location.long, "mag_var": mag_var, "runways": runways })
 }
 
 fn visit(n: &mut Node, f: &mut dyn FnMut(&mut Node)) {
