@@ -2177,4 +2177,141 @@ mod tests {
         failures.dedup();
         assert!(failures.is_empty(), "{failures:#?}");
     }
+
+    /// The route from AROKE to the ILS 04L at Newark, as the navigation data codes it: EMBAY "J" 2,800 ft, HOWYA "H" 2,000 ft.
+    fn newark_core(db: &MemoryNavDb, inputs: &Inputs) -> FmsCore {
+        use fms::plan::{Element, SegmentKind};
+        let threshold = (40.681658, -74.175458);
+        let final_fix = |nm: f64| (threshold.0 - nm / 60. * 26f64.to_radians().cos(), threshold.1 - nm / 60. * 26f64.to_radians().sin() / 40.6f64.to_radians().cos());
+        let mut core = FmsCore::new();
+        core.tick(db, 50., inputs);
+        let plan = core.fms.plans[0].as_mut().expect("active plan");
+        for (ident, at, leg_type, altitude) in [
+            ("AROKE", (40.472378, -73.902115), LegType::IF, None),
+            ("CAGAG", (40.311634, -74.159729), LegType::TF, None),
+            ("BOUCK", (40.335262, -74.404350), LegType::TF, None),
+            ("EMBAY", final_fix(11.), LegType::TF, Some(("J", 2800.))),
+            ("HOWYA", final_fix(5.9), LegType::TF, Some(("H", 2000.))),
+            ("RW04L", threshold, LegType::TF, None),
+        ] {
+            let mut leg = star_leg(ident, at.0, at.1, leg_type, altitude, None);
+            if altitude.is_some() {
+                leg.definition.altitude2 = Some(2000.);
+            }
+            if ident == "HOWYA" {
+                leg.definition.approach_waypoint_descriptor = Some(5);
+            }
+            if ident == "RW04L" {
+                leg.definition.approach_waypoint_descriptor = Some(8);
+                leg.definition.vertical_angle = Some(-3.1);
+            }
+            plan.seg_mut(SegmentKind::Enroute).legs.push(Element::Leg(Box::new(leg)));
+        }
+        plan.active_leg_index = 1;
+        plan.increment_version();
+        let perf = core.fms.perf.ensure(0);
+        perf.cruise_flight_level = Some(35.);
+        perf.cost_index = Some(48.);
+        perf.zero_fuel_weight = Some(362.);
+        perf.zero_fuel_weight_center_of_gravity = Some(35.);
+        core
+    }
+
+    /// Flies the route at 3,500 ft and 260 kt with an aircraft that does exactly what the FMS asks. 2,000 ft is selected and
+    /// DES engaged `push_nm` from the runway; it levels at the constraint the autopilot is given and resumes when that goes.
+    /// Returns each second's distance to the runway and altitude.
+    fn fly_newark(push_nm: f64) -> Vec<(f64, f64)> {
+        let db = MemoryNavDb::default();
+        let mut inputs = Inputs {
+            lat: 40.4723,
+            lon: -73.9022,
+            on_ground: false,
+            indicated_altitude_ft: 3500.,
+            plane_altitude_ft: 3500.,
+            pressure_altitude_ft: Some(3500.),
+            n2: [90.; 4],
+            fcu_selected_altitude_ft: 3500.,
+            fcu_speed: -1.,
+            fcu_speed_managed: true,
+            lateral_mode: 20,
+            vertical_mode: 10,
+            fqms_gross_weight_kg: Some(396_000.),
+            fqms_fuel_on_board_kg: Some(34_000.),
+            fqms_cg_percent: Some(35.),
+            cas_kt: Some(250.),
+            true_airspeed_kt: 260.,
+            ground_speed_kt: 260.,
+            ..Inputs::default()
+        };
+        let mut core = newark_core(&db, &inputs);
+        let points: Vec<Coord> = core.fms.active().unwrap().all_legs().iter().filter_map(|e| e.leg()?.definition.waypoint.as_ref()).map(|w| Coord::new(w.location.lat, w.location.long)).collect();
+        let length = |i: usize| fms_lnav::geo::distance_to(points[i], points[i + 1]);
+        enter(&mut core, FlightPhase::Cruise);
+        let (mut leg, mut along, mut altitude, mut levelled_at) = (0, 1., 3500.0_f64, None);
+        let mut flown = Vec::new();
+        loop {
+            along += inputs.ground_speed_kt / 3600.;
+            if along > length(leg) {
+                along -= length(leg);
+                leg += 1;
+                if leg == points.len() - 1 {
+                    return flown;
+                }
+                let plan = core.fms.plans[0].as_mut().unwrap();
+                plan.active_leg_index = leg as i64 + 1;
+                plan.increment_version();
+            }
+            let to_go = length(leg) - along + (leg + 1..points.len() - 1).map(length).sum::<f64>();
+            if to_go < push_nm && inputs.vertical_mode == 10 {
+                inputs.fcu_selected_altitude_ft = 2000.;
+                inputs.vertical_mode = 23;
+                core.tick(&db, 50., &inputs);
+                enter(&mut core, FlightPhase::Descent);
+            }
+            let asked = |name: &str| written(&core, name).unwrap_or(0.);
+            let constraint = asked("A32NX_FG_ALTITUDE_CONSTRAINT");
+            if inputs.vertical_mode == 20 && levelled_at != Some(constraint) {
+                inputs.vertical_mode = 23;
+            }
+            let speed = asked("A32NX_FG_TARGET_VERTICAL_SPEED");
+            let mut vs = match asked("A32NX_FG_REQUESTED_VERTICAL_MODE") as i32 {
+                _ if inputs.vertical_mode != 23 => 0.,
+                1 => -1400.,
+                2 | 3 => speed + 5. * (asked("A32NX_FG_TARGET_ALTITUDE") - altitude),
+                4 => inputs.ground_speed_kt * 101.27 * speed.to_radians().tan(),
+                _ => speed,
+            };
+            let floor = constraint.max(inputs.fcu_selected_altitude_ft);
+            if inputs.vertical_mode == 23 && altitude + vs / 60. <= floor {
+                (altitude, vs, levelled_at, inputs.vertical_mode) = (floor, 0., Some(constraint), 20);
+            }
+            altitude += vs / 60.;
+            let (a, b) = (points[leg], points[leg + 1]);
+            let f = along / length(leg);
+            inputs.lat = a.lat + f * (b.lat - a.lat);
+            inputs.lon = a.long + f * (b.long - a.long);
+            inputs.true_track = fms_lnav::geo::bearing_to(a, b);
+            inputs.true_heading = inputs.true_track;
+            inputs.indicated_altitude_ft = altitude;
+            inputs.plane_altitude_ft = altitude;
+            inputs.pressure_altitude_ft = Some(altitude);
+            inputs.inertial_vertical_speed = Some(vs);
+            inputs.barometric_vertical_speed = Some(vs);
+            core.tick(&db, 1000., &inputs);
+            flown.push((to_go, altitude));
+        }
+    }
+
+    /// Pushed before, at and past the top of descent, 16.9 nm out: never below EMBAY's 2,800 ft before EMBAY, and 2,000 ft
+    /// shortly before HOWYA.
+    #[test]
+    fn a_managed_descent_keeps_an_ils_fix_limit_and_reaches_the_next_one_on_time() {
+        for push_nm in [38., 23., 16.8, 14.] {
+            let flown = fly_newark(push_nm);
+            let lowest = flown.iter().filter(|(to_go, _)| *to_go > 11.1).map(|f| f.1).fold(f64::INFINITY, f64::min);
+            assert!((2750. ..2900.).contains(&lowest), "pushed {push_nm} nm out: {lowest:.0} ft before EMBAY");
+            let level = flown.iter().find(|(_, altitude)| *altitude < 2010.).expect("reaches 2,000 ft").0;
+            assert!((6. ..9.).contains(&level), "pushed {push_nm} nm out: 2,000 ft at {level:.1} nm, HOWYA is at 5.9");
+        }
+    }
 }

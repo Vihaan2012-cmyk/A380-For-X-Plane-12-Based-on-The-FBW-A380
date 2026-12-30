@@ -265,6 +265,28 @@ fn the_autothrust_still_holds_and_captures_a_speed() {
     assert!(gusts.ias_kt.0 > 134. && gusts.ias_kt.1 < 158., "{gusts:?}");
 }
 
+/// DES to a constraint above the selected altitude: ALT CST with DES armed, and DES again by itself once past the fix.
+#[test]
+fn a_managed_descent_levels_at_a_constraint_and_resumes_after_it() {
+    let mut f = Level::holding(250., 250., CLEAN);
+    for (name, value) in [("A32NX_FMGC_FLIGHT_PHASE", 4.), ("A32NX_FM_VERTICAL_PROFILE_AVAIL", 1.), ("A32NX_FM_LATERAL_FLIGHTPLAN_AVAIL", 1.), ("A32NX_FM1_NAV_CAPTURE_CONDITION", 1.), ("A32NX_FG_ALTITUDE_CONSTRAINT", 1_700.), ("A32NX_FG_REQUESTED_VERTICAL_MODE", 5.), ("A32NX_FG_TARGET_VERTICAL_SPEED", -500.)] {
+        f.rig.vars.set(name, value);
+    }
+    f.step(&[Event::FcuHdgPush, Event::FcuAltSet(1_000.)]);
+    f.run(3., false);
+    assert_eq!(f.rig.vars.value("A32NX_FMA_LATERAL_MODE"), 20., "NAV");
+    f.step(&[Event::FcuAltPush]);
+    f.run(2., false);
+    assert_eq!(f.rig.vars.value("A32NX_FMA_VERTICAL_MODE"), 23., "DES");
+    f.run(120., false);
+    assert_eq!(f.rig.vars.value("A32NX_FMA_VERTICAL_MODE"), 20., "ALT CST");
+    assert!((f.alt_m / 0.3048 - 1_700.).abs() < 60., "{:.0} ft", f.alt_m / 0.3048);
+    f.rig.vars.set("A32NX_FG_ALTITUDE_CONSTRAINT", 0.);
+    f.run(20., false);
+    assert_eq!(f.rig.vars.value("A32NX_FMA_VERTICAL_MODE"), 23., "DES again");
+    assert!(f.alt_m / 0.3048 < 1_640., "{:.0} ft", f.alt_m / 0.3048);
+}
+
 #[test]
 fn the_autothrust_is_steady_clean() {
     for ias_kt in [250., 320.] {

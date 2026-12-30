@@ -83,6 +83,18 @@ pub fn constraint_json(c: &fms::plan::AltitudeConstraint) -> Value {
     v
 }
 
+/// The lowest altitude the autopilot may descend to before this fix. FlyByWire reads `@`, `+` and `B` only here, so an
+/// approach fix coded with its glideslope intercept (`I`, `J`) or descent angle (`V`, `X`) set no limit, although the
+/// descent path respects it. `G` and `H` are not FMS constraints (`Leg::has_database_altitude_constraint`).
+fn descent_floor(c: &fms::plan::AltitudeConstraint) -> Option<f64> {
+    match c.descriptor.as_str() {
+        "@" | "+" | "I" | "J" | "V" | "X" => Some(c.altitude1),
+        "B" => Some(c.altitude2.unwrap_or(c.altitude1)),
+        "C" => c.altitude2,
+        _ => None,
+    }
+}
+
 /// One leg's `VerticalWaypointPrediction` (the parts the host publishes).
 #[derive(Clone, Debug)]
 pub struct LegPrediction {
@@ -527,10 +539,8 @@ impl VnavHost {
                 if leg.constraint_type == 1 && matches!(ac.descriptor.as_str(), "@" | "-" | "B") {
                     clb = clb.min(ac.altitude1.round());
                 } else if leg.constraint_type == 2 {
-                    match ac.descriptor.as_str() {
-                        "@" | "+" => des = des.max(ac.altitude1.round()),
-                        "B" => des = des.max(ac.altitude2.unwrap_or(ac.altitude1).round()),
-                        _ => {}
+                    if let Some(floor) = descent_floor(&ac) {
+                        des = des.max(floor.round());
                     }
                 }
             }
