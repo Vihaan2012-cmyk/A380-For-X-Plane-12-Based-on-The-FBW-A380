@@ -26,6 +26,8 @@ pub struct InitModel {
     pub to: Option<String>,
     pub altn: Option<String>,
     pub cpny_rte: Option<String>,
+    /// RTE SEL: X-Plane's saved flight plans, once the button has asked for them.
+    pub plan_files: Vec<String>,
     pub altn_rte: Option<String>,
     pub crz_fl: Option<f64>,
     pub crz_temp: Option<f64>,
@@ -64,6 +66,7 @@ impl Default for InitModel {
             to: None,
             altn: None,
             cpny_rte: None,
+            plan_files: Vec::new(),
             altn_rte: None,
             crz_fl: None,
             crz_temp: None,
@@ -113,6 +116,12 @@ pub fn cpny_fpln_button_disabled(m: &InitModel) -> bool {
             && (m.engines_were_started
                 || m.has_active_fp_with_city_pair
                 || m.cpny_fpln_requested_for_plan.map(|p| p >= FP_FIRST_SECONDARY).unwrap_or(false)))
+}
+
+/// RTE SEL offers X-Plane's `.fms` files. They go where a company flight plan does,
+/// so it is pressable when that request is and nothing received waits for INSERT*.
+pub fn rte_sel_disabled(m: &InitModel) -> bool {
+    m.loaded_fp_index != FP_ACTIVE || m.cpny_fpln_avail || cpny_fpln_button_disabled(m)
 }
 
 pub fn cpny_wind_button(m: &InitModel) -> Node {
@@ -226,7 +235,17 @@ pub fn init_page(m: &InitModel) -> Node {
                 .align("center")
                 .node(),
         )
-        .child(button("RTE SEL").disabled(true).style("margin-right: 10px; width: 200px;").node());
+        .child(
+            button("RTE SEL")
+                .disabled(rte_sel_disabled(m))
+                .style("margin-right: 10px; width: 200px;")
+                .menu(
+                    if rte_sel_disabled(m) { vec![] } else { m.plan_files.iter().map(|f| (f.clone(), false)).collect() },
+                    &format!("{}_MFD_rtesel", side),
+                )
+                .show_arrow(false)
+                .node(),
+        );
 
     let line4 = div_c("mfd-fms-init-line altn-rte", "")
         .child(div_c("mfd-label init-input-field", "").text("ALTN RTE"))

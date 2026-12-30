@@ -94,6 +94,8 @@ pub enum RouteChunk {
     LatLong { lat: f64, long: f64 },
     Procedure { ident: String },
     SidEnrouteTransition { ident: String, hint: Coordinates },
+    /// A point the database does not have: a discontinuity.
+    Missing,
 }
 
 fn hint(f: &NavlogFix) -> Coordinates {
@@ -141,7 +143,7 @@ pub fn route_chunks(ofp: &Ofp) -> Vec<RouteChunk> {
     out
 }
 
-fn pick_fix(fixes: &[Fix], hint: &Coordinates) -> Fix {
+pub(crate) fn pick_fix(fixes: &[Fix], hint: &Coordinates) -> Fix {
     let mut best = 0;
     let mut min = f64::MAX;
     for (i, f) in fixes.iter().enumerate() {
@@ -154,7 +156,7 @@ fn pick_fix(fixes: &[Fix], hint: &Coordinates) -> Fix {
     fixes[best].clone()
 }
 
-fn pick_airway(airways: &[Airway], hint: &Coordinates) -> Airway {
+pub(crate) fn pick_airway(airways: &[Airway], hint: &Coordinates) -> Airway {
     let mut best = 0;
     let mut min = f64::MAX;
     for (i, a) in airways.iter().enumerate() {
@@ -184,11 +186,27 @@ pub fn uplink_flight_plan_from_simbrief(fms: &mut Fms, db: &dyn NavDatabase, ofp
         plan.flight_number = ofp.callsign.clone();
     }
 
+    insert_route(fms, db, route_chunks(ofp), log)?;
+    let events = fms.sync_perf();
+    fms.perf_events.extend(events);
+    Ok(())
+}
+
+/// Appends the chunks to the enroute segment of the uplink plan.
+pub(crate) fn insert_route(fms: &mut Fms, db: &dyn NavDatabase, chunks: Vec<RouteChunk>, log: &mut Vec<String>) -> FmsResult<()> {
+    let up = PlanRef::Uplink;
     let mut insert_head = fms.plan(up).map(|p| p.insert_head_at_end_of_enroute()).unwrap_or(-1);
 
-    for chunk in route_chunks(ofp) {
+    for chunk in chunks {
         match chunk {
             RouteChunk::Procedure { .. } => {}
+            RouteChunk::Missing => {
+                let is_leg = fms.plan(up).and_then(|p| p.element_at(insert_head as usize)).is_some_and(|e| !e.is_disco());
+                if is_leg {
+                    fms.execute(db, Command::InsertDiscontinuityAfter { index: insert_head as usize, plan: up })?;
+                    insert_head += 1;
+                }
+            }
             RouteChunk::SidEnrouteTransition { ident, hint } | RouteChunk::Waypoint { ident, hint } => {
                 if insert_head == -1 {
                     insert_head = fms.plan(up).map(|p| p.insert_head_at_end_of_enroute()).unwrap_or(-1);
@@ -290,8 +308,6 @@ pub fn uplink_flight_plan_from_simbrief(fms: &mut Fms, db: &dyn NavDatabase, ofp
             }
         }
     }
-    let events = fms.sync_perf();
-    fms.perf_events.extend(events);
     Ok(())
 }
 

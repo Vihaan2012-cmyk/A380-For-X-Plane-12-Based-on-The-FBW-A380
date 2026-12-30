@@ -53,6 +53,19 @@ pub struct Snapshot {
     /// The computed speeds, levels and weights the PERF pages show.
     #[serde(default)]
     pub perf_live: PerfLive,
+    /// How the last `.fms` file went. Not restored after a crash.
+    #[serde(default)]
+    pub plan_file: Option<PlanFileResult>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PlanFileResult {
+    /// The `HostCommand::UplinkPlanFile` this answers.
+    pub id: u64,
+    /// Why the plan could not be loaded at all.
+    pub error: Option<String>,
+    /// What the navigation database did not have (`SID CPT3G`, `WAYPOINT ABCDE`).
+    pub skipped: Vec<String>,
 }
 
 /// What the MFD PERF pages show that the crew did not type: the computed
@@ -200,6 +213,7 @@ pub struct FmsCore {
     check_speed_mode: bool,
     zfw_init_displayed: u32,
     zfw_init_settable: bool,
+    plan_file: Option<PlanFileResult>,
 }
 
 impl Default for FmsCore {
@@ -284,6 +298,7 @@ impl FmsCore {
             check_speed_mode: false,
             zfw_init_displayed: 0,
             zfw_init_settable: false,
+            plan_file: None,
         }
     }
 
@@ -337,6 +352,7 @@ impl FmsCore {
             pseudo_waypoints,
             navaids: self.navaids_view(),
             perf_live: self.perf_live.clone(),
+            plan_file: self.plan_file.clone(),
         }
     }
 
@@ -507,6 +523,15 @@ impl FmsCore {
                 let r = fms::uplink::uplink_flight_plan_from_simbrief(&mut self.fms, db, &ofp, &mut log).map_err(|e| e.to_string());
                 self.sink.out.messages.extend(log);
                 r
+            }
+            HostCommand::UplinkPlanFile(text) => {
+                let r = fms::xplane_plan::XplanePlan::parse(&text)
+                    .and_then(|p| fms::xplane_plan::uplink_xplane_plan(&mut self.fms, db, &p).map_err(|e| e.to_string()));
+                if r.is_err() {
+                    self.fms.delete(PlanRef::Uplink);
+                }
+                self.plan_file = Some(PlanFileResult { id, error: r.as_ref().err().cloned(), skipped: r.as_ref().ok().cloned().unwrap_or_default() });
+                r.map(|_| ())
             }
             HostCommand::WindUplinkRequest { plan } => match self.wind_plan(plan) {
                 Some(p) => {

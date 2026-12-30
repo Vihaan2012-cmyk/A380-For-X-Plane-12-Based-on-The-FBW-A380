@@ -14,6 +14,8 @@ pub struct Sources<'a> {
     pub predictions: &'a BTreeMap<usize, fms_host::WaypointPrediction>,
     pub vars: &'a dyn Fn(&str) -> f64,
     pub messages: &'a [String],
+    /// The flight plans RTE SEL offers.
+    pub plan_files: &'a [String],
     pub navaids: &'a fms_host::NavaidsView,
     /// Active plan pseudo waypoints (T/C, T/D, DECEL...).
     pub pseudo_waypoints: &'a [fms_host::PseudoWaypointPrediction],
@@ -25,7 +27,11 @@ pub const NO_VARS: &dyn Fn(&str) -> f64 = &|_| 0.;
 
 impl<'a> Sources<'a> {
     pub fn from_snapshot(s: &'a Snapshot, vars: &'a dyn Fn(&str) -> f64, messages: &'a [String]) -> Sources<'a> {
-        Sources { plans: &s.plans, perf: &s.perf, phase: s.phase, predictions: &s.predictions, vars, messages, navaids: &s.navaids, pseudo_waypoints: &s.pseudo_waypoints, perf_live: &s.perf_live }
+        Sources { plans: &s.plans, perf: &s.perf, phase: s.phase, predictions: &s.predictions, vars, messages, plan_files: &[], navaids: &s.navaids, pseudo_waypoints: &s.pseudo_waypoints, perf_live: &s.perf_live }
+    }
+
+    pub fn with_plan_files(self, plan_files: &'a [String]) -> Sources<'a> {
+        Sources { plan_files, ..self }
     }
 
     pub fn var(&self, name: &str) -> f64 {

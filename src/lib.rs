@@ -90,6 +90,8 @@ mod native_fms_shadow;
 #[cfg(feature = "native-displays")]
 mod mfd_native_host;
 #[cfg(feature = "native-displays")]
+mod plan_files;
+#[cfg(feature = "native-displays")]
 mod oit_native_host;
 #[cfg(feature = "js")]
 mod efb_native;

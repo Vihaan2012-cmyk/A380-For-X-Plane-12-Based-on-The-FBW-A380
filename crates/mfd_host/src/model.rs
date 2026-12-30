@@ -453,6 +453,7 @@ pub fn init(ui: &UiState, src: &Sources) -> InitModel {
         to: ident(plan.and_then(|p| p.destination_airport.as_ref())).or_else(|| ui.pending_to.clone()),
         altn: ident(plan.and_then(|p| p.alternate.as_deref()).and_then(|a| a.destination_airport.as_ref())),
         cpny_rte: None,
+        plan_files: src.plan_files.to_vec(),
         altn_rte: None,
         crz_fl: pd.and_then(|d| d.cruise_flight_level),
         crz_temp: pd.and_then(|d| d.cruise_temperature()),

@@ -18,6 +18,7 @@ struct Host {
     published: std::sync::Arc<Mutex<String>>,
     snapshot: Option<Snapshot>,
     pending: Vec<Out>,
+    plan_files: crate::plan_files::PlanFiles,
     mismatches: u64,
 }
 
@@ -183,6 +184,14 @@ fn cpny_poll(fms: &mut FmsHost) -> Vec<(String, f64)> {
     }
 }
 
+/// A plan picked with RTE SEL waits for INSERT* where a company flight plan does.
+fn plan_file_state(state: f64) -> Vec<(String, f64)> {
+    if let Ok(mut c) = CPNY.lock() {
+        *c = (state > 0.).then_some(Cpny { plan: 0, download: None });
+    }
+    vec![(mfd_host::model::CPNY_FPLN_STATE.into(), state), (mfd_host::model::CPNY_FPLN_PLAN.into(), 0.)]
+}
+
 fn cpny_clear(fms: &mut FmsHost) -> Vec<(String, f64)> {
     if let Ok(mut c) = CPNY.lock() {
         *c = None;
@@ -214,7 +223,7 @@ fn with<R>(f: impl FnOnce(&mut Host) -> R) -> Option<R> {
                 .or_else(|| offline().then(|| std::env::var_os("FBW_HTML_UI").map(std::path::PathBuf::from)).flatten());
             let published = std::sync::Arc::new(Mutex::new(String::new()));
             let doc = html_ui.and_then(|d| doc_worker(d, published.clone()));
-            Host { mfd: Mfd::default(), doc, published, snapshot: None, pending: Vec::new(), mismatches: 0 }
+            Host { mfd: Mfd::default(), doc, published, snapshot: None, pending: Vec::new(), plan_files: Default::default(), mismatches: 0 }
         });
         if let Some(b) = BOXES.lock().ok().and_then(|mut b| b.take()) {
             h.mfd.boxes = b;
@@ -284,7 +293,7 @@ pub fn tick(get: &dyn Fn(&str) -> f64, fms: Option<&mut FmsHost>, messages: &[St
         let mut writes = Vec::new();
         for act in std::mem::take(&mut *OFFLINE_ACTS.lock().unwrap_or_else(|e| e.into_inner())) {
             let snap = h.snapshot.clone().unwrap_or_else(|| Snapshot { plans: vec![None; 6], ..Default::default() });
-            let src = Sources::from_snapshot(&snap, get, &[]);
+            let src = Sources::from_snapshot(&snap, get, h.plan_files.messages()).with_plan_files(h.plan_files.names());
             let out = h.mfd.act(&src, &act);
             h.pending.extend(out);
         }
@@ -300,7 +309,22 @@ pub fn tick(get: &dyn Fn(&str) -> f64, fms: Option<&mut FmsHost>, messages: &[St
                     Out::Var(n, v) => writes.push((n, v)),
                     Out::CpnyFplnRequest(plan) => writes.extend(cpny_request(plan)),
                     Out::CpnyFplnInsert(_) => writes.extend(cpny_insert(fms)),
-                    Out::CpnyFplnClear => writes.extend(cpny_clear(fms)),
+                    Out::CpnyFplnClear => {
+                        h.plan_files.clear_messages();
+                        writes.extend(cpny_clear(fms));
+                    }
+                    Out::PlanFileList => {
+                        h.mfd.capt.cleared_messages.clear();
+                        h.mfd.fo.cleared_messages.clear();
+                        h.plan_files.list();
+                    }
+                    Out::PlanFileLoad(i) => {
+                        if let Some(text) = h.plan_files.read(i) {
+                            let id = fms.send(fms_host::HostCommand::UplinkPlanFile(text));
+                            h.plan_files.sent(id);
+                            writes.extend(plan_file_state(1.));
+                        }
+                    }
                     Out::CpnyWindRequest(plan) => cpny_wind_request(fms, plan),
                     Out::KeyEvent(k, v) => crate::key_events::push(&k, &[v]),
                 }
@@ -322,6 +346,10 @@ pub fn tick(get: &dyn Fn(&str) -> f64, fms: Option<&mut FmsHost>, messages: &[St
             return writes;
         }
         LAST_BUILD.with(|t| t.set(Some(std::time::Instant::now())));
+        if let Some(loaded) = h.plan_files.poll(h.snapshot.as_ref().and_then(|s| s.plan_file.as_ref())) {
+            writes.extend(plan_file_state(if loaded { 2. } else { 0. }));
+        }
+        let messages: Vec<String> = h.plan_files.messages().iter().chain(messages).cloned().collect();
         let empty;
         let snap = match &h.snapshot {
             Some(s) => s,
@@ -330,7 +358,7 @@ pub fn tick(get: &dyn Fn(&str) -> f64, fms: Option<&mut FmsHost>, messages: &[St
                 &empty
             }
         };
-        let src = Sources::from_snapshot(snap, get, messages);
+        let src = Sources::from_snapshot(snap, get, &messages).with_plan_files(h.plan_files.names());
         let mut tree = h.mfd.build(&src).clone();
         if let Some(act) = HOVER.lock().unwrap_or_else(|e| e.into_inner()).0.clone() {
             mark_hover(&mut tree, &act);
@@ -380,7 +408,7 @@ pub fn pointer(x: f64, y: f64, get: &dyn Fn(&str) -> f64) -> bool {
     }
     with(|h| {
         let snap = h.snapshot.clone().unwrap_or_else(|| Snapshot { plans: vec![None; 6], ..Default::default() });
-        let src = Sources::from_snapshot(&snap, get, &[]);
+        let src = Sources::from_snapshot(&snap, get, h.plan_files.messages()).with_plan_files(h.plan_files.names());
         let out = h.mfd.pointer(&src, x, y);
         if out.is_empty() {
             let under: Vec<String> = h
@@ -456,7 +484,7 @@ pub fn key(ch: u32, vkey: u32, db: Option<&dyn NavDatabase>, get: &dyn Fn(&str) 
             },
         };
         let snap = h.snapshot.clone().unwrap_or_else(|| Snapshot { plans: vec![None; 6], ..Default::default() });
-        let src = Sources::from_snapshot(&snap, get, &[]);
+        let src = Sources::from_snapshot(&snap, get, h.plan_files.messages()).with_plan_files(h.plan_files.names());
         let (used, out) = h.mfd.key(&src, db, k);
         h.pending.extend(out);
         crate::display::set_mfd_text_focus(h.mfd.keyboard());
@@ -497,7 +525,7 @@ pub fn kccu_events(events: &[String], db: Option<&dyn NavDatabase>, get: &dyn Fn
     }
     with(|h| {
         let snap = h.snapshot.clone().unwrap_or_else(|| Snapshot { plans: vec![None; 6], ..Default::default() });
-        let src = Sources::from_snapshot(&snap, get, &[]);
+        let src = Sources::from_snapshot(&snap, get, h.plan_files.messages()).with_plan_files(h.plan_files.names());
         for (fo, key) in keys {
             let (_, out) = match kccu_text_key(key) {
                 Some(k) => h.mfd.kccu_key(fo, &src, db, k),

@@ -17,6 +17,10 @@ pub enum Out {
     CpnyFplnRequest(usize),
     CpnyFplnInsert(usize),
     CpnyFplnClear,
+    /// RTE SEL was opened: list X-Plane's flight plans.
+    PlanFileList,
+    /// One of the listed flight plans was picked.
+    PlanFileLoad(usize),
     /// CPNY WIND REQUEST for a plan.
     CpnyWindRequest(usize),
     /// A `K:` event and its value.
@@ -123,6 +127,9 @@ pub fn click(ui: &mut UiState, src: &Sources, act: &str) -> Vec<Out> {
             }
             if opening && key.ends_with("_MFD_f-pln-arr-appr-btn") {
                 ui.menu_scroll = appr_menu_scroll(ui, src);
+            }
+            if opening && key.ends_with("_MFD_rtesel") {
+                out.push(Out::PlanFileList);
             }
         }
         "item" => out.extend(item(ui, src, key)),
@@ -276,6 +283,10 @@ fn item(ui: &mut UiState, src: &Sources, id: &str) -> Vec<Out> {
         "fplnreq" => {
             ui.close_popups();
             return vec![if i == 0 { Out::CpnyFplnInsert(idx) } else { Out::CpnyFplnClear }];
+        }
+        "rtesel" => {
+            ui.close_popups();
+            return vec![Out::PlanFileLoad(i)];
         }
         "sysSelectorDropdown" => {
             ui.close_popups();
@@ -568,6 +579,13 @@ fn button(ui: &mut UiState, src: &Sources, label: &str) -> Vec<Out> {
         };
     }
     match label {
+        // The menu has no items until the host has listed the files; it opens when it does.
+        "RTE SEL" if ui.page() == Page::Init => {
+            if !mfd_pages_b::init::rte_sel_disabled(&model::init(ui, src)) {
+                ui.open = Some(format!("{}_MFD_rtesel", ui.side()));
+                return vec![Out::PlanFileList];
+            }
+        }
         // POSITION/MONITOR, FBW `PositionMonitorPage`: the sensor block and the frozen snapshot.
         "DISPLAY POS SENSORS" | "HIDE POS SENSORS" => ui.pos_sensors = !ui.pos_sensors,
         // POSITION/IRS, FBW `MfdFmsPositionIrs`: the selected unit's data block, or none again.

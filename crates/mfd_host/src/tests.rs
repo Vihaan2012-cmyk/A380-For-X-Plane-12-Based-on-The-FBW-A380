@@ -216,6 +216,37 @@ fn cpny_fpln_request_then_insert() {
 }
 
 #[test]
+fn rte_sel_lists_the_plan_files_and_picks_one() {
+    let mut s = snapshot();
+    s.plans[0] = None;
+    let state = std::cell::Cell::new(0.);
+    let vars = |n: &str| if n == model::CPNY_FPLN_STATE { state.get() } else { 0. };
+    let files: Vec<String> = ["EGLLKJFK", "OMDBEGLL"].map(String::from).to_vec();
+    let mut m = Mfd::default();
+    m.capt.navigate("fms/active/init");
+    let src = Sources::from_snapshot(&s, &vars, &[]);
+    m.build(&src);
+    assert!(matches!(m.act(&src, "c|btn:RTE SEL")[..], [Out::PlanFileList]));
+    let src = src.with_plan_files(&files);
+    let menu = |m: &Mfd| m.flat.iter().filter(|f| f.act.as_deref().is_some_and(|a| a.contains("rtesel_")) && !f.hidden).count();
+    m.build(&src);
+    assert_eq!(menu(&m), 2, "the list opens once the files are there");
+    assert!(matches!(m.act(&src, "c|item:CAPT_MFD_rtesel_1")[..], [Out::PlanFileLoad(1)]));
+    m.build(&src);
+    assert_eq!(menu(&m), 0);
+    assert!(matches!(m.act(&src, "c|bmenu:CAPT_MFD_rtesel")[..], [Out::PlanFileList]), "opening it again reads the folder again");
+    // A plan already waiting for INSERT*, or an active one, keeps the button off.
+    state.set(2.);
+    m.capt.close_popups();
+    m.build(&src);
+    assert!(m.act(&src, "c|btn:RTE SEL").is_empty());
+    let active = snapshot();
+    let src = Sources::from_snapshot(&active, sources::NO_VARS, &[]).with_plan_files(&files);
+    m.build(&src);
+    assert!(m.act(&src, "c|btn:RTE SEL").is_empty());
+}
+
+#[test]
 fn a_kccu_types_only_into_its_own_sides_focused_field() {
     let empty = Snapshot { plans: vec![None; 6], perf: BTreeMap::new(), phase: 0, ..Default::default() };
     let src = Sources::from_snapshot(&empty, sources::NO_VARS, &[]);
