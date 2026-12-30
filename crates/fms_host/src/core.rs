@@ -112,6 +112,8 @@ pub struct PerfLive {
     pub cruise_prediction: Option<CruisePrediction>,
     /// To the top of climb, while it is ahead.
     pub climb_prediction: Option<CruisePrediction>,
+    /// Nautical miles to the top of descent, whatever steps come first.
+    pub top_of_descent_nm: Option<f64>,
     pub selected_speed: TableSpeed,
     /// ECON climb, and the speed limit while the aircraft is below its altitude.
     pub climb_speed: TableSpeed,
@@ -1602,6 +1604,7 @@ impl FmsCore {
             cg_percent: inputs.fqms_cg_percent,
             dest_efob_kg,
             dest_seconds: dest_pred.map(|p| p.seconds_from_present),
+            top_of_descent_nm: self.vnav.driver.prediction_to(&[fms_vnav::profile::Reason::TopOfDescent]).map(|p| p.distance_from_present_position),
             climb_prediction: self.vnav.driver.prediction_to(&[fms_vnav::profile::Reason::TopOfClimb]).map(|p| CruisePrediction {
                 is_step: false,
                 distance_nm: p.distance_from_present_position,
