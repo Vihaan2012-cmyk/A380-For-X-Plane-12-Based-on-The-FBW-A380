@@ -7,7 +7,7 @@
 
 use crate::geo::Coordinates;
 use crate::navdb::{Fix, NavDatabase, Procedure, Transition};
-use crate::plan::{FlightPlan, FmsError, FmsResult};
+use crate::plan::{FlightPlan, FmsError, FmsResult, SegmentClass};
 use crate::service::{Command, Fms, PlanRef};
 use crate::uplink::{insert_route, pick_airway, pick_fix, RouteChunk};
 
@@ -258,6 +258,23 @@ fn select(fms: &mut Fms, db: &dyn NavDatabase, what: &str, ident: &str, command:
     done
 }
 
+/// Closes the discontinuity between two parts of the plan. The file's route runs on from the SID
+/// and into the STAR, so the gap that selecting a procedure leaves there is not part of it.
+/// A gap after a leg that ends in vectors stays.
+fn join(fms: &mut Fms, db: &dyn NavDatabase, from: SegmentClass, to: SegmentClass) -> FmsResult<()> {
+    let up = PlanRef::Uplink;
+    let gap = fms.plan(up).and_then(|p| {
+        let fix_in = |i: usize, class: SegmentClass| {
+            p.leg_at(i).is_some_and(|l| l.is_xf()) && p.segment_position(i).is_some_and(|(s, _)| p.segments[s].kind.class() == class)
+        };
+        (1..p.leg_count()).find(|&i| p.element_at(i).is_some_and(|e| e.is_disco()) && fix_in(i - 1, from) && fix_in(i + 1, to))
+    });
+    match gap {
+        Some(index) => fms.execute(db, Command::DeleteElementAt { index, insert_discontinuity: false, plan: up }),
+        None => Ok(()),
+    }
+}
+
 /// Puts the plan in the uplink slot, ready for INSERT*. Returns what the navigation database
 /// did not have, one short line each.
 pub fn uplink_xplane_plan(fms: &mut Fms, db: &dyn NavDatabase, file: &XplanePlan) -> FmsResult<Vec<String>> {
@@ -271,6 +288,7 @@ pub fn uplink_xplane_plan(fms: &mut Fms, db: &dyn NavDatabase, file: &XplanePlan
     fms.plan_mut(up)?.performance.cruise_flight_level = file.cruise_flight_level();
 
     let mut skipped = Vec::new();
+    let (mut sid_loaded, mut star_loaded) = (false, false);
     let route = chunks(db, &file.route, &mut skipped);
     insert_route(fms, db, route, &mut Vec::new())?;
 
@@ -284,9 +302,10 @@ pub fn uplink_xplane_plan(fms: &mut Fms, db: &dyn NavDatabase, file: &XplanePlan
     if let Some(sid) = &file.sid {
         let id = plan(fms).and_then(|p| procedure_id(&p.available_departures, sid));
         let set = select(fms, db, "SID", sid, id.map(|id| Command::SetDeparture { id: Some(id), plan: up, alternate: false }), &mut skipped);
+        sid_loaded = set;
         if let (true, Some(t)) = (set, &file.sid_transition) {
             let id = plan(fms).and_then(|p| p.departure.get()).and_then(|d| transition_id(&d.enroute_transitions, t));
-            select(fms, db, "SID TRANS", t, id.map(|id| Command::SetDepartureEnrouteTransition { id: Some(id), plan: up, alternate: false }), &mut skipped);
+            sid_loaded = select(fms, db, "SID TRANS", t, id.map(|id| Command::SetDepartureEnrouteTransition { id: Some(id), plan: up, alternate: false }), &mut skipped);
         }
     }
 
@@ -302,14 +321,24 @@ pub fn uplink_xplane_plan(fms: &mut Fms, db: &dyn NavDatabase, file: &XplanePlan
     if let Some(star) = &file.star {
         let id = plan(fms).and_then(|p| procedure_id(&p.available_arrivals, star));
         let set = select(fms, db, "STAR", star, id.map(|id| Command::SetArrival { id: Some(id), plan: up, alternate: false }), &mut skipped);
+        star_loaded = set;
         if let (true, Some(t)) = (set, &file.star_transition) {
             let id = plan(fms).and_then(|p| p.arrival.get()).and_then(|a| transition_id(&a.enroute_transitions, t));
-            select(fms, db, "STAR TRANS", t, id.map(|id| Command::SetArrivalEnrouteTransition { id: Some(id), plan: up, alternate: false }), &mut skipped);
+            star_loaded = select(fms, db, "STAR TRANS", t, id.map(|id| Command::SetArrivalEnrouteTransition { id: Some(id), plan: up, alternate: false }), &mut skipped);
         }
     }
     if let (true, Some(t)) = (approach_set, &file.approach_transition) {
         let id = plan(fms).and_then(|p| p.approach.as_ref()).and_then(|a| transition_id(&a.enroute_transitions, t));
         select(fms, db, "VIA", t, id.map(|id| Command::SetApproachVia { id: Some(id), plan: up, alternate: false }), &mut skipped);
+    }
+
+    // Only where everything around the gap is as the file has it.
+    let known = |p: Option<&RoutePoint>| p.is_some_and(|p| matches!(p.kind, PointKind::LatLong | PointKind::Airport) || resolve(db, p).is_some());
+    if sid_loaded && known(file.route.first()) {
+        join(fms, db, SegmentClass::Departure, SegmentClass::Enroute)?;
+    }
+    if star_loaded && known(file.route.last()) {
+        join(fms, db, SegmentClass::Enroute, SegmentClass::Arrival)?;
     }
     let events = fms.sync_perf();
     fms.perf_events.extend(events);

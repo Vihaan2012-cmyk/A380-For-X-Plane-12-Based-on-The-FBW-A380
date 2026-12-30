@@ -174,3 +174,29 @@ fn a_plan_without_a_usable_altitude_leaves_the_cruise_level_to_the_crew() {
         assert_eq!(uplink(&fms).performance.cruise_flight_level, None);
     }
 }
+
+fn gaps(p: &FlightPlan) -> Vec<(String, String)> {
+    let all = legs(p);
+    (1..all.len() - 1).filter(|&i| all[i] == "--").map(|i| (all[i - 1].clone(), all[i + 1].clone())).collect()
+}
+
+#[test]
+fn the_route_joins_the_sid_and_the_star() {
+    let (fms, skipped) = load(PLAN);
+    assert_eq!(skipped, Vec::<String>::new());
+    let all = legs(uplink(&fms));
+    in_order(&all, &["BPK", "CPT"]);
+    in_order(&all, &["ENE", "CAMRN"]);
+    assert!(!gaps(uplink(&fms)).iter().any(|(a, b)| b == "CPT" || a == "ENE"), "{all:?}");
+}
+
+#[test]
+fn a_gap_stays_where_the_database_lacks_a_part_of_the_plan() {
+    let (fms, _) = load(&PLAN.replace("STAR CAMRN4", "STAR CAMRN4\nSTARTRANS NOSUCH").replace("SID BPK5K", "SID BPK5K\nSIDTRANS NOSUCH"));
+    let gaps = gaps(uplink(&fms));
+    assert!(gaps.iter().any(|(_, b)| b == "CPT") && gaps.iter().any(|(a, _)| a == "ENE"), "{gaps:?}");
+
+    let (fms, _) = load(&PLAN.replace("3 ENE DRCT", "3 QQQQQ DRCT").replace("3 CPT DRCT", "3 QQQQQ DRCT"));
+    let all = legs(uplink(&fms));
+    in_order(&all, &["PAYGE", "--", "CAMRN"]);
+}
