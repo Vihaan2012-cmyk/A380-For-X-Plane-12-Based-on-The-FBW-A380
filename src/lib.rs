@@ -2355,6 +2355,10 @@ impl Plugin {
             self.vars.write(&id, *value);
         }
         if !loading {
+            fuel::Fuel::set_pump_buttons(&mut self.vars, state.into());
+            if let Some(fuel) = self.fuel.as_mut() {
+                fuel.respawn();
+            }
             let read = |name: &str| cockpit.iter().find(|(n, _)| n == name).map_or(0., |(_, v)| *v);
             log(&format!(
                 "start state {}: {} cockpit controls from FlyByWire's flight file, gear lever {}, parking brake {}",

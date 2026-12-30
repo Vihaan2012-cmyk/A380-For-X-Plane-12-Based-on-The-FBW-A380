@@ -299,6 +299,10 @@ const XPLANE_TANKS: [&[usize]; 9] = [
     &[9, 15, 16, 10], // FEED FOUR + its feed line + the APU line + RIGHT OUTER
 ];
 
+/// systems.cfg circuits of the twenty overhead fuel pump pushbuttons
+/// (`FBW_Airbus_Fuel_Pump` in A380_Cockpit_Behavior.xml).
+const PUMP_BUTTON_CIRCUITS: [usize; 20] = [2, 3, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81];
+
 /// Feed-line ("Extra") tank for each engine.
 const FEED_LINE: [usize; 4] = [12, 13, 14, 15];
 
@@ -701,6 +705,8 @@ pub struct Fuel {
     imbalance_log_s: f64,
     /// A loaded flight's fuel, applied when `start` next runs.
     pending_restore: Option<SavedFuel>,
+    /// The next `start` keeps the fuel aboard (`respawn`).
+    keep_tanks: bool,
 }
 
 /// The fuel a saved flight keeps (`src/state_save.rs`). Indices are the
@@ -823,6 +829,7 @@ impl Fuel {
             persist: true,
             imbalance_log_s: 0.,
             pending_restore: None,
+            keep_tanks: false,
         };
         // W89: without this, X-Plane keeps running its own stock fuel
         // system (transfer, dump, and each engine's own fuel draw) on the
@@ -906,7 +913,10 @@ impl Fuel {
             }
         };
         vars.write(&self.ids.start_state, state);
+        let aboard = std::mem::take(&mut self.keep_tanks).then(|| (1..=11).map(|t| self.net.tank_gallons(t)).collect::<Vec<_>>());
         self.net.apply_flt_state(flt);
+        self.legacy = LegacyFuel::new();
+        self.msfs = MsfsState::default();
         if state >= 5. {
             // FlyByWire's in-flight states leave the APU fuel valves 50 and
             // 51 shut, which only the ground states open; open them so the
@@ -916,7 +926,11 @@ impl Fuel {
         }
 
         // Cold on the ground (hangar, apron): the FADEC's saved levels.
-        if state <= 2. {
+        if let Some(aboard) = aboard {
+            for (i, g) in aboard.iter().enumerate() {
+                self.net.set_tank_gallons(i + 1, *g);
+            }
+        } else if state <= 2. {
             let read = || std::fs::read_to_string(ini_path()).unwrap_or_default();
             let text = match (self.persist, ini_mutex()) {
                 (false, _) => String::new(),
@@ -982,10 +996,34 @@ impl Fuel {
         }
     }
 
+    /// A new spawn: the next update sets the valves, pumps, triggers and
+    /// transfer logic up for the new start state, as a new flight does in
+    /// MSFS, and keeps the fuel aboard (X-Plane's own menu may have changed
+    /// it, which `update` takes in as at any other time).
+    pub fn respawn(&mut self) {
+        if self.started {
+            self.started = false;
+            self.keep_tanks = true;
+        }
+    }
+
+    /// The overhead fuel pump pushbuttons for a spawn in `state`: off on a
+    /// cold apron, on everywhere else, as FlyByWire's cockpit has them. Its
+    /// own code switches them off once at a cold load and never back on, so a
+    /// later spawn with the engines running kept every pump off.
+    pub fn set_pump_buttons<V: VariableRegistry + SimulatorReaderWriter>(vars: &mut V, state: f64) {
+        let on = !(1.9..2.9).contains(&state);
+        for circuit in PUMP_BUTTON_CIRCUITS {
+            let id = vars.get(format!("CIRCUIT CONNECTION ON:{circuit}"));
+            vars.write(&id, on as i32 as f64);
+        }
+    }
+
     /// Re-run the start-state set-up on the next update (a loaded flight's
     /// start state), then apply `saved` over it.
     pub fn restart_with(&mut self, saved: Option<SavedFuel>) {
         self.started = false;
+        self.keep_tanks = false;
         self.pending_restore = saved;
     }
 

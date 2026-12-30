@@ -214,7 +214,7 @@ impl Default for AppSettings {
             ground_equipment: true,
             gse_operator: 0,
             glass_scale: crate::xphfbw_bridge_views::GLASS_SCALE_DEFAULT,
-            cold_gate_start: true,
+            cold_gate_start: false,
             weight_variant: crate::aircraft_options::DEFAULT_WEIGHT_VARIANT,
             engine_rating: crate::aircraft_options::DEFAULT_ENGINE_RATING,
             replay_minutes: 30.0,
