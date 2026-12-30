@@ -2693,4 +2693,89 @@ mod tests {
             assert_eq!(level(&core), Some(expected), "after {seconds} s at {selected}");
         }
     }
+
+    /// TOGA on the way to the runway leg, then the missed approach from the navigation data and a second approach.
+    #[test]
+    fn a_go_around_strings_the_missed_approach_and_hands_over_its_altitudes_and_speed() {
+        use fms::service::Command;
+        let db = MemoryNavDb::from_fixture_json(include_str!("../../fms/tests/fixtures/navdb.json")).unwrap();
+        let mut inputs = Inputs {
+            lat: 40.60,
+            lon: -73.80,
+            on_ground: false,
+            indicated_altitude_ft: 400.,
+            plane_altitude_ft: 400.,
+            pressure_altitude_ft: Some(400.),
+            baro_altitude_ft: Some(400.),
+            radio_height_ft: Some(390.),
+            n1: [60.; 4],
+            n2: [90.; 4],
+            fcu_selected_altitude_ft: 5000.,
+            fcu_speed: -1.,
+            fcu_speed_managed: true,
+            lateral_mode: 20,
+            vertical_mode: 31,
+            fqms_gross_weight_kg: Some(390_000.),
+            fqms_fuel_on_board_kg: Some(28_000.),
+            fqms_cg_percent: Some(35.),
+            cas_kt: Some(142.),
+            true_airspeed_kt: 143.,
+            ground_speed_kt: 143.,
+            ..Inputs::default()
+        };
+        let mut core = FmsCore::new();
+        core.tick(&db, 50., &inputs);
+        core.fms.execute(&db, Command::NewCityPair { from: "EGLL".into(), to: "KJFK".into(), alternate: None, plan: PlanRef::Active }).unwrap();
+        core.fms.execute(&db, Command::SetApproach { id: Some("PK6KJFKVORDME 04R".into()), plan: PlanRef::Active, alternate: false }).unwrap();
+        core.fms.execute(&db, Command::TemporaryInsert).unwrap();
+        let perf = core.fms.perf.ensure(0);
+        perf.cruise_flight_level = Some(350.);
+        perf.cost_index = Some(48.);
+        perf.zero_fuel_weight = Some(362.);
+        perf.zero_fuel_weight_center_of_gravity = Some(35.);
+        let plan = core.fms.plans[0].as_mut().unwrap();
+        plan.remove_range(0, 2);
+        plan.active_leg_index = plan.destination_leg_index().unwrap() as i64;
+        let hold_fix = plan.leg_count() - 2;
+        plan.leg_at_mut(hold_fix).unwrap().definition.altitude_descriptor = Some("@".to_string());
+        plan.leg_at_mut(hold_fix).unwrap().definition.altitude1 = Some(3000.);
+        plan.increment_version();
+        enter(&mut core, FlightPhase::Approach);
+        for _ in 0..40 {
+            core.tick(&db, 50., &inputs);
+        }
+        assert_eq!(written(&core, "A32NX_FM1_ACC_ALT"), Some(bnr_word(0., 1, 17, 131072., 0.)));
+
+        inputs.vertical_mode = 41;
+        for _ in 0..40 {
+            core.tick(&db, 50., &inputs);
+        }
+        let plan = core.fms.active().unwrap();
+        let ahead: Vec<&str> = (plan.active_leg_index as usize..).map_while(|i| plan.leg_at(i)).map(|l| l.ident.as_str()).collect();
+        assert_eq!(ahead, ["MA04R", "420", "INTCPT", "DPK", "DPK"]);
+        let after = plan.active_leg_index as usize + ahead.len();
+        assert!(plan.element_at(after).unwrap().is_disco());
+        assert_eq!(plan.leg_at(after + 1).unwrap().ident, "BEBKE", "the approach again behind the missed approach");
+        for (name, value) in [
+            ("A32NX_FMGC_FLIGHT_PHASE", 6.),
+            ("A32NX_GOAROUND_INIT_SPEED", 142.),
+            ("A32NX_SPEEDS_MANAGED_PFD", core.speeds.green_dot.unwrap()),
+            ("A32NX_FM1_THR_RED_ALT", bnr_word(1510., 3, 17, 131072., 0.)),
+            ("A32NX_FM1_ACC_ALT", bnr_word(1510., 3, 17, 131072., 0.)),
+            ("A32NX_FM_VERTICAL_PROFILE_AVAIL", 1.),
+            ("A32NX_FG_ALTITUDE_CONSTRAINT", 3000.),
+        ] {
+            assert_eq!(written(&core, name), Some(value), "{name}");
+        }
+
+        inputs.vertical_mode = 10;
+        core.tick(&db, 50., &inputs);
+        core.command(&db, Envelope { id: 1, command: HostCommand::ActivateApproach });
+        for _ in 0..40 {
+            core.tick(&db, 50., &inputs);
+        }
+        assert_eq!(written(&core, "A32NX_FMGC_FLIGHT_PHASE"), Some(5.));
+        assert_eq!(written(&core, "A32NX_SPEEDS_MANAGED_PFD"), Some(142.));
+        assert_eq!(written(&core, "A32NX_FG_ALTITUDE_CONSTRAINT"), Some(0.));
+    }
 }

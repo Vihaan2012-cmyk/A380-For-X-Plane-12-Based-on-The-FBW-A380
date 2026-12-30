@@ -501,7 +501,9 @@ impl VnavHost {
                 sink.set("A32NX_SPEEDS_MANAGED_ATHR", -1.);
             }
         }
-        let ready = self.driver.out.fm_vertical_profile_avail;
+        // A go-around has no predictions, but the missed approach's altitude limits are known, and without this the autopilot
+        // climbs in OP CLB and ignores them.
+        let ready = self.driver.out.fm_vertical_profile_avail || c.phase == FlightPhase::GoAround;
         if self.last_ready != Some(ready) {
             self.last_ready = Some(ready);
             sink.set_bool("A32NX_FM_VERTICAL_PROFILE_AVAIL", ready);
