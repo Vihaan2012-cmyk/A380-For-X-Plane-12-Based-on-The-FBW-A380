@@ -30,10 +30,10 @@ struct Airframe {
     flaps_full: bool,
 }
 
-/// Landing configuration, matched to the 1 Hz approach lines of two landings at KEWR 04L in X-Plane 12.4.5: the level
-/// swings, the glide slope and a flare to -878 fpm. The elevator is X-Plane's own; the moment adds [`crate::pitch_power`].
-/// The mass is X-Plane's own too: FlyByWire's figure was 62 t lower on those flights.
-const LANDING: Airframe = Airframe { mass_kg: 383_000., cm_alpha: -1.7, cm_q: -8., cm_elev: -XPLANE_CM_PER_RAD, cm_ths: 1., lift_slope: 4.51, cl: 1.17, cd: 0.205, cd_slope: 0.0095, flaps_full: true };
+/// Landing configuration, matched to the 1 Hz approach lines of landings at KEWR 04L in X-Plane 12.4.5: the level
+/// swings, the glide slope and the flares to -878 and -818 fpm. The elevator is X-Plane's own; the moment adds [`crate::pitch_power`].
+/// The mass is X-Plane's own too: FlyByWire's figure was 62 t lower on the first two flights.
+const LANDING: Airframe = Airframe { mass_kg: 392_800., cm_alpha: -1.7, cm_q: -8., cm_elev: -XPLANE_CM_PER_RAD, cm_ths: 1., lift_slope: 4.51, cl: 1.17, cd: 0.205, cd_slope: 0.0095, flaps_full: true };
 
 /// The same flight clean at 250 kt. It hardly moved in pitch there, so the pitch figures are the flaps' own, rounded.
 const CLEAN: Airframe = Airframe { cm_alpha: -1.3, cm_q: -8., cm_elev: -XPLANE_CM_PER_RAD, lift_slope: 3.05, cl: 0.473, cd: 0.0296, cd_slope: 0.0034, flaps_full: false, ..LANDING };
@@ -41,7 +41,7 @@ const CLEAN: Airframe = Airframe { cm_alpha: -1.3, cm_q: -8., cm_elev: -XPLANE_C
 const THRUST_ARM_M: f64 = 1.87;
 const CHORD_M: f64 = 12.3;
 const PITCH_GYRATION_M: f64 = 14.8;
-const DT: f64 = 0.027;
+const DT: f64 = 0.0315;
 
 struct Level {
     rig: Rig,
@@ -67,8 +67,12 @@ struct Level {
     noise: u64,
     /// Metres to the glide slope's foot; no ILS when `None`.
     to_go_m: Option<f64>,
-    /// Lift gained at the runway, as a fraction, fading over 20 m of height.
-    ground_effect: f64,
+    /// Lift gained at the runway, as a fraction, and pitching moment, both fading over 10 m of height.
+    ground_lift: f64,
+    ground_cm: f64,
+    /// The radio altimeters' last word and its age.
+    ra_ft: f32,
+    ra_age_s: f64,
 }
 
 impl Level {
@@ -95,7 +99,7 @@ impl Level {
             rig.vars.word(&format!("A32NX_SFCC_{n}_SLAT_FLAP_SYSTEM_STATUS_WORD"), if a.flaps_full { (1u32 << 20) as f32 } else { 0. });
         }
         rig.vars.word("A32NX_FQMS_GROSS_WEIGHT", a.mass_kg as f32);
-        let mut f = Self { rig, engine, out, a, v, gamma: 0., theta: alpha_deg.to_radians(), q: 0., alt_m: ALTITUDE_FT * 0.3048, elev: 0., ths: 4., cm0: 0., nz: 1., nx: alpha_deg.to_radians().sin(), q_dot: 0., trim_thrust_n, headwind: 0., gust_up: 0., noise: 7, to_go_m: None, ground_effect: 0. };
+        let mut f = Self { rig, engine, out, a, v, gamma: 0., theta: alpha_deg.to_radians(), q: 0., alt_m: ALTITUDE_FT * 0.3048, elev: 0., ths: 4., cm0: 0., nz: 1., nx: alpha_deg.to_radians().sin(), q_dot: 0., trim_thrust_n, headwind: 0., gust_up: 0., noise: 7, to_go_m: None, ground_lift: 0., ground_cm: 0., ra_ft: ALTITUDE_FT as f32, ra_age_s: 0. };
         f.cm0 = -f.moment(f.theta, 0.);
         f.rig.vars.set("A32NX_HYD_FINAL_THS_DEFLECTION", f.ths);
         // The computers settle on the trimmed aircraft before it is let go.
@@ -107,7 +111,7 @@ impl Level {
 
     fn moment(&self, alpha: f64, q_rate: f64) -> f64 {
         let hat = CHORD_M / (2. * self.v);
-        self.a.cm_alpha * alpha + self.a.cm_q * q_rate * hat + (self.a.cm_elev - EXTRA_CM_PER_RAD) * self.elev.to_radians() + self.a.cm_ths * self.ths.to_radians() + self.cm0
+        self.a.cm_alpha * alpha + self.a.cm_q * q_rate * hat + (self.a.cm_elev - EXTRA_CM_PER_RAD) * self.elev.to_radians() + self.a.cm_ths * self.ths.to_radians() + self.cm0 + self.ground_cm * (-self.alt_m / 10.).exp()
     }
 
     fn step(&mut self, events: &[Event]) {
@@ -117,7 +121,7 @@ impl Level {
         let qs = 0.6125 * airspeed * airspeed * WING_AREA_M2;
         let alpha = self.theta - self.gamma + self.gust_up / airspeed;
         let ad = alpha.to_degrees();
-        let cl = (self.a.cl + self.a.lift_slope * (ad - 5.1) / 57.3) * (1. + self.ground_effect * (-self.alt_m / 20.).exp());
+        let cl = (self.a.cl + self.a.lift_slope * (ad - 5.1) / 57.3) * (1. + self.ground_lift * (-self.alt_m / 10.).exp());
         let cd = self.a.cd + self.a.cd_slope * (ad - 5.1);
         let normal = qs * cl + thrust * alpha.sin();
         self.nz = normal / w;
@@ -154,6 +158,11 @@ impl Level {
         let ad = (self.theta - self.gamma).to_degrees();
         let (ias, alt_ft) = (((self.v + self.headwind) / KT) as f32, (self.alt_m / 0.3048) as f32);
         let q_deg = self.q.to_degrees();
+        self.ra_age_s += DT;
+        if self.ra_age_s >= 0.08 {
+            (self.ra_ft, self.ra_age_s) = (alt_ft, self.ra_age_s - 0.08);
+        }
+        let ra_ft = self.ra_ft;
         let vars = &mut self.rig.vars;
         if let Some(d) = self.to_go_m {
             for (name, value) in [("NAV HAS LOCALIZER:3", 1.), ("NAV HAS GLIDE SLOPE:3", 1.), ("NAV HAS DME:3", 1.), ("NAV DME:3", d / 1852. + 1.5), ("NAV RAW GLIDE SLOPE:3", GLIDE_DEG), ("NAV GLIDE SLOPE ERROR:3", (self.alt_m.atan2(d).to_degrees() - GLIDE_DEG).clamp(-1., 1.))] {
@@ -169,7 +178,7 @@ impl Level {
             for (name, value) in [("GROUND_SPEED", (self.v / KT) as f32), ("PITCH", self.theta.to_degrees() as f32), ("VERTICAL_SPEED", vs), ("FLIGHT_PATH_ANGLE", self.gamma.to_degrees() as f32), ("BODY_NORMAL_ACC", (self.nz * ad.to_radians().cos()) as f32), ("BODY_LONGITUDINAL_ACC", self.nx as f32), ("BODY_PITCH_RATE", q_deg as f32), ("PITCH_ATT_RATE", q_deg as f32)] {
                 vars.word(&format!("A32NX_ADIRS_IR_{n}_{name}"), value);
             }
-            vars.word(&format!("A32NX_RA_{n}_RADIO_ALTITUDE"), alt_ft);
+            vars.word(&format!("A32NX_RA_{n}_RADIO_ALTITUDE"), ra_ft);
         }
         self.rig.readings.nz_g = self.nz;
         self.rig.readings.h_ind_ft = alt_ft as f64;
@@ -271,9 +280,9 @@ fn the_autothrust_is_steady_clean() {
 }
 
 /// Autopilot 1 down the ILS to the runway: the vertical speeds from 1,000 ft to the flare, and the flare.
-fn autoland(ias_kt: f64, ground_effect: f64, cm_alpha: f64) {
-    let mut f = Level::holding(ias_kt, ias_kt, Airframe { cm_alpha, ..LANDING });
-    f.ground_effect = ground_effect;
+fn autoland(ias_kt: f64, ground_lift: f64, a: Airframe) {
+    let mut f = Level::holding(ias_kt, ias_kt, a);
+    (f.ground_lift, f.ground_cm) = (ground_lift, -0.12);
     f.to_go_m = Some((f.alt_m + 90.) / GLIDE_DEG.to_radians().tan());
     f.run(2., false);
     f.step(&[Event::FcuApprPush]);
@@ -293,21 +302,26 @@ fn autoland(ias_kt: f64, ground_effect: f64, cm_alpha: f64) {
         }
     }
     let touchdown = f.v * f.gamma.sin() * 196.85;
-    println!("{ias_kt} kt, ground effect {ground_effect}, cm_alpha {cm_alpha}: glide {glide:?}, flare up to {highest:.0} fpm and {alpha:.1} deg, touchdown {touchdown:.0} fpm at {:.0} kt", f.v / KT);
+    println!("{ias_kt} kt, ground lift {ground_lift}, cm_alpha {}, cm_elev {}: glide {glide:?}, flare up to {highest:.0} fpm and {alpha:.1} deg, touchdown {touchdown:.0} fpm at {:.0} kt, {:.0} m on", a.cm_alpha, a.cm_elev, f.v / KT, -f.to_go_m.unwrap());
     assert!(flared && f.alt_m <= 0.);
     assert_eq!(f.rig.vars.value("A32NX_AUTOPILOT_1_ACTIVE"), 1.);
     assert!(glide.1 - glide.0 < 150., "{glide:?}");
-    assert!(highest < 0., "ballooned: {highest}");
+    assert!(highest < -50., "floated: {highest}");
     assert!(alpha < 12.5, "near alpha max: {alpha}");
-    assert!(touchdown > -600., "{touchdown}");
+    assert!((-400. ..-100.).contains(&touchdown), "{touchdown}");
 }
 
-/// FlyByWire's own flare gain and X-Plane's own elevator touch down at about -900 fpm here. The last two move the
-/// centre of gravity about 6 % of the chord aft and forward.
+/// Two tenths of a knot apart, the flare engages at another point between two radio altimeter samples. Before
+/// `RaSmoother` that alone moved the touchdown between -850 fpm and a balloon.
 #[test]
 fn the_autopilot_flies_a_steady_glide_slope_and_flares() {
-    let cm_alpha = LANDING.cm_alpha;
-    for (ias_kt, ground_effect, cm_alpha) in [(140., 0., cm_alpha), (140., 0.08, cm_alpha), (146., 0.08, cm_alpha), (137., 0., cm_alpha), (140., 0., cm_alpha + 0.3), (140., 0., cm_alpha - 0.3)] {
-        autoland(ias_kt, ground_effect, cm_alpha);
-    }
+    std::thread::scope(|s| {
+        for ias_kt in [137., 141.8, 142., 142.2, 148.] {
+            s.spawn(move || for ground_lift in [0.05, 0.1, 0.2] { autoland(ias_kt, ground_lift, LANDING) });
+        }
+        // The centre of gravity about 6 % of the chord aft and forward, an elevator a third weaker and stronger, light.
+        for a in [Airframe { cm_alpha: -1.4, ..LANDING }, Airframe { cm_alpha: -2., ..LANDING }, Airframe { cm_elev: -0.04, ..LANDING }, Airframe { cm_elev: -0.52, ..LANDING }, Airframe { mass_kg: 340_000., cl: 1.04, ..LANDING }] {
+            s.spawn(move || autoland(142., 0.1, a));
+        }
+    });
 }

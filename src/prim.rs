@@ -377,6 +377,54 @@ fn hyd_deflection_to_msfs_deflection(hyd: f64, min_angle: f64, max_angle: f64) -
 
 const FMS_SPEED_MODE_HOLD_S: f64 = 1.;
 
+/// Follows a radio altimeter's word with the inertial vertical speed between its samples, which come every 80 ms.
+///
+/// The flare law differentiates the radio altitude and fixes the whole flare on that rate in the tick it engages.
+/// Fed the bare steps, a -780 fpm descent reads anywhere from -350 to -1,200 fpm there: KEWR 04L, 27 December 2026,
+/// the nose went down as the flare began and the aircraft touched down at -818 fpm (src/approach_sim.rs).
+#[derive(Clone, Copy, Default)]
+struct RaSmoother {
+    state: Option<RaTrack>,
+}
+
+#[derive(Clone, Copy)]
+struct RaTrack {
+    word: f32,
+    age_s: f64,
+    /// The word carried on with the vertical speed, and the smoothed height.
+    carried_ft: f64,
+    smoothed_ft: f64,
+}
+
+impl RaSmoother {
+    const TAU_S: f64 = 0.4;
+    /// A word that has not changed for this long is the height, not a step on the way.
+    const CARRY_S: f64 = 0.2;
+    /// Terrain and lost echoes step further than this; follow them at once.
+    const JUMP_FT: f64 = 15.;
+
+    fn step(&mut self, word: BaseArinc429, vertical_speed_fpm: BaseArinc429, dt: f64) -> BaseArinc429 {
+        if word.SSM != SSM_NO || vertical_speed_fpm.SSM != SSM_NO {
+            self.state = None;
+            return word;
+        }
+        let climbed_ft = vertical_speed_fpm.Data as f64 / 60. * dt;
+        let new = RaTrack { word: word.Data, age_s: 0., carried_ft: word.Data as f64, smoothed_ft: word.Data as f64 };
+        let mut t = self.state.map_or(new, |t| RaTrack { smoothed_ft: t.smoothed_ft + climbed_ft, ..t });
+        if word.Data != t.word {
+            t = RaTrack { smoothed_ft: t.smoothed_ft, ..new };
+        } else if self.state.is_some() {
+            t.age_s += dt;
+            t.carried_ft = if t.age_s <= Self::CARRY_S { t.carried_ft + climbed_ft } else { new.carried_ft };
+        }
+        let gap = t.carried_ft - t.smoothed_ft;
+        t.smoothed_ft = if gap.abs() > Self::JUMP_FT { t.carried_ft } else { t.smoothed_ft + gap * dt / (dt + Self::TAU_S) };
+        self.state = Some(t);
+        BaseArinc429 { Data: t.smoothed_ft as f32, ..word }
+    }
+}
+
+
 /// One FCU channel, PRIM or SEC input and output, as FlyByWireInterface keeps
 /// them between functions and ticks (FlyByWireInterface.h:110-147).
 pub struct Prims {
@@ -404,6 +452,7 @@ pub struct Prims {
     fadec_buses: [BaseEec; 4],
 
     ra: [BaseRaBus; 3],
+    ra_smoothers: [RaSmoother; 3],
     lgciu: [BaseLgciuBus; 2],
     sfcc: [BaseSfccBus; 2],
     ils: [BaseIlsBus; 2],
@@ -469,6 +518,7 @@ impl Prims {
             fcu_buses: Default::default(),
             fadec_buses: Default::default(),
             ra: Default::default(),
+            ra_smoothers: Default::default(),
             lgciu: Default::default(),
             sfcc: Default::default(),
             ils: Default::default(),
@@ -652,7 +702,7 @@ impl Prims {
         self.update_radio_receiver(vars);
 
         for i in 0..3 {
-            self.update_ra(vars, i);
+            self.update_ra(vars, dt, i);
         }
         for i in 0..2 {
             self.update_lgciu(vars, i);
@@ -701,9 +751,11 @@ impl Prims {
 
     // -- buses from the Rust systems -------------------------------------------
 
-    fn update_ra<V: VariableRegistry + SimulatorReaderWriter>(&mut self, vars: &mut V, i: usize) {
+    fn update_ra<V: VariableRegistry + SimulatorReaderWriter>(&mut self, vars: &mut V, dt: f64, i: usize) {
         // cpp:1292
-        self.ra[i].radio_height_ft = self.names.word(vars, &format!("A32NX_RA_{}_RADIO_ALTITUDE", i + 1));
+        let word = self.names.word(vars, &format!("A32NX_RA_{}_RADIO_ALTITUDE", i + 1));
+        let vs = self.names.word(vars, &format!("A32NX_ADIRS_IR_{}_VERTICAL_SPEED", i + 1));
+        self.ra[i].radio_height_ft = self.ra_smoothers[i].step(word, vs, dt);
     }
 
     fn update_lgciu<V: VariableRegistry + SimulatorReaderWriter>(&mut self, vars: &mut V, i: usize) {
@@ -2210,6 +2262,36 @@ pub(crate) mod tests {
         /// includes a load factor of zero, so a test that wants the pitch
         /// law to do anything has to set at least that.
         pub readings: SimReadings,
+    }
+
+    #[test]
+    fn the_radio_altitude_falls_evenly_between_the_altimeters_samples() {
+        let normal = |ft: f64| BaseArinc429 { SSM: SSM_NO, Data: ft as f32 };
+        let (dt, fpm) = (0.0315, -780.);
+        let mut smoother = RaSmoother::default();
+        let (mut true_ft, mut word_ft, mut age, mut last) = (200., 200., 0., None);
+        for k in 0..400 {
+            true_ft += fpm / 60. * dt;
+            age += dt;
+            if age >= 0.08 {
+                (word_ft, age) = ((true_ft * 8f64).round() / 8., age - 0.08);
+            }
+            let out = smoother.step(normal(word_ft), normal(fpm), dt).Data as f64;
+            if let (Some(last), true) = (last, k > 60) {
+                let rate: f64 = (out - last) / dt * 60.;
+                assert!((rate - fpm).abs() < 80., "{rate} fpm at {true_ft}");
+                assert!((out - true_ft).abs() < 1., "{out} ft at {true_ft}");
+            }
+            last = Some(out);
+        }
+        // At rest a small vertical speed error does not carry it away.
+        for _ in 0..20_000 {
+            smoother.step(normal(0.), normal(-8.), dt);
+        }
+        assert!((smoother.step(normal(0.), normal(-8.), dt).Data as f64).abs() < 0.2);
+        // Steps too large for a descent, and words that are not normal, pass through.
+        assert_eq!(smoother.step(normal(500.), normal(0.), dt).Data, 500.);
+        assert_eq!(smoother.step(BaseArinc429 { SSM: SSM_NCD, Data: 8_192. }, normal(0.), dt).Data, 8_192.);
     }
 
     pub const DT: f64 = 0.05;

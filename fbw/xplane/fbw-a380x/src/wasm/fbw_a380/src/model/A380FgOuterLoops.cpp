@@ -280,7 +280,7 @@ A380FgOuterLoops::Parameters_A380FgOuterLoops_T A380FgOuterLoops::A380FgOuterLoo
 
   // X-Plane port: 0.8 in FlyByWire's. Degrees of flare per degree of path error: the nose hardly rose before
   // touchdown at KEWR (-878 fpm, 26 December 2026; src/approach_sim.rs).
-  1.6,
+  1.3,
 
   1.0,
 
@@ -3824,8 +3824,11 @@ void A380FgOuterLoops::step(const ap_laws_input *rtu_in, ap_raw_output *rty_out)
   rty_out->flight_director.Theta_c_deg = rtb_Y_f;
   rty_out->autopilot.Theta_c_deg = (A380FgOuterLoops_rtP.Constant_Value_mv - rtb_Divide_mx) * rtu_in->data.Theta_deg +
     rtb_ManualSwitch;
+
+  // X-Plane port: 14.0 in FlyByWire's, about 55 ft on a 3 degree slope. The pitch answers more slowly here, so the
+  // flare starts near 75 ft (KEWR, 27 December 2026; src/approach_sim.rs).
   rty_out->flare_law.condition_Flare = (rtb_Compare_mk || ((rtu_in->data.H_radio_ft < 80.0) && ((rtu_in->data.H_radio_ft
-    * 14.0 <= std::abs(std::fmin(std::fmax(rtb_Y_ex - H_dot, A380FgOuterLoops_rtP.Gain7_Gain_k * rtb_Mod2), H_dot +
+    * 10.0 <= std::abs(std::fmin(std::fmax(rtb_Y_ex - H_dot, A380FgOuterLoops_rtP.Gain7_Gain_k * rtb_Mod2), H_dot +
     rtb_Y_ex))) || (rtu_in->data.H_radio_ft <= 42.0))));
   rty_out->flare_law.H_dot_radio_fpm = rtb_MaxH_dot_RA1;
   rty_out->flare_law.H_dot_c_fpm = rtb_Vz;
