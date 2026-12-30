@@ -294,6 +294,16 @@ impl Core {
         self.update_altitude_warning(v);
     }
 
+    /// The altitude the PFD shows and the autopilot holds: the first valid ADR's, for the altimeter setting in
+    /// use. X-Plane's own altimeter (INDICATED ALTITUDE) read 20,221 ft with the aircraft level at 20,000 on
+    /// STD, past the 200 ft that starts the altitude alert, and it sounded until the FCU altitude was changed.
+    fn altitude_shown(v: &dyn Vars) -> f64 {
+        (1..=3)
+            .map(|n| Word::from_simvar(v.get(&format!("L:A32NX_ADIRS_ADR_{n}_BARO_CORRECTED_ALTITUDE_1"))))
+            .find(Word::is_normal)
+            .map_or_else(|| v.get("A:INDICATED ALTITUDE"), |w| w.value())
+    }
+
     fn update_altitude_warning(&mut self, v: &dyn Vars) {
         let pressed = b(v.get("L:PUSH_AUTOPILOT_MASTERAWARN_L")) || b(v.get("L:PUSH_AUTOPILOT_MASTERAWARN_R"));
         let a = &mut self.alt;
@@ -339,7 +349,7 @@ impl Core {
             self.sound.dequeue_sound("cChordCont");
             return;
         }
-        let delta = (v.get("A:INDICATED ALTITUDE") - target).abs();
+        let delta = (Self::altitude_shown(v) - target).abs();
         if delta < 200. {
             a.was_below = true;
             a.was_above = false;
@@ -771,4 +781,39 @@ fn cg_to_pitch_trim(cg: f64) -> f64 {
 
 pub fn pitch_trim_in_cyan_band(cg: f64, trim: f64) -> bool {
     (cg_to_pitch_trim(cg) - trim).abs() < 1.5 && pitch_trim_in_green_band(trim)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    struct Fake(HashMap<&'static str, f64>);
+    impl Vars for Fake {
+        fn get(&self, name: &str) -> f64 {
+            self.0.get(name).copied().unwrap_or(0.)
+        }
+    }
+
+    fn alert_after(adr: bool, altitudes: &[f64]) -> bool {
+        let mut v = Fake(HashMap::from([("A:AUTOPILOT ALTITUDE LOCK VAR:3", 20_000.), ("A:PLANE ALT ABOVE GROUND MINUS CG", 20_000.), ("L:A32NX_AUTOPILOT_1_ACTIVE", 1.)]));
+        let mut fwc = Core::new(Shared::default(), 0., 0., &v, 0.);
+        for &ft in altitudes {
+            // X-Plane's altimeter read this much more, on STD at flight level 200 (flight of 2026-12-29).
+            v.0.insert("A:INDICATED ALTITUDE", ft + 238.);
+            if adr {
+                v.0.insert("L:A32NX_ADIRS_ADR_1_BARO_CORRECTED_ALTITUDE_1", (ft as f32).to_bits() as f64 + 3. * 4_294_967_296.);
+            }
+            fwc.update_altitude_warning(&v);
+        }
+        fwc.sound.is_waiting("cChordCont")
+    }
+
+    #[test]
+    fn the_altitude_alert_goes_by_the_altitude_the_pfd_shows() {
+        let levelling_off = [18_000., 19_000., 19_700., 19_900., 20_000., 20_000.];
+        assert!(alert_after(false, &levelling_off), "X-Plane's altimeter is what kept the alert sounding");
+        assert!(!alert_after(true, &levelling_off));
+        assert!(alert_after(true, &[19_000., 19_900., 20_000., 20_300.]), "300 ft off the altitude still sounds it");
+    }
 }

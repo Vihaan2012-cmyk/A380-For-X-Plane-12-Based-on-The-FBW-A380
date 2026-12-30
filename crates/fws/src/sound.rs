@@ -250,6 +250,11 @@ impl Sound {
         }
     }
 
+    #[cfg(test)]
+    pub fn is_waiting(&self, key: &str) -> bool {
+        self.queue.contains(&key)
+    }
+
     fn set_output(&mut self, var: &str, value: bool) {
         if var == KEEP_MAX_REVERSE {
             self.keep_max_reverse = value;
