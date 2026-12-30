@@ -260,7 +260,6 @@ fn a_kccu_types_only_into_its_own_sides_focused_field() {
     assert!(matches!(&out[..], [Out::Fms(HostCommand::Plan(Plan::NewCityPair { from, to, .. }))] if from == "EGLL" && to == "KJFK"));
 }
 
-#[test]
 /// `MfdFmsFpln` moves the ND's PLAN centre with the top of the list. The
 /// command existed and the EFIS interface handled it, but nothing issued it,
 /// so the map never stepped through the waypoints (#118).
@@ -286,8 +285,18 @@ fn scrolling_the_fpln_steps_the_nd_plan_centre_one_waypoint_at_a_time() {
     assert!(second.1 >= first.1, "stepping down never walks back up the plan");
     let back = centre(&m.kccu_command(false, &src, "UP").1).expect("and coming back up");
     assert!(back.1 <= second.1, "stepping up never walks forward");
+
+    // The page's own arrows and the mouse wheel move it too.
+    assert!(centre(&m.act(&src, "c|icon:down")).is_some(), "the page arrow");
+    m.capt.fpln_scroll = Some(0);
+    let down = centre(&m.wheel_fpln(&src, 100., 100.).expect("the wheel steps the plan")).expect("a plan centre from the wheel");
+    assert_eq!((m.capt.fpln_scroll, down), (Some(1), first));
+    let left = centre(&m.kccu_command(false, &src, "PERF").1).expect("leaving the page puts the centre back");
+    assert_eq!(left.1 as i32, src.plan(0).unwrap().active_leg_index.max(0) as i32);
+    assert!(m.wheel_fpln(&src, 100., 100.).is_none(), "only on the F-PLN page");
 }
 
+#[test]
 fn kccu_page_keys_open_fbws_pages_and_arrows_scroll_the_fpln() {
     let s = snapshot();
     let src = Sources::from_snapshot(&s, sources::NO_VARS, &[]);

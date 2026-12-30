@@ -147,6 +147,7 @@ pub fn click(ui: &mut UiState, src: &Sources, act: &str) -> Vec<Out> {
                 let page = model::FPLN_PAGE_LINES;
                 let next = if down { (start + page - 1).min(total.saturating_sub(page)) } else { (start + 1).saturating_sub(page) };
                 ui.fpln_scroll = Some(next);
+                out.extend(plan_centre(ui, src));
             }
         }
         "fpln" => out.extend(fpln_click(ui, src, key)),
@@ -671,6 +672,7 @@ fn button(ui: &mut UiState, src: &Sources, label: &str) -> Vec<Out> {
             let count = if src.tmpy() && ui.uri.sec().is_none() { 8 } else { 9 };
             let line = dest.and_then(|d| lines.iter().position(|l| !l.is_altn && l.original_leg_index == Some(d)));
             ui.fpln_scroll = Some(line.map_or(0, |k| (k + 1).saturating_sub(count)));
+            return plan_centre(ui, src);
         }
         "ACTIVATE SEC" | "SWAP ACTIVE" => {
             if let Some(n) = ui.uri.sec().or(Some(ui.tab(Page::SecIndex, 0) + 1)) {
@@ -699,9 +701,7 @@ pub fn kccu_command(ui: &mut UiState, src: &Sources, key: &str) -> (bool, Vec<Ou
         "ATCCOM" => "atccom/connect",
         "CLRINFO" => return (true, button(ui, src, "CLEAR INFO")),
         "UP" | "DOWN" if ui.page() == Page::Fpln => {
-            let (_, start, total) = model::fpln_visible_lines(ui, src);
-            ui.fpln_scroll = Some(if key == "UP" { start.saturating_sub(1) } else { (start + 1).min(total.saturating_sub(1)) });
-            return (true, plan_centre(ui, src));
+            return (true, step_fpln(ui, src, key == "UP"));
         }
         _ => return (false, Vec::new()),
     };
@@ -713,6 +713,27 @@ pub fn kccu_command(ui: &mut UiState, src: &Sources, key: &str) -> (bool, Vec<Ou
         return (true, plan_centre(ui, src));
     }
     (true, Vec::new())
+}
+
+/// Moves the flight plan one line, and the ND's PLAN centre with it.
+pub fn step_fpln(ui: &mut UiState, src: &Sources, up: bool) -> Vec<Out> {
+    let (_, start, total) = model::fpln_visible_lines(ui, src);
+    ui.fpln_scroll = Some(if up { start.saturating_sub(1) } else { (start + 1).min(total.saturating_sub(1)) });
+    plan_centre(ui, src)
+}
+
+/// FBW `MfdFmsFpln`: opening the page puts the ND's PLAN centre at the top of the list, leaving it
+/// puts the centre back on the active leg.
+pub fn page_changed(ui: &UiState, src: &Sources, before: Page) -> Vec<Out> {
+    match (before == Page::Fpln, ui.page() == Page::Fpln) {
+        (false, true) => plan_centre(ui, src),
+        (true, false) => {
+            let Some(plan) = src.plan(0) else { return Vec::new() };
+            let index = plan.active_leg_index.max(0) as usize;
+            vec![Out::Fms(HostCommand::SetPlanCentre { side: usize::from(!ui.captain), fp_index: 0, index, in_alternate: false })]
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// `MfdFmsFpln` moves the ND's PLAN centre with the top of the list, so the map

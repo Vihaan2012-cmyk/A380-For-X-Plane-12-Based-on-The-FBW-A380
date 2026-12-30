@@ -386,9 +386,20 @@ pub fn set_boxes(xywh: &[[f32; 4]]) {
     }
 }
 
-/// The wheel over the MFD (CSS pixels, `dy` positive down): scrolls an open dropdown.
-pub fn wheel(x: f64, dy: f64) -> bool {
-    let took = with(|h| h.mfd.wheel(x, dy)).unwrap_or(false);
+/// The wheel over the MFD (CSS pixels, `dy` positive down): scrolls an open dropdown, or steps
+/// the flight plan.
+pub fn wheel(x: f64, dy: f64, get: &dyn Fn(&str) -> f64) -> bool {
+    let took = with(|h| {
+        if h.mfd.wheel(x, dy) {
+            return true;
+        }
+        let snap = h.snapshot.clone().unwrap_or_else(|| Snapshot { plans: vec![None; 6], ..Default::default() });
+        let src = Sources::from_snapshot(&snap, get, h.plan_files.messages());
+        let Some(out) = h.mfd.wheel_fpln(&src, x, dy) else { return false };
+        h.pending.extend(out);
+        true
+    })
+    .unwrap_or(false);
     if took {
         // Rebuild on the next tick, as a hover change does.
         HOVER.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
