@@ -244,10 +244,17 @@ const COLLECTOR_G_ZERO: f64 = -0.2;
 pub fn collector_cell_cover(fill_fraction: f64, pitch_deg: f64, bank_deg: f64, load_factor_g: f64) -> f64 {
     let ramp = |x: f64, zero: f64, full: f64| ((x - zero) / (full - zero)).clamp(0., 1.);
     let level = ramp(fill_fraction.clamp(0., 1.), COLLECTOR_EMPTY_FRACTION, COLLECTOR_EMPTY_FRACTION + COLLECTOR_RAMP_FRACTION);
+    level * attitude_cover(pitch_deg, bank_deg, load_factor_g)
+}
+
+/// The attitude and load factor part of [`collector_cell_cover`], for a tank
+/// whose pumps scavenge it empty.
+pub fn attitude_cover(pitch_deg: f64, bank_deg: f64, load_factor_g: f64) -> f64 {
+    let ramp = |x: f64, zero: f64, full: f64| ((x - zero) / (full - zero)).clamp(0., 1.);
     let bank = ramp(bank_deg.abs(), COLLECTOR_BANK_ZERO_DEG, COLLECTOR_BANK_FULL_DEG);
     let pitch = ramp(pitch_deg.abs(), COLLECTOR_PITCH_ZERO_DEG, COLLECTOR_PITCH_FULL_DEG);
     let g = ramp(load_factor_g, COLLECTOR_G_ZERO, COLLECTOR_G_FULL);
-    level * bank * pitch * g
+    bank * pitch * g
 }
 
 /// hyperrealism.md physics workstream (fuel second pass): the free surface's

@@ -22,6 +22,7 @@ pub struct Fws {
     now: f64,
     pending_h_events: Vec<String>,
     pending_sounds: Vec<String>,
+    pending_sound_stops: Vec<String>,
     held: Vec<Emit>,
     dc_ess_prev: bool,
 }
@@ -43,6 +44,7 @@ impl Fws {
             now: 0.,
             pending_h_events: Vec::new(),
             pending_sounds: Vec::new(),
+            pending_sound_stops: Vec::new(),
             held: Vec::new(),
             dc_ess_prev: false,
         }
@@ -54,6 +56,11 @@ impl Fws {
 
     pub fn current_procedures(&self) -> Vec<u32> {
         self.core.as_ref().map_or(Vec::new(), |c| c.l.presented.iter().map(|p| p.id).collect())
+    }
+
+    /// The ECAM title of an alert `current_procedures` names, without its colour codes.
+    pub fn title(id: u32) -> &'static str {
+        fws_data::alert(id).map_or("", |a| a.comment)
     }
 
     pub fn startup_completed(&self) -> bool {
@@ -72,6 +79,11 @@ impl Fws {
     /// `enqueueSound` from another system (GPWS callouts), handled on the next tick.
     pub fn enqueue_sound(&mut self, key: &str) {
         self.pending_sounds.push(key.to_string());
+    }
+
+    /// `dequeueSound` from another system, handled on the next tick after its sounds.
+    pub fn stop_repeating_sound(&mut self, key: &str) {
+        self.pending_sound_stops.push(key.to_string());
     }
 
     /// Bus topics and Coherent calls since the last call: `(t, Emit::Topic | Emit::Call)`.
@@ -117,6 +129,9 @@ impl Fws {
             }
             for s in std::mem::take(&mut self.pending_sounds) {
                 c.sound.enqueue_sound(&s);
+            }
+            for s in std::mem::take(&mut self.pending_sound_stops) {
+                c.sound.stop_repeating(&s);
             }
             c.update(&ov, dt, now_ms);
         }

@@ -1,7 +1,8 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use efb_pages::model::StatusModel;
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 
 use super::doc::NodeInfo;
 use super::engine::{Backend, Efb};
@@ -14,13 +15,14 @@ pub(super) struct FileBackend {
     captured: bool,
     /// Every body the page sent through `route`, for tests that assert on commands.
     pub(super) routes: Vec<String>,
+    fms: Option<(fms_host::FmsCore, Arc<fms::navdb::MemoryNavDb>)>,
 }
 
 impl FileBackend {
     pub(super) fn new(name: &str) -> Self {
         let path = std::env::temp_dir().join(format!("efb-native-{name}-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&path);
-        FileBackend { path, captured: false, routes: Vec::new() }
+        FileBackend { path, captured: false, routes: Vec::new(), fms: None }
     }
 }
 
@@ -52,6 +54,18 @@ impl Backend for FileBackend {
     fn clipboard_set(&mut self, _t: &str) {}
     fn keyboard_capture(&mut self, on: bool) {
         self.captured = on;
+    }
+    fn fms_snapshot(&mut self) -> Option<fms_host::Snapshot> {
+        self.fms.as_ref().map(|(core, _)| core.snapshot())
+    }
+    fn fms_send(&mut self, commands: Vec<fms_host::HostCommand>) {
+        let (core, db) = self.fms.as_mut().unwrap();
+        for command in commands {
+            core.command(&**db, fms_host::Envelope { id: 1, command });
+        }
+    }
+    fn navdb(&mut self) -> Option<Arc<dyn fms::navdb::NavDatabase + Send + Sync>> {
+        self.fms.as_ref().map(|(_, db)| db.clone() as _)
     }
 }
 
@@ -165,7 +179,7 @@ fn settings_toggle_round_trips_through_the_settings_file() {
     assert_eq!(saved["xphfbw.encoderAccel"], Value::Bool(true));
     assert!(saved["xphfbw.userKeys"].as_str().unwrap().contains("xphfbw.encoderAccel"));
     let path = efb.backend.path.clone();
-    let mut again = Efb::new(FileBackend { path: path.clone(), captured: false, routes: Vec::new() });
+    let mut again = Efb::new(FileBackend { path: path.clone(), captured: false, routes: Vec::new(), fms: None });
     again.locked = false;
     again.activate("tab:settings");
     let html = page(&mut again);
@@ -173,6 +187,19 @@ fn settings_toggle_round_trips_through_the_settings_file() {
     let input = &html[at..at + html[at..].find("</label>").unwrap()];
     assert!(input.contains(" checked=\"\""), "the reloaded page shows the switch on");
     let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn the_aircraft_state_buttons_do_what_they_say() {
+    let mut efb = Efb::new(FileBackend::new("state-buttons"));
+    efb.locked = false;
+    efb.activate("tab:settings");
+    efb.activate(&format!("st-cat:{}", efb_pages::settings::SettingsTable::bundled().categories.iter().position(|c| c.name == "Realism").unwrap()));
+    let html = page(&mut efb);
+    for (kind, label) in [("repairAirframe", "Repair airframe"), ("resetAircraftState", "Reset state"), ("resetAirframe", "New airframe")] {
+        let at = html.find(&format!("data-act=\"plugin:{kind}\"")).unwrap();
+        assert!(html[at..].split("</button>").next().unwrap().ends_with(label), "{kind}");
+    }
 }
 
 #[test]
@@ -438,23 +465,28 @@ fn a_settings_slider_drags_and_saves() {
     efb.activate("tab:settings");
     efb.activate("st-cat:1");
     let html = page(&mut efb);
-    let act = "range:SOUND_LEVEL_MASTER";
-    assert!(html.contains(&format!("data-act=\"{act}\"")), "no slider act in the page");
-    let nodes = efb.nodes().to_vec();
-    let idx = hit::find_act(&nodes, act).unwrap_or_else(|| panic!("no element with act {act}"));
-    let mut boxes = vec![Rect::default(); nodes.len()];
-    boxes[0] = Rect::new(0., 0., 1430., 1000.);
-    let mut p = Some(idx);
-    while let Some(i) = p {
-        boxes[i] = Rect::new(100., 100., 200., 20.);
-        p = nodes[i].parent.filter(|&q| q != 0);
+    for key in ["SOUND_LEVEL_MASTER", "SOUND_LEVEL_FBW"] {
+        let act = &format!("range:{key}");
+        assert!(html.contains(&format!("data-act=\"{act}\"")), "no slider act in the page");
+        let at = html.find(&format!("data-act=\"{act}\"")).unwrap();
+        let tag = &html[html[..at].rfind('<').unwrap()..at + html[at..].find('>').unwrap()];
+        assert!(tag.contains("width:220px"), "the slider has no width, so it can't be drawn or pressed: {tag}");
+        let nodes = efb.nodes().to_vec();
+        let idx = hit::find_act(&nodes, act).unwrap_or_else(|| panic!("no element with act {act}"));
+        let mut boxes = vec![Rect::default(); nodes.len()];
+        boxes[0] = Rect::new(0., 0., 1430., 1000.);
+        let mut p = Some(idx);
+        while let Some(i) = p {
+            boxes[i] = Rect::new(100., 100., 200., 20.);
+            p = nodes[i].parent.filter(|&q| q != 0);
+        }
+        efb.set_boxes(boxes);
+        assert!(efb.pointer(150., 110., 0, 0));
+        assert!(efb.pointer(200., 110., 1, 0));
+        assert!(efb.pointer(200., 110., 2, 0));
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&efb.backend.path).unwrap()).unwrap();
+        assert_eq!(saved[key], "50");
     }
-    efb.set_boxes(boxes);
-    assert!(efb.pointer(150., 110., 0, 0));
-    assert!(efb.pointer(200., 110., 1, 0));
-    assert!(efb.pointer(200., 110., 2, 0));
-    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&efb.backend.path).unwrap()).unwrap();
-    assert_eq!(saved["SOUND_LEVEL_MASTER"], "50");
 }
 
 #[test]
@@ -477,6 +509,251 @@ fn from_aircraft_fills_the_performance_inputs() {
     efb.activate("pc:aircraft:to");
     let g = |k: &str| efb.perf.to.get(k).cloned().unwrap_or_default();
     assert_eq!((g("tow"), g("cg"), g("oat"), g("qnh"), g("wdir"), g("wspd")), ("512.3".into(), "31.3".into(), "21".into(), "1009".into(), "271".into(), "10".into()));
+}
+
+/// An EFB on the Performance page beside an FMS with EGLL 09L to KJFK 04R and weights entered.
+fn efb_with_fms(name: &str) -> Efb<FileBackend> {
+    use fms::service::{Command as Plan, PlanRef};
+    use fms_data::{Command, Entry};
+    use fms_host::HostCommand;
+    let db = fms::navdb::MemoryNavDb::from_fixture_json(include_str!("../../crates/fms/tests/fixtures/navdb.json")).unwrap();
+    let mut backend = FileBackend::new(name);
+    backend.fms = Some((fms_host::FmsCore::new(), Arc::new(db)));
+    let enter = |entry| HostCommand::Perf(Command::Enter { plan: 0, entry });
+    backend.fms_send(vec![
+        HostCommand::Plan(Plan::NewCityPair { from: "EGLL".into(), to: "KJFK".into(), alternate: None, plan: PlanRef::Active }),
+        HostCommand::Plan(Plan::SetOriginRunway { runway: "EGLL09L".into(), plan: PlanRef::Active, alternate: false }),
+        HostCommand::Plan(Plan::SetDestinationRunway { runway: "KJFK04R".into(), plan: PlanRef::Active, alternate: false }),
+        HostCommand::Plan(Plan::TemporaryInsert),
+        enter(Entry::ZeroFuelWeightKg(Some(340_000.))),
+        enter(Entry::BlockFuelKg(Some(90_000.))),
+    ]);
+    let mut efb = Efb::new(backend);
+    efb.locked = false;
+    efb.activate("tab:performance");
+    efb
+}
+
+#[test]
+fn takeoff_performance_goes_from_the_mfd_and_back() {
+    let mut efb = efb_with_fms("perf-mfd-to");
+    let pd = |efb: &mut Efb<FileBackend>| efb.backend.fms_snapshot().unwrap().perf[&0].clone();
+    efb.activate("pc:to:tora=1500");
+    efb.activate("pc:mfd:to");
+    let html = page(&mut efb);
+    assert!(html.contains("From the MFD: EGLL 09L, TOW, packs, anti-ice"), "{html}");
+    let g = |k: &str| efb.perf.to.get(k).cloned().unwrap_or_default();
+    assert_eq!((g("icao"), g("rwy"), g("tora"), g("tow"), g("packs"), g("ai")), ("EGLL".into(), "09L".into(), "".into(), "428.5".into(), "ON".into(), "OFF".into()));
+    assert!(!html.contains("pc:send:to"), "nothing to send before CALCULATE");
+
+    efb.activate("pc:calc:to");
+    assert!(page(&mut efb).contains("data-act=\"pc:send:to\""));
+    assert_eq!(pd(&mut efb).v1, None);
+    efb.activate("pc:send:to");
+    let (_, r) = efb_pages::perf::takeoff_result(&efb.perf_view()).unwrap();
+    let sent = pd(&mut efb);
+    assert_eq!((sent.v1, sent.vr, sent.v2, sent.flex_takeoff_temperature), (Some(r.v1), Some(r.vr), Some(r.v2), r.flex));
+    assert!(r.flex.is_some() && sent.airliner_flex_lvar() == r.flex.unwrap());
+    assert_eq!(sent.takeoff_ths_for, Some(33.));
+    assert!(page(&mut efb).contains("Sent to the MFD: V1 "));
+
+    efb.activate("pc:to:icao=KJFK");
+    efb.activate("pc:to:tow=330");
+    efb.activate("pc:calc:to");
+    efb.activate("pc:send:to");
+    assert!(page(&mut efb).contains("Not sent: the MFD has EGLL 09L, this result is for KJFK 04R"));
+    assert_eq!(pd(&mut efb), sent);
+
+    efb.activate("pc:mfd:to");
+    efb.activate("pc:to:thrust=DERATE");
+    efb.activate("pc:calc:to");
+    efb.activate("pc:send:to");
+    assert!(page(&mut efb).contains("does not take a derated takeoff"));
+    assert_eq!(pd(&mut efb), sent);
+}
+
+#[test]
+fn a_takeoff_shift_shortens_the_runway() {
+    let mut efb = efb_with_fms("perf-mfd-shift");
+    efb.activate("pc:mfd:to");
+    let full = efb_pages::perf::to_params(&efb.perf_view());
+    efb.backend.fms_send(vec![fms_host::HostCommand::Perf(fms_data::Command::Enter { plan: 0, entry: fms_data::Entry::TakeoffShift(Some(500.)) })]);
+    efb.activate("pc:mfd:to");
+    let short = efb_pages::perf::to_params(&efb.perf_view());
+    for (a, b) in [(full.tora, short.tora), (full.toda, short.toda), (full.asda, short.asda)] {
+        assert!((a - b - 500.).abs() < 1., "{a} {b}");
+    }
+}
+
+#[test]
+fn landing_performance_goes_from_the_mfd_and_back() {
+    let mut efb = efb_with_fms("perf-mfd-ldg");
+    efb.activate("pc:mfd:ldg");
+    assert!(page(&mut efb).contains("From the MFD: KJFK 04R. Not in the MFD yet: LW, CG"));
+    for set in ["lw=380", "wdir=20", "wspd=15", "oat=4", "qnh=1009", "conf=3"] {
+        efb.activate(&format!("pc:ldg:{set}"));
+    }
+    efb.activate("pc:calc:ldg");
+    efb.activate("pc:send:ldg");
+    let (_, r) = efb_pages::perf::landing_result(&efb.perf_view()).unwrap();
+    let pd = efb.backend.fms_snapshot().unwrap().perf[&0].clone();
+    assert_eq!((pd.approach_wind_direction, pd.approach_wind_magnitude, pd.approach_temperature, pd.approach_qnh), (Some(20.), Some(15.), Some(4.), Some(1009.)));
+    assert_eq!((pd.pilot_vapp, pd.approach_flaps_three_selected), (Some(r.vapp), true));
+
+    efb.perf.ldg.clear();
+    efb.activate("pc:mfd:ldg");
+    let g = |k: &str| efb.perf.ldg.get(k).cloned().unwrap_or_default();
+    assert_eq!((g("icao"), g("rwy"), g("wdir"), g("wspd"), g("oat"), g("qnh"), g("conf")), ("KJFK".into(), "04R".into(), "20".into(), "15".into(), "4".into(), "1009".into(), "3".into()));
+}
+
+/// One flight loop of the host's weather, with X-Plane's answer for every airport.
+fn weather_tick(efb: &mut Efb<FileBackend>, now: f64, weather: Option<(f64, f64, f64, f64)>) -> usize {
+    let due = efb.perf_weather_due(now);
+    for (kind, ap) in &due {
+        efb.perf_weather_in(kind, &ap.icao, weather.map(|(d, s, t, q)| super::engine::PerfWeather::simulated(&ap.icao, d, s, t, q)));
+    }
+    due.len()
+}
+
+fn landing_weather(efb: &Efb<FileBackend>) -> [String; 4] {
+    ["wdir", "wspd", "oat", "qnh"].map(|k| efb.perf.ldg.get(k).cloned().unwrap_or("-".into()))
+}
+
+fn mfd_weather(efb: &mut Efb<FileBackend>) -> [Option<f64>; 4] {
+    let pd = efb.backend.fms_snapshot().unwrap().perf[&0].clone();
+    [pd.approach_wind_direction, pd.approach_wind_magnitude, pd.approach_temperature, pd.approach_qnh]
+}
+
+#[test]
+fn default_weather_is_never_sent() {
+    let mut efb = efb_with_fms("perf-no-weather");
+    efb.activate("pc:mfd:ldg");
+    efb.activate("pc:tab:ldg");
+    assert_eq!(weather_tick(&mut efb, 0., None), 1);
+    assert!(page(&mut efb).contains("No weather for KJFK: wind, OAT, QNH at default values"));
+    efb.activate("pc:ldg:lw=380");
+    efb.activate("pc:calc:ldg");
+    efb.activate("pc:send:ldg");
+    assert!(page(&mut efb).contains("Left out, not known: wind, OAT, QNH"));
+    assert_eq!(mfd_weather(&mut efb), [None; 4]);
+    assert!(efb.backend.fms_snapshot().unwrap().perf[&0].pilot_vapp.is_some());
+
+    // One value typed: that one goes.
+    efb.activate("pc:ldg:qnh=1021");
+    efb.activate("pc:calc:ldg");
+    efb.activate("pc:send:ldg");
+    assert!(page(&mut efb).contains("QNH. Check its PERF page. Left out, not known: wind, OAT"));
+    assert_eq!(mfd_weather(&mut efb), [None, None, None, Some(1021.)]);
+}
+
+#[test]
+fn the_destinations_weather_fills_in_and_goes_to_the_mfd() {
+    let mut efb = efb_with_fms("perf-weather");
+    efb.activate("pc:tab:ldg");
+    assert_eq!(weather_tick(&mut efb, 0., None), 0, "no airport yet");
+    efb.activate("pc:mfd:ldg");
+    assert_eq!(weather_tick(&mut efb, 0., Some((30., 8.2, 5.6, 1028.4))), 1);
+    let magnetic = efb.perf.ldg["wdir"].clone();
+    assert!(["42", "43"].contains(&magnetic.as_str()), "{magnetic}");
+    assert_eq!(landing_weather(&efb), [magnetic.as_str(), "8", "6", "1028"]);
+    assert!(page(&mut efb).contains("Weather from X-Plane at KJFK"));
+    efb.activate("pc:ldg:lw=380");
+    efb.activate("pc:calc:ldg");
+    efb.activate("pc:send:ldg");
+    assert!(page(&mut efb).contains("CONF FULL, wind, OAT, QNH. Check"));
+    assert_eq!(mfd_weather(&mut efb), [magnetic.parse().ok(), Some(8.), Some(6.), Some(1028.)]);
+
+    // A shown result keeps its weather until the next CALCULATE.
+    assert_eq!(weather_tick(&mut efb, 30_000., None), 0);
+    assert_eq!(weather_tick(&mut efb, 61_000., Some((30., 12., 7., 1026.))), 1);
+    assert!(efb.perf.calc_ldg);
+    assert_eq!(landing_weather(&efb)[1..], ["8", "6", "1028"]);
+    // What this page sent is not taken for the pilot's own.
+    efb.activate("pc:mfd:ldg");
+    efb.activate("pc:calc:ldg");
+    assert_eq!(landing_weather(&efb)[1..], ["12", "7", "1026"]);
+
+    // The pilot's own is.
+    efb.backend.fms_send(vec![fms_host::HostCommand::Perf(fms_data::Command::Enter { plan: 0, entry: fms_data::Entry::ApproachQnh(Some(1001.)) })]);
+    efb.activate("pc:mfd:ldg");
+    weather_tick(&mut efb, 130_000., Some((30., 14., 9., 1025.)));
+    assert_eq!(landing_weather(&efb)[1..], ["14", "9", "1001"]);
+
+    // The air at altitude does not replace it.
+    efb.perf_vars = [("A32NX_AIRFRAME_GW".to_string(), 390_000.), ("AMBIENT TEMPERATURE".into(), -50.), ("AMBIENT WIND VELOCITY".into(), 90.)].into();
+    efb.activate("pc:aircraft:ldg");
+    assert_eq!((efb.perf.ldg["lw"].as_str(), efb.perf.ldg["oat"].as_str(), efb.perf.ldg["wspd"].as_str()), ("390", "9", "14"));
+
+    // Another airport drops all but typed values.
+    efb.activate("pc:ldg:icao=EGLL");
+    assert_eq!(landing_weather(&efb), ["-", "-", "-", "-"]);
+}
+
+#[test]
+fn typed_weather_stays_until_it_is_emptied() {
+    let mut efb = efb_with_fms("perf-typed");
+    efb.activate("pc:tab:ldg");
+    efb.activate("pc:mfd:ldg");
+    let type_in = |efb: &mut Efb<FileBackend>, key: &str, text: &str| {
+        efb.activate(&format!("focus:pc:ldg:{key}"));
+        for _ in 0..6 {
+            efb.key(8, vk::BACK, vk::DOWN_FLAG);
+        }
+        text.chars().for_each(|c| efb.activate(&format!("kb:char:{}", c as u32)));
+        efb.key(27, vk::ESCAPE, vk::DOWN_FLAG);
+    };
+    type_in(&mut efb, "wspd", "20");
+    type_in(&mut efb, "oat", "-3");
+    weather_tick(&mut efb, 0., Some((30., 8., 6., 1028.)));
+    assert_eq!(landing_weather(&efb), ["-", "20", "-3", "1028"], "a typed wind is not given another direction");
+    efb.activate("focus:pc:ldg:qnh");
+    efb.key(27, vk::ESCAPE, vk::DOWN_FLAG);
+    weather_tick(&mut efb, 61_000., Some((30., 8., 6., 1027.)));
+    assert_eq!(landing_weather(&efb)[3], "1027", "looking at a field is not typing in it");
+    type_in(&mut efb, "oat", "");
+    assert_eq!(landing_weather(&efb)[2], "6");
+    efb.activate("pc:ldg:icao=EGLL");
+    assert_eq!(landing_weather(&efb), ["-", "20", "-", "-"]);
+}
+
+#[test]
+fn a_metar_or_a_calm_wind_fills_in_too() {
+    use super::engine::PerfWeather;
+    let mut efb = efb_with_fms("perf-metar-auto");
+    efb.activate("pc:mfd:ldg");
+    efb.perf_weather_due(0.);
+    efb.perf_weather_in("ldg", "KJFK", PerfWeather::reported("KJFK", "KJFK 271451Z VRB03KT 10SM 06/M02 A3037"));
+    assert_eq!(landing_weather(&efb), ["", "3", "6", "1028"]);
+    efb.perf_weather_in("ldg", "KJFK", Some(PerfWeather::simulated("KJFK", 210., 0.3, -0.4, 1028.)));
+    assert_eq!(landing_weather(&efb), ["", "0", "0", "1028"]);
+    assert!(PerfWeather::reported("KJFK", "").is_none());
+}
+
+/// SEND TO MFD replaces the FMS's VAPP: both must read the speed tables alike.
+#[test]
+fn the_landing_speeds_are_the_fmss() {
+    for tonnes in [280., 300., 328.8, 350., 391.] {
+        let mut efb = efb_with_fms("perf-vapp");
+        efb.activate("pc:mfd:ldg");
+        efb.activate(&format!("pc:ldg:lw={tonnes}"));
+        efb.activate("pc:ldg:cg=35.6");
+        efb.activate("pc:calc:ldg");
+        let (_, r) = efb_pages::perf::landing_result(&efb.perf_view()).unwrap();
+        let fms = fms_host::fms_perf::speeds::SpeedsLookupTables::approach_vls(5, 35.6, tonnes * 1000.);
+        assert!((r.vls - fms).abs() <= 0.51 && (r.vapp - fms - 5.).abs() <= 0.51, "{tonnes}: {} {} {fms}", r.vls, r.vapp);
+    }
+}
+
+#[test]
+fn true_winds_become_magnetic() {
+    let mut efb = efb_with_fms("perf-mag");
+    efb.activate("pc:mfd:ldg");
+    let variation = efb.perf.airport_ldg.as_ref().unwrap()["mag_var"].as_f64().unwrap();
+    assert!((-14.0..-11.0).contains(&variation), "{variation}");
+    efb.perf_set_metar("ldg", "KJFK 262251Z 35010KT 10SM 04/M02 A2992");
+    assert_eq!(efb.perf.ldg["wdir"], format!("{}", (350. - variation).round() - 360.));
+    efb.perf_set_metar("ldg", "KJFK 262251Z VRB03KT 10SM 04/M02 A2992");
+    assert_eq!(efb.perf.ldg["wdir"], "");
 }
 
 #[test]
@@ -671,4 +948,34 @@ fn the_real_stylesheet_shows_a_checked_box_as_checked() {
     let at = |id: &str| doc.els.iter().position(|e| e.id.as_deref() == Some(id)).expect(id);
     let bg = |id: &str| st[at(id)].get("background-color").unwrap_or("").to_string();
     assert_ne!(bg("on"), bg("off"), "a ticked box renders exactly like an empty one");
+}
+
+#[test]
+fn the_weight_unit_setting_changes_the_pages_and_what_is_typed() {
+    let _g = crate::failures::tests::serial();
+    let mut efb = Efb::new(FileBackend::new("weight-unit"));
+    efb.locked = false;
+    efb.activate("tab:loadsheet");
+    assert!(page(&mut efb).contains(">kg<"));
+    efb.commit_setting("EFB_PREFERRED_WEIGHT_UNIT", json!("lb"));
+    let html = page(&mut efb);
+    assert!(html.contains(">lb<") && !html.contains(">kg<"), "{html}");
+
+    efb.activate("tab:cargo");
+    efb.activate("cargo:plus:gen");
+    let html = page(&mut efb);
+    assert!(html.contains("6,614 lb") && !html.contains("3,000 kg"), "one PMC pallet in the FWD hold");
+
+    // Typed in thousands of pounds, kept in tonnes for the calculation and the MFD.
+    efb.activate("tab:performance");
+    assert!(page(&mut efb).contains(">klb<"));
+    efb.activate("focus:pc:to:tow");
+    for c in "870".bytes() {
+        efb.activate(&format!("kb:char:{c}"));
+    }
+    assert!(efb.key(27, vk::ESCAPE, vk::DOWN_FLAG));
+    assert_eq!(efb.perf.to.get("tow").map(String::as_str), Some("394.625"));
+    assert!(page(&mut efb).contains("870"));
+    efb.commit_setting("EFB_PREFERRED_WEIGHT_UNIT", json!("kg"));
+    assert!(page(&mut efb).contains("394.625"));
 }

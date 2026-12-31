@@ -1125,8 +1125,7 @@ impl FlightPlan {
                 let _ = dup_seg;
                 let mut leg = Leg::from_enroute_fix(waypoint, None, LegType::TF);
                 leg.definition = LegDefinition { leg_type: LegType::TF, ..dup.definition.clone() };
-                leg.pilot_altitude = dup.pilot_altitude.clone();
-                leg.pilot_speed = dup.pilot_speed.clone();
+                leg.with_pilot_entered_data_from(&dup);
                 leg.ident = dup.ident.clone();
                 leg.annotation = dup.annotation.clone();
                 if self.leg_at(index).is_some() && !self.requires_turn_direction_at(dup_plan_index + 1) {
@@ -1149,8 +1148,7 @@ impl FlightPlan {
                 let dup = self.leg_at(dup_plan_index).cloned().ok_or_else(|| FmsError("duplicate leg vanished".into()))?;
                 let mut leg = Leg::from_enroute_fix(waypoint, None, LegType::TF);
                 leg.definition = LegDefinition { leg_type: LegType::TF, ..dup.definition.clone() };
-                leg.pilot_altitude = dup.pilot_altitude.clone();
-                leg.pilot_speed = dup.pilot_speed.clone();
+                leg.with_pilot_entered_data_from(&dup);
                 leg.ident = dup.ident.clone();
                 leg.annotation = dup.annotation.clone();
                 if !self.requires_turn_direction_at(dup_plan_index + 1) {
@@ -1235,8 +1233,7 @@ impl FlightPlan {
                                 replacement.definition = LegDefinition { leg_type: next_leg.definition.leg_type, ..next_leg.definition.clone() };
                                 replacement.definition.leg_type = next_leg.definition.leg_type;
                                 replacement.ident = next_leg.ident.clone();
-                                replacement.pilot_altitude = next_leg.pilot_altitude.clone();
-                                replacement.pilot_speed = next_leg.pilot_speed.clone();
+                                replacement.with_pilot_entered_data_from(next_leg);
                                 self.segments[ns].legs[ni] = Element::new_leg(replacement);
                             }
                         }

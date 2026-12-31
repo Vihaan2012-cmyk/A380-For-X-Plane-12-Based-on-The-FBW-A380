@@ -231,7 +231,12 @@ impl<'a> ClimbPathBuilder<'a> {
         self.add_checkpoint_from_step(profile, &step, reason);
     }
 
+    /// Differs from FlyByWire twice: a constraint already behind adds nothing (FlyByWire flew back to it, with negative
+    /// times), and an acceleration that does not fit is shortened (FlyByWire's inverted ratio stretched it).
     fn add_level_segment_steps(&self, profile: &mut Profile, sp: &dyn SpeedProfile, to_distance: f64) {
+        if to_distance <= profile.last().distance_from_start {
+            return;
+        }
         let cfg = profile.config;
         let altitude = profile.last().altitude;
         let constraints = profile.max_climb_speed_constraints.clone();
@@ -245,7 +250,7 @@ impl<'a> ClimbPathBuilder<'a> {
             if speed_target > current_speed {
                 let mut step = self.level_acceleration_step(cfg, altitude, current_speed, speed_target, profile.last().remaining_fuel_on_board);
                 if profile.last().distance_from_start + step.distance_traveled > sc.distance_from_start {
-                    let scaling = step.distance_traveled / (sc.distance_from_start - profile.last().distance_from_start);
+                    let scaling = (sc.distance_from_start - profile.last().distance_from_start) / step.distance_traveled;
                     scale_step(profile.last(), &mut step, scaling);
                     self.add_checkpoint_from_step(profile, &step, Reason::AtmosphericConditions);
                     continue;
@@ -268,7 +273,7 @@ impl<'a> ClimbPathBuilder<'a> {
         if speed_target > current_speed {
             let mut step = self.level_acceleration_step(cfg, altitude, current_speed, speed_target, profile.last().remaining_fuel_on_board);
             if profile.last().distance_from_start + step.distance_traveled > to_distance {
-                let scaling = step.distance_traveled / (to_distance - profile.last().distance_from_start);
+                let scaling = (to_distance - profile.last().distance_from_start) / step.distance_traveled;
                 scale_step(profile.last(), &mut step, scaling);
                 self.add_checkpoint_from_step(profile, &step, Reason::AtmosphericConditions);
                 return;

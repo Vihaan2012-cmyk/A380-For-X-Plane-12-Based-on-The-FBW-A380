@@ -1,6 +1,6 @@
 use crate::js::{el, locale_int, num, round};
 use crate::jv::{a, f, fx, n, s, sv, Svg, Vars};
-use crate::{button, label, span, Node};
+use crate::{button, label, span, Node, WeightUnit};
 use serde_json::{Map, Value};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -138,7 +138,7 @@ fn var_of(vars: &Vars, k: &str) -> Option<f64> {
     vars.get(k).map(|v| v.as_f64().unwrap_or(f64::NAN))
 }
 
-fn draw_aircraft(page: &Value, vars: &Vars) -> Node {
+fn draw_aircraft(page: &Value, vars: &Vars, unit: WeightUnit) -> Node {
     let margin = 12.0;
     let mut g = Svg::new("", &[("viewBox", format!("{} -4 {} {}", n(-(half_span() + margin)), n(2.0 * (half_span() + margin)), n(FUS_LEN + 8.0)))]);
     for sign in [-1.0, 1.0] {
@@ -174,22 +174,22 @@ fn draw_aircraft(page: &Value, vars: &Vars) -> Node {
         let Some((_, [s_out, s_in])) = spans.iter().find(|(k, _)| *k == name).filter(|_| s(t, "label") != "TRIM") else { continue };
         let q = var_of(vars, &name);
         let frac = q.map(|q| q / f(t, "capacityGal")).unwrap_or(0.0);
-        let kg = q.map(|q| num(round(q * 3.03907))).unwrap_or("--".into());
+        let weight = q.map(|q| num(round(unit.show(q * 3.03907)))).unwrap_or("--".into());
         let pts = [[*s_in, wing_le(*s_in)], [*s_in, wing_te(*s_in)], [*s_out, wing_te(*s_out)], [*s_out, wing_le(*s_out)]];
         let sc = (s_in + s_out) / 2.0;
         let near: Vec<f64> = [ENG_IN, ENG_OUT].into_iter().filter(|es| (sc.abs() - es).abs() < 3.2).collect();
         let natural = wing_le(sc) - 3.4;
         let clear = if near.is_empty() { natural } else { near.iter().map(|es| wing_le(*es) - 1.0 - ENG_LEN - 1.0).fold(f64::INFINITY, f64::min) };
-        load_block(&mut g, pts, frac, [sc, natural.min(clear)], [sc, wing_le(sc)], s(t, "label"), &kg, -1.0);
+        load_block(&mut g, pts, frac, [sc, natural.min(clear)], [sc, wing_le(sc)], s(t, "label"), &weight, -1.0);
     }
     if let Some(t) = tanks.iter().find(|t| s(t, "label") == "TRIM") {
         let q = var_of(vars, &sv(t, "name", "undefined"));
         let frac = q.map(|q| q / f(t, "capacityGal")).unwrap_or(0.0);
-        let kg = q.map(|q| format!("{} kg", num(round(q * 3.03907)))).unwrap_or("--".into());
+        let weight = q.map(|q| format!("{} {}", num(round(unit.show(q * 3.03907))), unit.name())).unwrap_or("--".into());
         let (x0, x1) = (-3.5, 3.5);
         let y0 = htp_le(HTP_ROOT_S) + 1.0;
         let y1 = y0 + 5.2;
-        load_block(&mut g, [[x0, y0], [x0, y1], [x1, y1], [x1, y0]], frac, [0.0, y0 - 3.4], [0.0, y0], "TRIM", &kg, -1.0);
+        load_block(&mut g, [[x0, y0], [x0, y1], [x1, y1], [x1, y0]], frac, [0.0, y0 - 3.4], [0.0, y0], "TRIM", &weight, -1.0);
     }
     g.done()
 }
@@ -214,28 +214,28 @@ fn deck(title: &str, zones: &[&Value], vars: &Vars) -> Node {
     el("div", "loadsheet-deck").child(label("loadsheet-deck-title", title)).child(row)
 }
 
-fn holds(page: &Value, vars: &Vars) -> Node {
+fn holds(page: &Value, vars: &Vars, unit: WeightUnit) -> Node {
     let mut row = el("div", "loadsheet-holds-row");
     for h in a(page, "holds") {
         let q = var_of(vars, &sv(h, "name", "undefined"));
         let frac = q.map(|q| q / f(h, "maxKg")).unwrap_or(0.0);
-        row = row.child(gauge("loadsheet-hold", frac, s(h, "label"), &q.map(|q| format!("{} kg", num(round(q)))).unwrap_or("--".into()), None));
+        row = row.child(gauge("loadsheet-hold", frac, s(h, "label"), &q.map(|q| format!("{} {}", num(round(unit.show(q))), unit.name())).unwrap_or("--".into()), None));
     }
     el("div", "loadsheet-deck").child(label("loadsheet-deck-title", "Cargo")).child(row)
 }
 
-fn legend() -> Node {
+fn legend(unit: WeightUnit) -> Node {
     let item = |c: &str, t: &str| el("span", "ll-item").child(el("span", "ll-swatch").style(&format!("background:{c}"))).text(t);
-    el("div", "loadsheet-legend").child(item("#2a2f38", "Empty")).child(item("#4f8fd0", "Partial")).child(item("#d8a23a", "Past 90%")).child(span("ll-note", "Wing tank figures are kg"))
+    el("div", "loadsheet-legend").child(item("#2a2f38", "Empty")).child(item("#4f8fd0", "Partial")).child(item("#d8a23a", "Past 90%")).child(span("ll-note", &format!("Wing tank figures are {}", unit.name())))
 }
 
-fn diagram(page: &Value, vars: &Vars) -> Node {
+fn diagram(page: &Value, vars: &Vars, unit: WeightUnit) -> Node {
     let zones = a(page, "zones");
     let upper: Vec<&Value> = zones.iter().filter(|z| f(z, "deck") == 1.0).collect();
     let main: Vec<&Value> = zones.iter().filter(|z| f(z, "deck") == 0.0).collect();
     el("div", "loadsheet-diagram")
-        .child(el("div", "loadsheet-plane-wrap").child(draw_aircraft(page, vars)).child(legend()))
-        .child(el("div", "loadsheet-cabin").child(deck("Upper deck", &upper, vars)).child(deck("Main deck", &main, vars)).child(holds(page, vars)))
+        .child(el("div", "loadsheet-plane-wrap").child(draw_aircraft(page, vars, unit)).child(legend(unit)))
+        .child(el("div", "loadsheet-cabin").child(deck("Upper deck", &upper, vars)).child(deck("Main deck", &main, vars)).child(holds(page, vars, unit)))
 }
 
 fn seat_order(name: &str, seats: usize, abreast: usize, gaps: &[usize]) -> Vec<(usize, usize)> {
@@ -344,12 +344,17 @@ fn ef_row(lbl: &str, unit: &str, act: &str, target: f64, current: f64) -> Node {
         .child(span("ef-now", &now))
 }
 
+/// A row for a weight the aircraft keeps in kg.
+fn weight_row(lbl: &str, unit: WeightUnit, act: &str, target_kg: f64, current_kg: f64) -> Node {
+    ef_row(lbl, unit.name(), act, unit.show(target_kg), unit.show(current_kg))
+}
+
 fn choice(opts: &[(f64, &str)], act: &str, current: f64) -> Node {
     el("div", "ef-choice").children(opts.iter().map(|(v, t)| button("small", t).class_if("on", round(current) == *v).attr("type", "button").act(&format!("{act}:{}", num(*v)))))
 }
 
 /// The Payload & Fuel tab with the plugin's loadsheet page, its variables and the EFB state values.
-pub fn loadsheet_page(page: &Value, vars: Option<&Vars>, state: &Map<String, Value>, said: &str) -> Node {
+pub fn loadsheet_page(page: &Value, vars: Option<&Vars>, state: &Map<String, Value>, said: &str, unit: WeightUnit) -> Node {
     let v = |k: &str| state.get(k).map(|x| x.as_f64().unwrap_or(f64::NAN)).unwrap_or(f64::NAN);
     let boarding = v("payload/boarding_started") == 1.0;
     let eta = minutes(v("payload/boarding_eta_s"));
@@ -371,9 +376,9 @@ pub fn loadsheet_page(page: &Value, vars: Option<&Vars>, state: &Map<String, Val
     let payload = el("div", "box ef-box")
         .child(label("section-title", "Payload"))
         .child(ef_row("Passengers", "pax", "payload/pax_target", v("payload/pax_desired"), v("payload/pax")))
-        .child(ef_row("Cargo", "kg", "payload/cargo_target_kg", v("payload/cargo_desired_kg"), v("payload/cargo_kg")))
-        .child(ef_row("ZFW", "kg", "payload/zfw_target_kg", v("wb/zfw_desired_kg"), v("wb/zfw_kg")))
-        .child(ef_row("GW", "kg", "payload/gw_target_kg", v("wb/gw_desired_kg"), v("wb/gw_kg")))
+        .child(weight_row("Cargo", unit, "payload/cargo_target_kg", v("payload/cargo_desired_kg"), v("payload/cargo_kg")))
+        .child(weight_row("ZFW", unit, "payload/zfw_target_kg", v("wb/zfw_desired_kg"), v("wb/zfw_kg")))
+        .child(weight_row("GW", unit, "payload/gw_target_kg", v("wb/gw_desired_kg"), v("wb/gw_kg")))
         .child(label("ef-cg", &cg))
         .child(el("div", "ef-row").child(span("label", "Boarding rate")).child(choice(&[(0.0, "Instant"), (1.0, "Fast"), (2.0, "Real")], "efb:payload/boarding_rate", v("payload/boarding_rate"))))
         .child(
@@ -385,13 +390,13 @@ pub fn loadsheet_page(page: &Value, vars: Option<&Vars>, state: &Map<String, Val
         );
     let mut detail = el("div", "box ef-box")
         .child(label("section-title", "Cabin and holds"))
-        .child(ef_row("Weight per passenger", "kg", "payload/pax_weight_kg", v("payload/pax_weight_kg"), f64::NAN))
-        .child(ef_row("Weight per bag", "kg", "payload/bag_weight_kg", v("payload/bag_weight_kg"), f64::NAN));
+        .child(weight_row("Weight per passenger", unit, "payload/pax_weight_kg", v("payload/pax_weight_kg"), f64::NAN))
+        .child(weight_row("Weight per bag", unit, "payload/bag_weight_kg", v("payload/bag_weight_kg"), f64::NAN));
     for (i, h) in a(page, "holds").iter().enumerate() {
         let key = ["fwd", "aft", "bulk"].get(i).copied().unwrap_or("undefined");
         let l = s(h, "label");
         let lbl = if l.to_lowercase().contains("hold") { l.to_string() } else { format!("{l} hold") };
-        detail = detail.child(ef_row(&lbl, "kg", &format!("payload/cargo/{key}/kg_desired"), v(&format!("payload/cargo/{key}/kg_desired")), v(&format!("payload/cargo/{key}/kg"))));
+        detail = detail.child(weight_row(&lbl, unit, &format!("payload/cargo/{key}/kg_desired"), v(&format!("payload/cargo/{key}/kg_desired")), v(&format!("payload/cargo/{key}/kg"))));
     }
     let mut stations = el("div", "ef-stations");
     if !state.is_empty() || vars.is_some() {
@@ -415,7 +420,7 @@ pub fn loadsheet_page(page: &Value, vars: Option<&Vars>, state: &Map<String, Val
     let slider = if v("refuel/target_percent").is_finite() { num(round(v("refuel/target_percent")).clamp(0.0, 100.0)) } else { "50".into() };
     let fuel = el("div", "box ef-box")
         .child(label("section-title", "Fuel"))
-        .child(ef_row("Fuel target", "kg", "refuel/target_kg", v("refuel/target_kg"), v("refuel/total_kg")))
+        .child(weight_row("Fuel target", unit, "refuel/target_kg", v("refuel/target_kg"), v("refuel/total_kg")))
         .child(el("div", "ef-row").child(span("label", "Target")).child(Node::new("input").attr("type", "range").attr("min", "0").attr("max", "100").attr("step", "1").value(&slider).act("range:refuel/target_percent")))
         .child(el("div", "ef-row").child(span("label", "Refuel rate")).child(choice(&[(0.0, "Real"), (1.0, "Fast"), (2.0, "Instant")], "efb:refuel/rate", v("refuel/rate"))))
         .child(
@@ -427,7 +432,7 @@ pub fn loadsheet_page(page: &Value, vars: Option<&Vars>, state: &Map<String, Val
     let sm_vars = vars.unwrap_or(&empty);
     let mut plan = el("div", "box");
     if let Some(vs) = vars {
-        plan = plan.child(diagram(page, vs));
+        plan = plan.child(diagram(page, vs, unit));
     }
     Node::el("div", "page-main")
         .id("loadsheet-content")
@@ -435,4 +440,20 @@ pub fn loadsheet_page(page: &Value, vars: Option<&Vars>, state: &Map<String, Val
         .child(el("div", "ef-grid").child(Node::new("div").child(payload).child(fuel)).child(Node::new("div").child(detail)))
         .child(label("label dim ef-said", said))
         .child(plan)
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn weights_follow_the_unit_and_passengers_do_not() {
+        let state = json!({ "payload/pax_desired": 484.0, "payload/cargo_kg": 21349.0, "wb/zfw_kg": 362_005.0, "wb/gw_kg": 398_910.0, "refuel/total_kg": 36_905.0 });
+        let text = |unit| format!("{:?}", loadsheet_page(&Value::Null, None, state.as_object().unwrap(), "", unit));
+        let (kg, lb) = (text(WeightUnit::Kg), text(WeightUnit::Lb));
+        assert!(kg.contains("now 362,005") && kg.contains("now 398,910"));
+        assert!(lb.contains("now 798,084") && lb.contains("now 879,446") && lb.contains("now 81,362"), "{lb}");
+        assert!(lb.contains("\"484\"") && !lb.contains("\"kg\""));
+    }
 }

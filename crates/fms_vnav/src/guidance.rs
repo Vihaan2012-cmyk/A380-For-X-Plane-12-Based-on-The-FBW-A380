@@ -321,6 +321,9 @@ pub const VPATH_CAPTURE_PROFILE: PathCaptureProfile = PathCaptureProfile {
     max_capture_deviation: 500.0,
 };
 
+const GEOMETRIC_PATH_REJOIN_DEVIATION: f64 = 300.0;
+const GEOMETRIC_PATH_MAX_CORRECTION: f64 = 40.0;
+
 fn ias_or_mach(ias: f64, mach: f64, s: &SpeedData) -> f64 {
     let mach_as_ias = (s.mach_to_kias)(mach);
     if ias > mach_as_ias {
@@ -476,11 +479,18 @@ impl DescentGuidance {
         let hold_active = i.manual_hold_active;
         let target_vertical_speed = rel.current_target_vertical_speed(profile, i.ground_speed);
 
-        self.target_altitude_guidance = i.current_pressure_altitude - linear_deviation;
-        self.update_path_capture_state(linear_deviation, target_vertical_speed, i);
+        self.update_path_capture_state(linear_deviation, target_vertical_speed, on_geometric_path, i);
+        // Rejoining the geometric path from above the correction is limited, so the autothrust keeps some thrust.
+        let correction = if on_geometric_path { linear_deviation.min(GEOMETRIC_PATH_MAX_CORRECTION) } else { linear_deviation };
+        self.target_altitude_guidance = i.current_pressure_altitude - correction;
         let go_off_path = self.path_capture_state == PathCaptureState::OffPath;
 
-        if (!hold_active && go_off_path && linear_deviation > 0.0) || self.is_in_overspeed_condition {
+        // Past DECEL the target drops to the approach speed at once, so the aircraft is "overspeeding" for as long as it slows
+        // down. FlyByWire answers with idle and speed on the elevator, which leaves the path at 2,000 ft/min and does not
+        // stop below it. Slowing down on the path takes idle too, from the autothrust.
+        let overspeed = self.is_in_overspeed_condition && !approach_phase;
+
+        if (!hold_active && go_off_path && linear_deviation > 0.0) || overspeed {
             self.requested_vertical_mode = RequestedVerticalMode::SpeedThrust;
         } else if go_off_path || before_top_of_descent || hold_active {
             if hold_active {
@@ -502,9 +512,16 @@ impl DescentGuidance {
         }
     }
 
-    fn update_path_capture_state(&mut self, linear_deviation: f64, target_vertical_speed: f64, i: &GuidanceInputs) {
+    /// FlyByWire leaves the path at the same 50 ft it captures it at (its `pathDisengagementGain` and `maxOnPathDeviation`
+    /// are never read). The A380 trails the idle path by about that much, so DES went off the path and back every few
+    /// seconds, and the autothrust between THR IDLE and SPEED. Leaving takes those wider limits here. On the geometric
+    /// path a deviation of up to `GEOMETRIC_PATH_REJOIN_DEVIATION` above it, as after a level-off at a constraint, is flown
+    /// off with the speed on the autothrust instead of idle.
+    fn update_path_capture_state(&mut self, linear_deviation: f64, target_vertical_speed: f64, on_geometric_path: bool, i: &GuidanceInputs) {
         let c = &VPATH_CAPTURE_PROFILE;
-        let allow = self.is_path_capture_condition_met(linear_deviation, target_vertical_speed, c.path_capture_gain, i);
+        let rejoin = on_geometric_path && linear_deviation > 0.0 && linear_deviation < GEOMETRIC_PATH_REJOIN_DEVIATION;
+        let allow = rejoin || self.is_path_capture_condition_met(linear_deviation, target_vertical_speed, c.path_capture_gain, i);
+        let stay = allow || linear_deviation.abs() < c.max_on_path_deviation || self.is_path_capture_condition_met(linear_deviation, target_vertical_speed, c.path_disengagement_gain, i);
         match self.path_capture_state {
             PathCaptureState::OffPath => {
                 if allow {
@@ -512,13 +529,12 @@ impl DescentGuidance {
                 }
             }
             PathCaptureState::OnPath => {
-                if linear_deviation.abs() > c.min_capture_deviation && !allow {
+                if !stay {
                     self.path_capture_state = PathCaptureState::OffPath;
                 }
             }
             PathCaptureState::InPathCapture => {
-                let disengage = !self.is_path_capture_condition_met(linear_deviation, target_vertical_speed, c.path_capture_gain, i);
-                if disengage {
+                if !stay {
                     self.path_capture_state = PathCaptureState::OffPath;
                 } else if linear_deviation.abs() < c.min_capture_deviation {
                     self.path_capture_state = PathCaptureState::OnPath;
@@ -604,10 +620,15 @@ impl DescentGuidance {
             self.is_in_overspeed_condition = true;
             self.is_in_underspeed_condition = false;
         }
-        if !self.is_in_underspeed_condition && airspeed < lower_limit {
+        // The engines need 15 to 20 s from idle. FlyByWire asks for thrust at the lower margin only and takes it away 5 kt
+        // later, which gave 221 kt for 250, a burst to 54 % N1 and idle again. Half way to the margin leaves them that
+        // time, and the thrust stays until the idle path is too steep for the target speed.
+        let margins = self.speed_state == SpeedState::TargetAndMargins;
+        let (ask, release) = if margins { ((self.speed_target + lower_limit) / 2.0, self.speed_target.max(lower_limit) + 5.0) } else { (lower_limit, lower_limit + 5.0) };
+        if !self.is_in_underspeed_condition && airspeed < ask {
             self.is_in_underspeed_condition = true;
             self.is_in_overspeed_condition = false;
-        } else if self.is_in_underspeed_condition && airspeed > lower_limit + 5.0 {
+        } else if self.is_in_underspeed_condition && airspeed > release {
             self.is_in_underspeed_condition = false;
         }
     }
@@ -726,7 +747,8 @@ impl LatchedDescentGuidance {
         let hold_active = i.manual_hold_active;
 
         self.target_altitude_guidance = i.current_pressure_altitude - linear_deviation;
-        if (!hold_active && linear_deviation > 200.0) || self.is_in_overspeed_condition {
+        let overspeed = self.is_in_overspeed_condition && p.flight_phase != FlightPhase::Approach;
+        if (!hold_active && linear_deviation > 200.0) || overspeed {
             self.requested_vertical_mode = RequestedVerticalMode::SpeedThrust;
             self.show_descent_latch_on_pfd = false;
         } else if before_top_of_descent || linear_deviation < -200.0 || hold_active {

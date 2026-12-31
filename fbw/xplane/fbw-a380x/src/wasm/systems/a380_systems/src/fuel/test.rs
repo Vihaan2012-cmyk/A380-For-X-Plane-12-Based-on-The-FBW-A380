@@ -264,7 +264,9 @@ fn test_bed() -> FuelTestBed {
 }
 
 fn test_bed_with() -> FuelTestBed {
-    test_bed()
+    let mut test_bed = test_bed();
+    test_bed.set_on_ground(true);
+    test_bed
 }
 
 fn assert_fuel_quantity(
@@ -464,6 +466,26 @@ fn spawn_no_fuel_load_desired_instant_100000() {
         .and_stabilize();
 
     assert_fuel_quantity_100000(&test_bed);
+}
+
+#[test]
+fn fuel_loaded_in_flight_stays_out_of_the_trim_tank() {
+    let trim = |on_ground: bool| {
+        let mut test_bed = test_bed_with();
+        test_bed.set_on_ground(on_ground);
+        let test_bed = test_bed
+            .desired_fuel_100000()
+            .trigger_instant_refuel()
+            .and_run()
+            .and_stabilize();
+        let total: f64 = (0..11).map(|t| test_bed.tank_mass(t).get::<kilogram>()).sum();
+        assert!((total - 100_000.).abs() < 2., "{total}");
+        test_bed
+            .tank_mass(A380FuelTankType::Trim as usize)
+            .get::<kilogram>()
+    };
+    assert!(trim(true) > 1_000.);
+    assert!(trim(false) < 1.);
 }
 
 #[test]

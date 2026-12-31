@@ -63,6 +63,10 @@
      characters: without this the 130px track grew to fit and every field box ran
      past its column. The same guard .ef-grid spells as minmax(0, 1fr). */
   .ef-row > *, .ef-detent > * { min-width: 0; }
+  /* The display's layout takes a grid item's percentage width from the whole row, not its
+     track, so the inputs' width: 100% ran under the next column. */
+  .ef-row input[type=number] { width: 130px; }
+  .ef-detent input[type=number] { width: 100px; }
   .ef-row input[type=range] { grid-column: 2 / span 3; }
   .ef-detent { grid-template-columns: 140px 110px 14px 100px auto; }
   .ef-unit, .ef-now { color: var(--text-dim); font-size: 14px; }
@@ -534,6 +538,9 @@ button.st-cat:hover{background:rgba(255,255,255,0.05);}
 .st-badge.user{color:var(--accent);border-color:var(--accent);}
 .st-ctl{flex:none;display:flex;align-items:center;justify-content:flex-end;}
 .st-inline{display:flex;align-items:center;gap:10px;}
+/* The display's layout gives a range input no width of its own (a browser gives it 129px), so the
+   track was 0px wide: only the knob showed and there was nothing to press or drag. */
+.st-inline input[type=range]{flex:none;width:220px;height:24px;}
 .st-hidden{display:none !important;}
 .st-seg{display:flex;border:1px solid var(--button-line);border-radius:10px;overflow:hidden;}
 .st-seg button{white-space:nowrap;flex:none;height:auto;border:0 !important;border-radius:0 !important;background:transparent;color:var(--text-dim);padding:8px 14px;font:600 12px 'Segoe UI',system-ui,sans-serif;letter-spacing:0.04em;text-transform:none;}

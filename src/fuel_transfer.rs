@@ -170,6 +170,11 @@ pub struct LegacyFuel {
     init_called: bool,
     /// LegacyFuel.ts:68-73 `trimTransfersActiveForFeedTank`, index 1..4.
     trim_transfers_active_for_feed_tank: [bool; 5],
+    /// TRIM TK XFR as last read, and whether the crew has it out of AUTO.
+    trim_xfr_auto: Option<bool>,
+    trim_xfr_manual: bool,
+    /// The next update restarts the transfers (`restart_transfers`).
+    restart_wanted: bool,
     /// LegacyFuel.ts:76-81 `innerAndMidTransfersActiveForFeedTank`, index 1..4.
     inner_and_mid_transfers_active_for_feed_tank: [bool; 5],
     snap: Snapshot,
@@ -181,6 +186,9 @@ impl Default for LegacyFuel {
     }
 }
 
+/// The overhead TRIM TK XFR pushbutton: 1 AUTO, 0 pushed for a manual transfer.
+pub const TRIM_TK_XFR_BUTTON: &str = "A380X_OVHD_FUEL_TRIMTK_XFR_PB_IS_AUTO";
+
 impl LegacyFuel {
     /// LegacyFuel.ts:83-100.
     pub fn new() -> Self {
@@ -189,6 +197,9 @@ impl LegacyFuel {
             refuel_in_progress: false,
             has_init: false,
             init_called: false,
+            trim_xfr_auto: None,
+            trim_xfr_manual: false,
+            restart_wanted: false,
             trim_transfers_active_for_feed_tank: [false; 5],
             inner_and_mid_transfers_active_for_feed_tank: [false; 5],
             snap: Snapshot {
@@ -258,22 +269,18 @@ impl LegacyFuel {
             return;
         }
 
+        self.read_trim_xfr_button(vars);
+        if std::mem::take(&mut self.restart_wanted) {
+            self.restart_transfers(vars, net);
+            return;
+        }
+
         // LegacyFuel.ts:201
         let on_ground = vars.read("SIM ON GROUND") != 0.0;
         if !self.refuel_in_progress && self.snap.refuel_started {
             // LegacyFuel.ts:202-217
             self.refuel_in_progress = true;
-            for index in 1..=NUMBER_OF_TRIGGERS {
-                if self.snap.trigger[index] {
-                    net.handle_key_event("FUELSYSTEM_TRIGGER_OFF", index as u32, 0);
-                }
-            }
-            // "starts at 5 since 1-4 are the engine valves controlled by the engine masters"
-            for index in 5..=NUMBER_OF_VALVES {
-                if !VALVES_TO_SKIP.contains(&index) {
-                    Self::set_valve(net, index, ValveState::Closed);
-                }
-            }
+            self.end_transfers(net);
         } else if self.refuel_in_progress && !self.snap.refuel_started {
             // LegacyFuel.ts:218-221
             self.refuel_in_progress = false;
@@ -428,7 +435,8 @@ impl LegacyFuel {
             }
             // LegacyFuel.ts:420-447
             for (trigger, qty, tank) in [(24, feed1, 1), (25, feed2, 2), (26, feed3, 3), (27, feed4, 4)] {
-                if (qty < 1974.0 && !self.active(trigger) && !self.active(34)) || (qty >= 1975.0 && self.active(trigger)) {
+                let low = qty < 1974.0 || self.trim_xfr_manual;
+                if (low && !self.active(trigger) && !self.active(34)) || (qty >= 1975.0 && !self.trim_xfr_manual && self.active(trigger)) {
                     self.toggle_trigger(net, trigger);
                     if !self.active(trigger) {
                         self.trim_transfers_active_for_feed_tank[tank] = true;
@@ -467,6 +475,12 @@ impl LegacyFuel {
                 }
             }
             // LegacyFuel.ts:568-573
+            // Not in the TS: ending a CG transfer stops the trim tank pumps and
+            // shuts the trim line, so it waits for the trim tank to finish
+            // feeding the feed tanks (which itself moves the CG forward).
+            if self.trim_transfer_running() {
+                return;
+            }
             let cg = self.snap.cg_percent;
             if (cg.value_or(0.0) > cg_target_start && !self.active(43) && !self.active(34))
                 || (cg.value_or(f64::INFINITY) <= cg_target_start - 0.1 && self.active(43))
@@ -515,6 +529,11 @@ impl LegacyFuel {
             for i in 1..5 {
                 self.inner_and_mid_transfers_active_for_feed_tank[i] = false;
             }
+        } else if self.trim_transfer_running() {
+            // Not in the TS: the trim tank reaches the feed tanks through this
+            // junction's option 3; the two options below would take it away
+            // while fuel is left in an inner or mid tank.
+            self.set_junction_option(net, 10, 3);
         } else if right_inner >= 0.1 || left_inner >= 0.1 {
             // "inner tanks arent empty"
             self.set_junction_option(net, 10, 1);
@@ -527,11 +546,65 @@ impl LegacyFuel {
         if (trim < 0.1 && !self.active(34)) || (trim >= 1.0 && self.active(34)) {
             self.toggle_trigger(net, 34);
             if !self.active(34) {
+                let was_transferring = self.trim_transfer_running();
                 for i in 1..5 {
                     self.trim_transfers_active_for_feed_tank[i] = false;
                 }
+                // The trim transfer shut the inner and mid tanks off; what is
+                // still in them goes next (the TS leaves it there).
+                if was_transferring && [left_inner, right_inner, left_mid, right_mid].iter().any(|&q| q >= 1.0) {
+                    self.restart_wanted = true;
+                }
             }
         }
+    }
+
+    /// The overhead TRIM TK XFR pushbutton, which FlyByWire's cockpit has but
+    /// none of its code reads: pushed out of AUTO it sends the trim tank to
+    /// the feed tanks whatever they hold, until it is empty or the button goes
+    /// back to AUTO. Only a push counts, not the value a flight starts with.
+    fn read_trim_xfr_button(&mut self, vars: &mut dyn FuelVars) {
+        let auto = vars.read(TRIM_TK_XFR_BUTTON) != 0.0;
+        if let Some(was) = self.trim_xfr_auto.replace(auto) {
+            if was && !auto {
+                self.trim_xfr_manual = true;
+            } else if auto && std::mem::take(&mut self.trim_xfr_manual) {
+                self.restart_wanted = true;
+            }
+        }
+    }
+
+    /// The trim tank is transferring to the feed tanks: from the first feed
+    /// tank to call for it until the trim tank is empty.
+    fn trim_transfer_running(&self) -> bool {
+        !self.active(34) && self.trim_transfers_active_for_feed_tank.iter().any(|&a| a)
+    }
+
+    /// Ends every transfer and starts the ones the tanks now call for, as a
+    /// refuelling does. FlyByWire's logic only acts when a trigger changes, so
+    /// a tank filled outside a refuelling, or fuel left behind a transfer that
+    /// was cut short, would otherwise never move again.
+    pub fn restart_transfers(&mut self, vars: &mut dyn FuelVars, net: &mut FuelNetwork) {
+        self.end_transfers(net);
+        self.take_snapshot(vars, net);
+        self.check_empty_triggers(net);
+    }
+
+    /// LegacyFuel.ts:202-217.
+    fn end_transfers(&mut self, net: &mut FuelNetwork) {
+        for index in 1..=NUMBER_OF_TRIGGERS {
+            if net.trigger_status(index) {
+                net.handle_key_event("FUELSYSTEM_TRIGGER_OFF", index as u32, 0);
+            }
+        }
+        // "starts at 5 since 1-4 are the engine valves controlled by the engine masters"
+        for index in 5..=NUMBER_OF_VALVES {
+            if !VALVES_TO_SKIP.contains(&index) {
+                Self::set_valve(net, index, ValveState::Closed);
+            }
+        }
+        self.inner_and_mid_transfers_active_for_feed_tank = Default::default();
+        self.trim_transfers_active_for_feed_tank = Default::default();
     }
 
     /// `toggleTrigger` (LegacyFuel.ts:582-586).
@@ -727,8 +800,8 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    const CFG: &str = r"D:\fbw-aircraft\fbw-a380x\src\base\flybywire-aircraft-a380-842\SimObjects\AirPlanes\FlyByWire_A380X\common\config\flight_model.cfg";
-    const FLT_DIR: &str = r"D:\fbw-aircraft\fbw-a380x\src\base\flybywire-aircraft-a380-842\SimObjects\AirPlanes\FlyByWire_A380X\common\flt";
+    const CFG: &str = concat!(env!("FBW_TREE"), "/fbw-a380x/src/base/flybywire-aircraft-a380-842/SimObjects/AirPlanes/FlyByWire_A380X/common/config/flight_model.cfg");
+    const FLT_DIR: &str = concat!(env!("FBW_TREE"), "/fbw-a380x/src/base/flybywire-aircraft-a380-842/SimObjects/AirPlanes/FlyByWire_A380X/common/flt");
 
     #[derive(Default)]
     struct FakeVars {
@@ -748,7 +821,7 @@ mod tests {
     fn network(flt: &str) -> Option<FuelNetwork> {
         let text = std::fs::read_to_string(CFG).ok()?;
         let mut net = FuelNetwork::from_cfg(&text).unwrap();
-        if let Ok(f) = std::fs::read_to_string(format!(r"{FLT_DIR}\{flt}")) {
+        if let Ok(f) = std::fs::read_to_string(format!("{FLT_DIR}/{flt}")) {
             net.apply_flt_state(&f);
         } else {
             for v in [1, 2, 3, 4, 37, 40] {
@@ -926,6 +999,33 @@ mod tests {
         assert!(worst.0 < 300.0, "wings drifted {:.0} gal apart", worst.0);
     }
 
+    /// About 1,000 nm of fuel: the inner tanks, then the outer tanks, go into the feed tanks two at a time.
+    #[test]
+    fn feed_tanks_stay_level_while_the_other_tanks_empty() {
+        let _serial = crate::failures::tests::serial();
+        let mut net = network("cruise.FLT").expect("the A380's flight_model.cfg");
+        for (t, g) in [(1, 1300.0), (3, 0.0), (4, 1800.0), (7, 1800.0), (8, 0.0), (10, 1300.0), (11, 0.0)] {
+            net.set_tank_gallons(t, g);
+        }
+        for f in [2, 5, 6, 9] {
+            net.set_tank_gallons(f, 2950.0);
+        }
+        for e in 12..=16 {
+            net.set_tank_gallons(e, 1.0);
+        }
+        let mut vars = in_flight_vars();
+        let mut fuel = LegacyFuel::new();
+        fuel.init(&mut vars);
+        let mut worst = 0.0f64;
+        while (1..=16).map(|t| net.tank_gallons(t)).sum::<f64>() > 4000.0 {
+            fuel.update(250.0, true, &mut vars, &mut net);
+            net.update(0.25, [1500.0; 4], 0.0);
+            worst = worst.max((net.tank_gallons(5) - net.tank_gallons(6)).abs()).max((net.tank_gallons(2) - net.tank_gallons(9)).abs());
+        }
+        assert!(net.tank_gallons(4) + net.tank_gallons(7) < 1.0 && net.tank_gallons(1) + net.tank_gallons(10) < 1300.0);
+        assert!(worst < 150.0, "feed tanks drifted {worst:.0} gal apart");
+    }
+
     #[test]
     fn trim_transfer_runs_until_trim_tank_is_empty() {
         // `failures::STATE` is process-wide and this test reaches it (directly, or
@@ -992,6 +1092,133 @@ mod tests {
         frames(&mut fuel, &mut vars, &mut net, 2.0, 0.0, |_| {});
         assert!(net.trigger_status(44));
         assert_eq!(net.pump_switch(19), 0);
+    }
+
+    /// Flies `seconds` at cruise burn, with the pumps' inlet cover as
+    /// `fuel.rs` sets it; the feed tanks burn 0.86 kg/s each.
+    fn cruise(fuel: &mut LegacyFuel, vars: &mut FakeVars, net: &mut FuelNetwork, seconds: f64, mut each: impl FnMut(&FuelNetwork)) {
+        let dt = 1. / 15.;
+        for _ in 0..(seconds / dt) as usize {
+            fuel.update(dt * 1000., true, vars, net);
+            for f in [2, 5, 6, 9] {
+                net.set_tank_gallons(f, net.tank_gallons(f) - 0.86 * dt / 3.039);
+                let cover = crate::physics::fluids::collector_cell_cover(net.tank_total_gallons(f) / net.tank_capacity(f), 2.5, 0., 1.);
+                net.set_tank_pump_derate(f, cover);
+            }
+            for t in [1, 3, 4, 7, 8, 10, 11] {
+                net.set_tank_pump_derate(t, crate::physics::fluids::attitude_cover(2.5, 0., 1.));
+            }
+            net.update(dt, [0.0; 4], 0.0);
+            each(net);
+        }
+    }
+
+    fn load(net: &mut FuelNetwork, kg: [f64; 11]) {
+        for (i, kg) in kg.iter().enumerate() {
+            net.set_tank_gallons(i + 1, kg / 3.039);
+        }
+    }
+
+    /// KMIA-KDEN, 2026-12-27: airborne on the feed tanks alone with every pump
+    /// button off, then fuel loaded into the other tanks through X-Plane, then
+    /// the pumps on. The inner tanks stopped feeding feed tanks 2 and 3.
+    #[test]
+    fn fuel_loaded_in_flight_with_the_pumps_off_still_reaches_the_feed_tanks() {
+        let _serial = crate::failures::tests::serial();
+        let Some(mut net) = network("apron.FLT") else { return };
+        load(&mut net, [0., 5650., 0., 0., 5650., 5650., 0., 0., 5650., 0., 0.]);
+        for line in 12..=16 {
+            net.set_tank_gallons(line, 1.0);
+        }
+        let mut vars = in_flight_vars();
+        let mut fuel = LegacyFuel::new();
+        fuel.init(&mut vars);
+        let pumps = |net: &mut FuelNetwork, on: bool| (1..=21).for_each(|c| net.set_fuel_pump_circuit_powered(c, on));
+        pumps(&mut net, false);
+        cruise(&mut fuel, &mut vars, &mut net, 200., |_| {});
+        load(&mut net, [3980., 9000., 0., 11280., 7100., 7100., 11280., 0., 9000., 3980., 9880.]);
+        fuel.restart_transfers(&mut vars, &mut net);
+        cruise(&mut fuel, &mut vars, &mut net, 180., |_| {});
+        pumps(&mut net, true);
+        let mut lowest = f64::MAX;
+        let mut gap = 0f64;
+        cruise(&mut fuel, &mut vars, &mut net, 17_000., |net| {
+            let feeds = [2, 5, 6, 9].map(|t| net.tank_gallons(t) * 3.039);
+            lowest = feeds.iter().fold(lowest, |a, &b| a.min(b));
+            gap = gap.max((feeds[0] - feeds[3]).abs()).max((feeds[1] - feeds[2]).abs());
+        });
+        let kg: Vec<f64> = (1..=11).map(|t| (net.tank_gallons(t) * 3.039).round()).collect();
+        for t in [1, 3, 4, 7, 8, 10, 11] {
+            assert!(net.tank_gallons(t) < 1.0, "tank {t} kept its fuel: {kg:?}");
+        }
+        assert!(lowest > 3000. && gap < 50., "lowest feed {lowest:.0}, gap {gap:.0}: {kg:?}");
+    }
+
+    /// Feed tanks under the trim transfer's start with fuel still in the inner
+    /// tanks: the trim tank empties first, then the inner tanks.
+    #[test]
+    fn a_trim_transfer_is_not_blocked_by_fuel_left_in_the_inner_tanks() {
+        let _serial = crate::failures::tests::serial();
+        let Some(mut net) = network("cruise.FLT") else { return };
+        load(&mut net, [0., 5900., 100., 2500., 5900., 5900., 2500., 100., 5900., 0., 6000.]);
+        let mut vars = in_flight_vars();
+        let mut fuel = LegacyFuel::new();
+        fuel.init(&mut vars);
+        cruise(&mut fuel, &mut vars, &mut net, 1., |_| {});
+        assert!(fuel.trim_transfer_active_for_feed_tank(1));
+        cruise(&mut fuel, &mut vars, &mut net, 5000., |_| {});
+        let kg: Vec<f64> = (1..=11).map(|t| (net.tank_gallons(t) * 3.039).round()).collect();
+        for t in [3, 4, 7, 8, 11] {
+            assert!(net.tank_gallons(t) < 1.0, "tank {t} kept its fuel: {kg:?}");
+        }
+    }
+
+    /// The CG falls through the CG transfer's end target as the trim tank
+    /// empties; ending that transfer must not stop this one.
+    #[test]
+    fn a_trim_transfer_outlasts_the_end_of_a_cg_transfer() {
+        let _serial = crate::failures::tests::serial();
+        let Some(mut net) = network("cruise.FLT") else { return };
+        load(&mut net, [0., 5900., 0., 0., 5900., 5900., 0., 0., 5900., 0., 6000.]);
+        let mut vars = in_flight_vars();
+        let target = LegacyFuel::calculate_cg_target(900.0);
+        let cg = |vars: &mut FakeVars, v: f64| { vars.v.insert("A32NX_FQMS_CENTER_OF_GRAVITY_MAC".into(), Arinc429::to_raw(v as f32, 0b11)); };
+        cg(&mut vars, target - 0.5);
+        let mut fuel = LegacyFuel::new();
+        fuel.init(&mut vars);
+        cruise(&mut fuel, &mut vars, &mut net, 60., |_| {});
+        cg(&mut vars, target - 3.);
+        cruise(&mut fuel, &mut vars, &mut net, 2500., |_| {});
+        assert!(net.tank_gallons(11) < 1.0, "trim tank kept {:.0} gal", net.tank_gallons(11));
+    }
+
+    /// TRIM TK XFR empties the trim tank into full enough feed tanks, stops
+    /// when set back to AUTO, and does nothing before it is pushed.
+    #[test]
+    fn the_trim_tank_transfer_button_empties_the_trim_tank() {
+        let _serial = crate::failures::tests::serial();
+        let Some(mut net) = network("cruise.FLT") else { return };
+        load(&mut net, [3980., 9000., 0., 5400., 9000., 9000., 5400., 0., 9000., 3980., 6000.]);
+        let mut vars = in_flight_vars();
+        let mut fuel = LegacyFuel::new();
+        fuel.init(&mut vars);
+        cruise(&mut fuel, &mut vars, &mut net, 60., |_| {});
+        vars.v.insert(TRIM_TK_XFR_BUTTON.into(), 1.0);
+        cruise(&mut fuel, &mut vars, &mut net, 60., |_| {});
+        let full = net.tank_gallons(11);
+        assert!((full * 3.039 - 6000.).abs() < 1.0);
+        vars.v.insert(TRIM_TK_XFR_BUTTON.into(), 0.0);
+        cruise(&mut fuel, &mut vars, &mut net, 300., |_| {});
+        let part = net.tank_gallons(11);
+        assert!(part < full - 100., "nothing moved in five minutes");
+        vars.v.insert(TRIM_TK_XFR_BUTTON.into(), 1.0);
+        cruise(&mut fuel, &mut vars, &mut net, 300., |_| {});
+        assert!((net.tank_gallons(11) - part).abs() < 5., "AUTO did not stop the transfer");
+        assert!(net.tank_gallons(4) < 5300. / 3.039, "the inner tanks did not take over again");
+        vars.v.insert(TRIM_TK_XFR_BUTTON.into(), 0.0);
+        cruise(&mut fuel, &mut vars, &mut net, 3000., |_| {});
+        assert!(net.tank_gallons(11) < 1.0, "trim tank kept {:.0} gal", net.tank_gallons(11));
+        println!("feeds {:?}", [2, 5, 6, 9].map(|t| net.tank_gallons(t) * 3.039));
     }
 
     #[test]

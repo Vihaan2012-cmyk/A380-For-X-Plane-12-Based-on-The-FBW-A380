@@ -164,6 +164,14 @@ pub fn take_notices() -> Vec<String> {
     NOTICES.lock().map(|mut n| std::mem::take(&mut n.1)).unwrap_or_default()
 }
 
+/// Logs `text`, and shows it on the EFB and, at the next [`show_notices`], on X-Plane's screen.
+pub fn announce(text: String) {
+    if let Ok(mut n) = NOTICES.lock() {
+        n.1.push(text.clone());
+    }
+    crate::notices::post(text);
+}
+
 /// Main thread only: shows queued notices with X-Plane's on-screen message.
 pub fn show_notices() {
     let pending = take_notices();

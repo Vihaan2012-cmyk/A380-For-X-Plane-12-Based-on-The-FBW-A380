@@ -71,6 +71,8 @@ fn stored_units() -> &'static HashMap<String, String> {
             out.entry(name.to_string()).or_insert_with(|| unit.to_string());
         }
         out.entry("ELEVATOR TRIM POSITION".to_string()).or_insert_with(|| "Degrees".to_string());
+        // `fuel_network::tank_weight_lbs`; the FWS asks for kilograms.
+        out.entry("FUELSYSTEM TANK WEIGHT".to_string()).or_insert_with(|| "Pounds".to_string());
         out
     })
 }

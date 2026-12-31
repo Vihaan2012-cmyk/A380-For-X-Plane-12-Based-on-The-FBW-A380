@@ -220,6 +220,7 @@ static EXTRAS_OUT: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 static H_EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static KEYS_IN: Mutex<Vec<(String, Vec<f64>)>> = Mutex::new(Vec::new());
 static FWS_SOUNDS_IN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static FWS_SOUND_STOPS_IN: Mutex<Vec<String>> = Mutex::new(Vec::new());
 const MAX_QUEUED: usize = 256;
 
 fn push_capped<T>(queue: &Mutex<Vec<T>>, items: impl IntoIterator<Item = T>) {
@@ -255,6 +256,11 @@ pub fn coherent_call(name: &str, args_json: &str) -> Option<String> {
 /// GPWS `enqueueSound` keys for the native FWS's sound queue.
 pub fn enqueue_fws_sound(key: &str) {
     push_capped(&FWS_SOUNDS_IN, [key.to_string()]);
+}
+
+/// GPWS `dequeueSound` keys: a repeated callout stops repeating.
+pub fn stop_fws_sound(key: &str) {
+    push_capped(&FWS_SOUND_STOPS_IN, [key.to_string()]);
 }
 
 /// H events the native modules raised, for lib.rs to add to the frame's list.
@@ -766,7 +772,14 @@ const ECP_BUTTONS: [&str; 14] = [
 impl fws::Vars for FwsVars<'_, '_> {
     fn get(&self, name: &str) -> f64 {
         let mut io = self.0.borrow_mut();
-        let value = io.get(name, "number");
+        // The FWS works in degrees and kilograms; read as a plain number an angle comes back in radians
+        // and a tank's fuel in pounds, which kept FEED TK LEVEL LO quiet down to 624 kg instead of 1,375.
+        let unit = match name {
+            "ELEVATOR TRIM POSITION" => "degrees",
+            _ if name.starts_with("FUELSYSTEM TANK WEIGHT:") => "kilogram",
+            _ => "number",
+        };
+        let value = io.get(name, unit);
         match ECP_BUTTON_ALIASES.iter().find(|(n, _)| *n == name) {
             Some((_, alias)) => value.max(io.get(alias, "number")),
             None => value,
@@ -778,6 +791,8 @@ struct FwsModule {
     fws: fws::Fws,
     latest: BTreeMap<String, fws::Out>,
     compared_at: f64,
+    /// The ECAM alerts already logged.
+    alerts: Vec<u32>,
 }
 
 impl FwsModule {
@@ -796,6 +811,15 @@ impl FwsModule {
                 }
             };
             self.latest.insert(name, e.out);
+        }
+        let alerts = self.fws.current_procedures();
+        if ctx.authoritative && alerts != self.alerts {
+            for (ids, others, what) in [(&alerts, &self.alerts, "on"), (&self.alerts, &alerts, "off")] {
+                for id in ids.iter().filter(|id| !others.contains(id)) {
+                    crate::flight_events::say(&format!("ecam: {} ({id}) {what}, flight phase {}", fws::Fws::title(*id), self.fws.flight_phase()));
+                }
+            }
+            self.alerts = alerts;
         }
         s.vars.push((crate::native_shadow_patches::FWS_STARTUP_VAR.to_string(), self.fws.startup_completed() as u8 as f64));
         for (_, e) in self.fws.take_extra() {
@@ -1081,7 +1105,7 @@ impl Natives {
             xpdr: Xpdr { unit: rmp::TransponderUnit::new(), vars: rmp::Vars::new(), started: false },
             amu: Amu::new(),
             btv: Btv { oans: None, with_nav: false },
-            fws: FwsModule { fws: fws::Fws::new(0.), latest: BTreeMap::new(), compared_at: f64::NEG_INFINITY },
+            fws: FwsModule { fws: fws::Fws::new(0.), latest: BTreeMap::new(), compared_at: f64::NEG_INFINITY, alerts: Vec::new() },
             light: Light::new(),
             keys: KeyInterceptor::new(),
             seat: Seat { manager: PilotSeatManager::new(A380X_FLIGHT_DECK), started: false, seat: 0., in_deck: 0. },
@@ -1325,6 +1349,9 @@ pub fn tick(vars: &mut crate::Vars, time: f64, h_events: &[String]) {
         running.natives.rmp_h.extend(h_events.iter().map(|h| h.trim_start_matches("H:").to_string()));
         for key in take(&FWS_SOUNDS_IN) {
             running.natives.fws.fws.enqueue_sound(&key);
+        }
+        for key in take(&FWS_SOUND_STOPS_IN) {
+            running.natives.fws.fws.stop_repeating_sound(&key);
         }
         let mut host = crate::js_bridge::VarsHost::new(vars, &mut running.state, &running.env, time);
         let mut io = LiveIo { host: &mut host, resolved: &mut running.resolved };

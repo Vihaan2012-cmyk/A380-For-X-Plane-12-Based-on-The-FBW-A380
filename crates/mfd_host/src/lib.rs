@@ -38,7 +38,10 @@ impl Mfd {
     pub fn act(&mut self, src: &Sources, act: &str) -> Vec<Out> {
         let (side, a) = act.split_once('|').unwrap_or(("c", act));
         let ui = if side == "f" { &mut self.fo } else { &mut self.capt };
-        input::click(ui, src, a)
+        let before = ui.page();
+        let mut out = input::click(ui, src, a);
+        out.extend(input::page_changed(ui, src, before));
+        out
     }
 
     /// The `data-act` of what the pointer is over.
@@ -71,6 +74,13 @@ impl Mfd {
         true
     }
 
+    /// The wheel over the F-PLN page steps the plan one waypoint, as the KCCU's arrow keys do (not
+    /// in FlyByWire). `None` on other pages.
+    pub fn wheel_fpln(&mut self, src: &Sources, x: f64, dy: f64) -> Option<Vec<Out>> {
+        let ui = if x >= 768. + 110. { &mut self.fo } else { &mut self.capt };
+        (ui.page() == page::Page::Fpln && ui.open.is_none() && dy != 0.).then(|| input::step_fpln(ui, src, dy < 0.))
+    }
+
     /// FBW `shouldBePreflightPhase`: either side shows the active INIT, FUEL&LOAD or PERF page.
     pub fn preflight_page_open(&self) -> bool {
         [&self.capt, &self.fo].iter().any(|u| u.uri.sys == "fms" && u.uri.category == "active" && matches!(u.uri.page.as_str(), "init" | "fuel-load" | "perf"))
@@ -95,7 +105,11 @@ impl Mfd {
         if matches!(key, "UP" | "DOWN") && self.wheel(if fo { 768. + 110. } else { 0. }, if key == "UP" { -33. } else { 33. }) {
             return (true, Vec::new());
         }
-        input::kccu_command(if fo { &mut self.fo } else { &mut self.capt }, src, key)
+        let ui = if fo { &mut self.fo } else { &mut self.capt };
+        let before = ui.page();
+        let (used, mut out) = input::kccu_command(ui, src, key);
+        out.extend(input::page_changed(ui, src, before));
+        (used, out)
     }
 
     pub fn key(&mut self, src: &Sources, db: Option<&dyn NavDatabase>, k: Key) -> (bool, Vec<Out>) {

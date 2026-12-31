@@ -381,3 +381,42 @@ fn static_recordings() {
     }
     eprintln!("static recordings: {} files, EFIS vector sets equal {same}/{total}", files.len());
 }
+
+/// KMIA to KDEN, 27 December 2026: 480 kt over CAASK with a 67 degree turn behind it. The distance to the destination
+/// missed half the turn until the leg was sequenced and jumped by about 3 NM there, and the descent path by 1,000 ft.
+#[test]
+fn the_distance_to_the_end_is_continuous_through_a_fly_by_turn() {
+    for turn in [-67., 67., 20.] {
+        let start = Coord::new(39., -101.);
+        let fix = place_bearing_distance(start, 295., 40.);
+        let end = place_bearing_distance(fix, 295. + turn, 40.);
+        let mut g = Geometry::new(&[
+            PlanElement::Leg(LegInput::initial_fix("START", start)),
+            PlanElement::Leg(LegInput::track_to_fix("FIX", start, fix)),
+            PlanElement::Leg(LegInput::track_to_fix("END", fix, end)),
+        ]);
+        let (mut ppos, mut track, mut active, mut last) = (place_bearing_distance(start, 295., 15.), 295., 1, None::<f64>);
+        for second in 0..600 {
+            if second % 5 == 0 {
+                g.recompute(active, ppos, track, 480., 480.);
+            }
+            if active == 1 && g.should_sequence_leg(1, ppos) {
+                active = 2;
+            }
+            let to_end = g.update_calculated(0, 3)[active].as_ref().unwrap().cumulative_distance_to_end_with_transitions;
+            let distance = g.complete_leg_distance_to_go(active, ppos).unwrap() + to_end;
+            if distance < 5. {
+                break;
+            }
+            if let Some(last) = last {
+                assert!((last - distance - 480. / 3600.).abs() < 0.12, "turn {turn}: {last:.2} to {distance:.2} nm in a second, leg {active}, second {second}");
+            }
+            last = Some(distance);
+            let p = g.guidance_parameters(active, ppos, track, 480., 480.).unwrap();
+            track += (9.81 * p.phi_command.to_radians().tan() / (480. * 0.5144)).to_degrees() + 0.1 * p.track_angle_error - 2. * p.cross_track_error.clamp(-2., 2.);
+            ppos = place_bearing_distance(ppos, track, 480. / 3600.);
+        }
+        assert_eq!(active, 2);
+        assert!(last.unwrap() < 5.3, "turn {turn}: ended {last:?} nm out");
+    }
+}

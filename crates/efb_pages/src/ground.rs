@@ -106,6 +106,7 @@ pub struct ServicesView {
     pub board_eta_s: f64,
     pub fuel_kg: f64,
     pub fuel_target_kg: f64,
+    pub unit: crate::WeightUnit,
     pub refuelling: bool,
     pub departure: String,
     pub running: Vec<Running>,
@@ -644,7 +645,7 @@ fn gs_menu(m: &GroundModel) -> Node {
     } else if v.fuel_target_kg > 0.0 && (v.fuel_kg - v.fuel_target_kg).abs() < 100.0 {
         ("Planned fuel aboard".to_string(), "ok")
     } else {
-        (format!("{:.1} t aboard", v.fuel_kg / 1000.0), "")
+        (format!("{} aboard", v.unit.large(v.fuel_kg)), "")
     };
     let cat = place_state(m, &["cat_m2r", "udcat_u1r"]);
     let stairs = place_state(m, &["stairs_m1l", "stairs_m2l", "stairs_u1l"]);

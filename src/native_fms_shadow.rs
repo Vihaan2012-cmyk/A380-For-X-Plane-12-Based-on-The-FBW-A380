@@ -95,6 +95,16 @@ pub fn stand_at(lat: f64, lon: f64) -> Option<crate::navdata::Stand> {
 static FACILITIES: OnceLock<Arc<SharedNavDb>> = OnceLock::new();
 static NAVDB_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The FMS's and the EFB's navigation database. Their own threads ask it for
+/// the magnetic variation, and X-Plane answers that on its main thread only
+/// (elsewhere it read as 0, so magnetic courses came out true): the World
+/// Magnetic Model answers on any thread.
+pub(crate) fn load_navdb(root: &std::path::Path, ils_from_scenery: bool) -> Result<FmsNavDb, String> {
+    let mut nav = crate::navdata::NavData::load_with(root, ils_from_scenery)?;
+    nav.set_magvar_source(Box::new(crate::wmm::declination));
+    FmsNavDb::new(nav)
+}
+
 fn start_navdb() {
     if NAVDB_STARTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
@@ -102,10 +112,7 @@ fn start_navdb() {
     let Some(root) = crate::xp::system_path() else { return };
     let ils_from_scenery = crate::app_settings::current().ils_from_scenery;
     let spawned = std::thread::Builder::new().name("fms-navdb".into()).spawn(move || {
-        let loaded = crate::navdata::NavData::load_with(&root, ils_from_scenery).and_then(|mut nav| {
-            nav.set_magvar_source(Box::new(|lat, lon| crate::xp::magnetic_variation(lat, lon).map_or(0., f64::from)));
-            FmsNavDb::new(nav)
-        });
+        let loaded = load_navdb(&root, ils_from_scenery);
         match loaded {
             Ok(db) => {
                 let shared = Arc::new(SharedNavDb(Mutex::new(db)));
@@ -254,6 +261,7 @@ struct Running {
     resolved: HashMap<(String, String), Resolved>,
     last_time: Option<f64>,
     real_navdb: bool,
+    pause_at_tod: PauseAtTod,
 }
 
 thread_local! {
@@ -267,6 +275,25 @@ thread_local! {
 pub fn stop() {
     let running = RUNNING.try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut r| r.take())).ok().flatten();
     drop(running);
+}
+
+/// Main thread, outside [`tick`].
+fn with_host<R>(f: impl FnOnce(&mut FmsHost) -> R) -> Option<R> {
+    RUNNING.try_with(|cell| Some(f(&mut cell.try_borrow_mut().ok()?.as_mut()?.host))).ok().flatten()
+}
+
+/// The FMS's plans and performance data, for the EFB.
+pub fn snapshot() -> Option<fms_host::Snapshot> {
+    with_host(|h| h.snapshot()).flatten()
+}
+
+/// Commands from the EFB, as the MFD's pages send theirs.
+pub fn send(commands: Vec<fms_host::HostCommand>) {
+    with_host(|h| {
+        for c in commands {
+            h.send(c);
+        }
+    });
 }
 
 static WIND_ROUTE: Mutex<(Option<f64>, Option<WindRoute>)> = Mutex::new((None, None));
@@ -349,6 +376,56 @@ fn all_fmcs_pulled(vars: &mut Vars) -> bool {
 
 /// Once a sim frame. Returns the K: events the native FMS sent, for the
 /// caller's event loop, when it drives the aircraft ([`applies`]).
+/// The EFB's "Pause at top of descent": pauses X-Plane once, the chosen distance before the FMS's top of descent.
+/// FBW's own (`TodGuidance`) also pauses when the autopilot drops out, which the setting does not say, so it stays off.
+#[derive(Default)]
+struct PauseAtTod {
+    next_check: f64,
+    paused: bool,
+}
+
+impl PauseAtTod {
+    const CLIMB: u8 = 2;
+    const CRUISE: u8 = 3;
+
+    /// The setting's distance, when it is on.
+    fn setting(settings: &serde_json::Map<String, serde_json::Value>) -> Option<f64> {
+        let text = |key: &str| settings.get(key).and_then(serde_json::Value::as_str);
+        let distance = || text("PAUSE_AT_TOD_DISTANCE").and_then(|d| d.trim().parse::<f64>().ok()).filter(|d| d.is_finite());
+        (text("PAUSE_AT_TOD") == Some("ENABLED")).then(|| distance().unwrap_or(10.))
+    }
+
+    /// The distance to the top of descent when it is time to pause. Another top of descent, far ahead again, pauses again.
+    fn due(&mut self, phase: u8, to_go: Option<f64>, setting: impl FnOnce() -> Option<f64>) -> Option<f64> {
+        if !(Self::CLIMB..=Self::CRUISE).contains(&phase) {
+            self.paused = false;
+            return None;
+        }
+        // The setting goes up to 50 NM.
+        let to_go = to_go.filter(|d| *d > 0.)?;
+        if to_go > 80. {
+            self.paused = false;
+        }
+        if self.paused || to_go > 50. || to_go > setting()?.max(1.) {
+            return None;
+        }
+        self.paused = true;
+        Some(to_go)
+    }
+
+    fn tick(&mut self, time: f64, host: &FmsHost) {
+        if time < self.next_check && self.next_check - time <= 1. {
+            return;
+        }
+        self.next_check = time + 1.;
+        let Some(s) = host.snapshot() else { return };
+        let setting = || Self::setting(&crate::efb_native::host::load_settings(&crate::xp::system_path()?));
+        let Some(to_go) = self.due(s.phase, s.perf_live.top_of_descent_nm, setting) else { return };
+        crate::app_settings::native_mode::announce(format!("X-Plane paused {to_go:.0} NM before the top of descent. Press P to resume."));
+        crate::xp::command_once("sim/operation/pause_toggle");
+    }
+}
+
 pub fn tick(vars: &mut Vars, time: f64) -> Vec<(String, f64)> {
     let mut lines = Vec::new();
     let mut writes: Vec<(String, f64)> = Vec::new();
@@ -369,6 +446,7 @@ pub fn tick(vars: &mut Vars, time: f64) -> Vec<(String, f64)> {
             resolved: HashMap::new(),
             last_time: None,
             real_navdb: false,
+            pause_at_tod: PauseAtTod::default(),
         });
         if !running.real_navdb {
             if let Some(db) = NAVDB.get() {
@@ -405,6 +483,7 @@ pub fn tick(vars: &mut Vars, time: f64) -> Vec<(String, f64)> {
             crate::terrain_probe::fms_track_change(v.as_f64());
         }
         running.host.tick(dt_ms, Inputs::from_vars(&mut get));
+        running.pause_at_tod.tick(time, &running.host);
         {
             let mut wind = WIND_ROUTE.lock().unwrap_or_else(|e| e.into_inner());
             if wind.0.map_or(true, |t| time < t || time - t >= 1.0) {
@@ -457,6 +536,29 @@ mod tests {
         s.compare(&out, |_| 1., 11., &mut lines);
         assert!(lines.iter().any(|l| l.starts_with("native shadow: summary fms 1 variables differ")));
         assert!(lines.iter().any(|l| l == "native shadow: summary fms 3 GENERIC_DATA topics"));
+    }
+
+    #[test]
+    fn x_plane_pauses_once_before_the_top_of_descent() {
+        let settings = |text: &str| PauseAtTod::setting(serde_json::from_str::<serde_json::Value>(text).unwrap().as_object().unwrap());
+        assert_eq!(settings("{}"), None, "off until switched on");
+        assert_eq!(settings(r#"{"PAUSE_AT_TOD":"DISABLED","PAUSE_AT_TOD_DISTANCE":"20"}"#), None);
+        assert_eq!(settings(r#"{"PAUSE_AT_TOD":"ENABLED"}"#), Some(10.));
+        assert_eq!(settings(r#"{"PAUSE_AT_TOD":"ENABLED","PAUSE_AT_TOD_DISTANCE":"20"}"#), Some(20.));
+
+        let mut p = PauseAtTod::default();
+        let mut due = |phase, to_go| p.due(phase, to_go, || Some(20.));
+        assert_eq!(due(3, None), None, "no prediction");
+        assert_eq!(due(3, Some(21.)), None);
+        assert_eq!(due(3, Some(19.9)), Some(19.9));
+        assert_eq!(due(3, Some(19.8)), None, "once");
+        assert_eq!(due(3, Some(23.)), None);
+        assert_eq!(due(3, Some(18.)), None, "the top of descent moved a little");
+        assert_eq!(due(4, Some(5.)), None, "descending");
+        assert_eq!(due(2, Some(15.)), Some(15.), "a short second flight, still climbing");
+        assert_eq!(p.due(3, Some(400.), || Some(20.)), None);
+        assert_eq!(p.due(3, Some(20.), || None), None, "switched off");
+        assert_eq!(p.due(3, Some(0.5), || Some(0.)), Some(0.5), "at the top of descent itself");
     }
 
     #[test]

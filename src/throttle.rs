@@ -80,6 +80,61 @@ pub fn reverse_angle(forward: f64, has_reverser: bool) -> f64 {
     }
 }
 
+/// A lever within this of the bottom of its forward travel is at idle.
+const LEVER_IDLE: f64 = 0.02;
+/// Pushing a lever forward by this much ends the idle hold after a stow.
+const STOW_RELEASE_PUSH: f64 = 0.05;
+
+/// One engine's side of X-Plane's reverse commands.
+///
+/// While an engine reverses, `engine_commands.rs` sets its `ENGN_propmode` to
+/// 3, and X-Plane then reports that engine's lever with its sign turned:
+/// forward travel 0.7 reads -0.7. Taken as a lever in the reverse range, that
+/// kept the engine in reverse after the command let go, which kept the
+/// propmode at 3, which kept the sign: the reversers opened and would not
+/// stow until the lever came back to idle.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct ReverseCommand {
+    commanded: bool,
+    /// The sign may be the command's doing, until the ratio reads forward again.
+    turned: bool,
+    /// Stowed on the ground with the lever still forward: idle until it moves. Its lowest travel since.
+    idle_hold: Option<f64>,
+}
+
+impl ReverseCommand {
+    /// X-Plane's ratio with the sign the command gave it taken off again.
+    fn ratio(&mut self, ratio: f64, commanded: bool) -> f64 {
+        // A lever already in reverse before the command is there by the pilot's hand.
+        if commanded && !self.commanded && ratio >= 0. {
+            self.turned = true;
+        } else if !commanded && ratio >= 0. {
+            self.turned = false;
+        }
+        if self.turned {
+            ratio.abs()
+        } else {
+            ratio
+        }
+    }
+
+    /// Whether the lever stays at idle this tick, `ratio` being the corrected
+    /// one. The command let go with the lever still forward would otherwise
+    /// swing the engine from reverse to forward thrust on the runway. Pulling
+    /// the lever to idle, or pushing it forward, hands it back.
+    fn holds_idle(&mut self, ratio: f64, commanded: bool, on_ground: bool) -> bool {
+        if self.commanded && !commanded && on_ground {
+            self.idle_hold = Some(ratio);
+        }
+        self.commanded = commanded;
+        self.idle_hold = match self.idle_hold {
+            Some(lowest) if !commanded && on_ground && ratio > LEVER_IDLE && ratio <= lowest + STOW_RELEASE_PUSH => Some(lowest.min(ratio)),
+            _ => None,
+        };
+        self.idle_hold.is_some()
+    }
+}
+
 /// FlyByWire's default detent configuration (ThrottleAxisMapping.h).
 pub const REV_LO: f64 = -1.00;
 pub const REV_HI: f64 = -0.95;
@@ -496,6 +551,10 @@ pub struct Throttles {
     source_quiet: [f64; 4],
     /// Seconds each reverser has been selecting reverse from its own read-back alone.
     held_by_lever: [f64; 2],
+    reverse_commands: [ReverseCommand; 4],
+    /// The reverse command last tick, logged on change.
+    reverse: u8,
+    on_ground: Option<DataRef>,
     /// Seconds until the cockpit datarefs are looked for again.
     retry: f64,
 }
@@ -554,6 +613,9 @@ impl Throttles {
             source_quiet: [0.; 4],
             retry: 0.,
             held_by_lever: [0.; 2],
+            reverse_commands: [ReverseCommand::default(); 4],
+            reverse: 0,
+            on_ground: xplm.find("sim/flightmodel/failures/onground_any"),
         }
     }
 
@@ -582,6 +644,18 @@ impl Throttles {
         }
         let raw = raw_levers(&raw_axes[AXIS_THROTTLE_1..], self.hardware_levers);
         let reverse = with_outer_engines(REVERSE_TOGGLED.load(Ordering::Relaxed) | REVERSE_HELD.load(Ordering::Relaxed));
+        let on_ground = self.on_ground.is_some_and(|d| xplm.get_i(d) != 0);
+        if reverse != self.reverse {
+            crate::log(&format!("throttle: reverse command {:04b} -> {reverse:04b}, X-Plane ratios {ratio:.3?}, on ground {on_ground}", self.reverse));
+            self.reverse = reverse;
+        }
+        let mut idle_hold = [false; 4];
+        for i in 0..4 {
+            let commanded = reverse & (1 << i) != 0;
+            let r = self.reverse_commands[i].ratio(ratio[i] as f64, commanded);
+            idle_hold[i] = self.reverse_commands[i].holds_idle(r, commanded, on_ground);
+            ratio[i] = r as f32;
+        }
         let hardware: [f64; 8] = std::array::from_fn(|i| if i < 4 { ratio[i] as f64 } else { raw_axes[AXIS_THROTTLE_1 + i - 4] as f64 });
         if TOGA_REQUESTED.swap(false, Ordering::Relaxed) {
             self.toga_latch = Some(hardware);
@@ -651,6 +725,7 @@ impl Throttles {
                     (axis, tla)
                 }
                 None if toga && reverse & (1 << i) == 0 => ((TOGA_LO + TOGA_HI) / 2., TLA_TOGA),
+                None if idle_hold[i] => (axis_for_angle(TLA_IDLE), TLA_IDLE),
                 None => match (&self.calibrated, raw[i]) {
                     (Some(table), Some(r)) if self.calibration.enabled && (self.calibration.reverse_on_axis || ratio[i] >= -0.01 || !HAS_REVERSER[i]) => {
                         if self.lever_waking[i].woken(r) {
@@ -927,6 +1002,105 @@ mod tests {
         run(0x0f, 0);
         assert_eq!(REVERSE_TOGGLED.load(Ordering::Relaxed), 0, "pressing again stows");
     }
+    /// One engine against X-Plane's side of it: the lever's own travel, and the
+    /// propmode the plugin set last tick, which turns the ratio's sign.
+    struct Rig {
+        engine: usize,
+        travel: f64,
+        propmode: i32,
+        command: ReverseCommand,
+        on_ground: bool,
+    }
+
+    impl Rig {
+        fn new(engine: usize, travel: f64) -> Self {
+            Self { engine, travel, propmode: 1, command: ReverseCommand::default(), on_ground: true }
+        }
+
+        fn run(&mut self, commanded: bool, fixed: bool) -> f64 {
+            let has = HAS_REVERSER[self.engine];
+            let mut tla = 0.;
+            for _ in 0..20 {
+                let mut ratio = if self.propmode == 3 { -self.travel } else { self.travel };
+                let mut hold = false;
+                if fixed {
+                    ratio = self.command.ratio(ratio, commanded);
+                    hold = self.command.holds_idle(ratio, commanded, self.on_ground);
+                }
+                let r = if has { ratio } else { ratio.max(0.) };
+                tla = if hold { TLA_IDLE } else { angle_for_axis(&thrust_lever_angle_table(), axis_for_xplane(r), has) };
+                if commanded {
+                    tla = reverse_angle(tla, has);
+                }
+                self.propmode = if tla < 0. { 3 } else { 1 };
+            }
+            tla
+        }
+    }
+
+    /// A landing with the lever in CLB, reverse toggled on, then off.
+    #[test]
+    fn the_reversers_stow_when_the_command_lets_go_with_the_lever_forward() {
+        let mut old = Rig::new(1, 0.70);
+        old.run(true, false);
+        assert!(old.run(false, false) < TLA_REVERSE_IDLE, "without the correction X-Plane's turned sign holds reverse");
+
+        for engine in 0..4 {
+            let mut rig = Rig::new(engine, 0.70);
+            assert!(close(rig.run(false, true), TLA_CLIMB));
+            let reversing = rig.run(true, true);
+            assert!(close(reversing, reverse_angle(TLA_CLIMB, HAS_REVERSER[engine])), "engine {}: {reversing}", engine + 1);
+            assert!(close(rig.run(false, true), TLA_IDLE), "engine {} stows and stays at idle", engine + 1);
+            assert_eq!(rig.propmode, 1);
+            // Retarding through the travel gives no burst of thrust on the way.
+            for travel in [0.6, 0.4, 0.2, 0.0] {
+                rig.travel = travel;
+                assert!(close(rig.run(false, true), TLA_IDLE), "travel {travel}");
+            }
+            rig.travel = 0.3;
+            assert!(rig.run(false, true) > 0., "from idle the lever works again");
+            // And a second landing's worth.
+            assert!(rig.run(true, true) <= TLA_IDLE);
+            assert!(close(rig.run(false, true), TLA_IDLE));
+        }
+    }
+
+    #[test]
+    fn more_lever_gives_more_reverse_while_the_command_is_on() {
+        let mut rig = Rig::new(2, 0.0);
+        assert!(close(rig.run(true, true), TLA_REVERSE_IDLE));
+        rig.travel = 0.7;
+        assert!(close(rig.run(true, true), reverse_angle(TLA_CLIMB, true)));
+        rig.travel = 1.0;
+        assert!(close(rig.run(true, true), TLA_REVERSE));
+    }
+
+    #[test]
+    fn after_a_stow_pushing_the_lever_forward_gives_thrust_at_once() {
+        let mut rig = Rig::new(1, 0.70);
+        rig.run(true, true);
+        assert!(close(rig.run(false, true), TLA_IDLE));
+        rig.travel = 1.0;
+        assert!(close(rig.run(false, true), TLA_TOGA));
+    }
+
+    #[test]
+    fn a_reverse_command_let_go_in_flight_gives_the_thrust_back() {
+        let mut rig = Rig::new(1, 0.70);
+        rig.on_ground = false;
+        rig.run(true, true);
+        assert!(close(rig.run(false, true), TLA_CLIMB));
+    }
+
+    #[test]
+    fn a_lever_with_its_own_reverse_range_still_reverses() {
+        let mut command = ReverseCommand::default();
+        for commanded in [false, true, false] {
+            assert_eq!(command.ratio(-0.5, commanded), -0.5);
+            assert!(!command.holds_idle(-0.5, commanded, true));
+        }
+    }
+
     #[test]
     fn x_planes_reverse_command_turns_the_forward_travel_into_reverse() {
         assert!(close(reverse_angle(TLA_IDLE, true), TLA_REVERSE_IDLE));

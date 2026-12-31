@@ -4,8 +4,11 @@
 
 use systems::simulation::{SimulatorReaderWriter, VariableIdentifier, VariableRegistry};
 
+use std::ffi::{c_int, c_void};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use crate::throttle::Cockpit;
-use crate::xp::{DataRef, Xplm};
+use crate::xp::{CommandRef, DataRef, Xplm};
 use crate::Vars;
 
 const STICK_X: &str = "fbw/cockpit/yoke_lever_stick1_l_r";
@@ -83,6 +86,47 @@ impl Drag {
     }
 }
 
+/// X-Plane's speedbrake commands, which its keys and joystick buttons send.
+/// The plugin carries them out itself, as it does the flap and gear commands.
+const SPEEDBRAKE_COMMANDS: [&str; 5] = [
+    "sim/flight_controls/speed_brakes_down_all",
+    "sim/flight_controls/speed_brakes_up_all",
+    "sim/flight_controls/speed_brakes_toggle",
+    "sim/flight_controls/speed_brakes_down_one",
+    "sim/flight_controls/speed_brakes_up_one",
+];
+
+/// One press of the single step commands: a quarter of the lever's travel.
+const STEP: f32 = 0.25;
+
+/// The carried-out command waiting for the next tick: its index plus one, 0 for none.
+static REQUESTED: AtomicUsize = AtomicUsize::new(0);
+
+/// Where the command puts X-Plane's handle from `now`. The first step out of
+/// armed extends rather than only disarming; a step in stops at retracted and
+/// leaves an armed handle armed.
+fn commanded_handle(command: usize, now: f32) -> f32 {
+    match command {
+        0 => 1.,
+        1 => 0.,
+        2 if now > 0. => 0.,
+        2 => 1.,
+        3 => (((now.max(0.) + 0.01) / STEP).floor() * STEP + STEP).min(1.),
+        _ if now < 0. => now,
+        _ => (((now - 0.01) / STEP).ceil() * STEP - STEP).max(0.),
+    }
+}
+
+/// Ticks after a command until the log says where the handle ended up.
+const REPORT_TICKS: u32 = 60;
+
+unsafe extern "C" fn on_speedbrake_command(_command: CommandRef, phase: c_int, refcon: *mut c_void) -> c_int {
+    if phase == 0 {
+        REQUESTED.store(refcon as usize + 1, Ordering::Relaxed);
+    }
+    0
+}
+
 pub struct CockpitLevers {
     stick_x: VariableIdentifier,
     stick_y: VariableIdentifier,
@@ -92,12 +136,21 @@ pub struct CockpitLevers {
     speedbrake: Cockpit,
     drag: Drag,
     xplane_speedbrake: Option<DataRef>,
+    commands: Vec<(CommandRef, usize)>,
+    /// A command carried out: its index, the handle before it and the ticks
+    /// until the log says where the handle ended up.
+    reported: Option<(usize, f32, u32)>,
     fo_stick: [Option<DataRef>; 2],
     ticks: u32,
 }
 
 impl CockpitLevers {
     pub fn new(vars: &mut Vars, xplm: &Xplm) -> Self {
+        let commands: Vec<(CommandRef, usize)> =
+            SPEEDBRAKE_COMMANDS.iter().enumerate().filter_map(|(i, name)| Some((xplm.create_command(name, "")?, i))).collect();
+        for &(command, i) in &commands {
+            xplm.register_command_handler(command, on_speedbrake_command, i as *mut c_void);
+        }
         Self {
             stick_x: vars.get("SIDESTICK_POSITION_X".into()),
             stick_y: vars.get("SIDESTICK_POSITION_Y".into()),
@@ -107,8 +160,26 @@ impl CockpitLevers {
             speedbrake: Cockpit::new(SPEEDBRAKE),
             drag: Drag::default(),
             xplane_speedbrake: xplm.find("sim/cockpit2/controls/speedbrake_ratio"),
+            commands,
+            reported: None,
             fo_stick: [None; 2],
             ticks: 0,
+        }
+    }
+
+    pub fn release(&mut self, xplm: &Xplm) {
+        for (command, i) in self.commands.drain(..) {
+            xplm.unregister_command_handler(command, on_speedbrake_command, i as *mut c_void);
+        }
+    }
+
+    fn report(&mut self, xplm: &Xplm, handle: DataRef) {
+        let Some((command, before, ticks)) = &mut self.reported else { return };
+        *ticks -= 1;
+        if *ticks == 0 {
+            let lever = self.speedbrake.dataref.map(|d| xplm.get_f(d));
+            crate::log(&format!("speedbrake: {} carried out, handle {before:.2} then {:.2}, lever {lever:.2?}", SPEEDBRAKE_COMMANDS[*command], xplm.get_f(handle)));
+            self.reported = None;
         }
     }
 
@@ -134,6 +205,18 @@ impl CockpitLevers {
         if !(look || self.speedbrake.dataref.is_some()) {
             return;
         }
+        if let Some(d) = self.xplane_speedbrake {
+            self.report(xplm, d);
+            if let Some(command) = REQUESTED.swap(0, Ordering::Relaxed).checked_sub(1) {
+                let before = xplm.get_f(d);
+                let handle = commanded_handle(command, before);
+                xplm.set_f(d, handle);
+                self.drag = Drag::default();
+                self.reported = Some((command, before, REPORT_TICKS));
+                self.speedbrake.write(xplm, speedbrake_fraction(handle < 0., handle as f64) as f32);
+                return;
+            }
+        }
         match self.drag.step(self.speedbrake.moved(xplm)) {
             Step::Send(lever) => {
                 if let Some(d) = self.xplane_speedbrake {
@@ -152,6 +235,7 @@ impl CockpitLevers {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::prim::SimReadings;
 
     #[test]
     fn the_sidestick_sits_mid_clip_when_centred() {
@@ -192,5 +276,119 @@ mod tests {
             let back = xplane_speedbrake_for_lever(speedbrake_fraction(false, handle));
             assert!((back - handle).abs() < 1e-12, "{handle} -> {back}");
         }
+    }
+
+    const RATIO: &str = "sim/cockpit2/controls/speedbrake_ratio";
+
+    /// The lever and handle in a simulated X-Plane, with the plugin's own
+    /// reading of the handle into the spoiler variables.
+    struct Rig {
+        xplm: &'static Xplm,
+        vars: Vars,
+        levers: CockpitLevers,
+        lever: DataRef,
+        ratio: DataRef,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            REQUESTED.store(0, Ordering::Relaxed);
+            let xplm: &'static Xplm = Box::leak(Box::new(Xplm::memory()));
+            let mut vars = Vars::new(xplm);
+            let levers = CockpitLevers::new(&mut vars, xplm);
+            let (lever, ratio) = (xplm.find(SPEEDBRAKE).unwrap(), xplm.find(RATIO).unwrap());
+            let mut rig = Self { xplm, vars, levers, lever, ratio };
+            rig.ticks(3);
+            rig
+        }
+
+        fn ticks(&mut self, n: usize) {
+            for _ in 0..n {
+                let (armed, handle) = SimReadings::spoilers_from_xplane(self.xplm.get_f(self.ratio) as f64);
+                self.vars.write(&self.levers.armed, armed as u8 as f64);
+                self.vars.write(&self.levers.handle, handle);
+                self.levers.update(&mut self.vars, self.xplm);
+            }
+        }
+
+        fn drag(&mut self, to: f32) {
+            self.xplm.set_f(self.lever, to);
+            self.ticks(DRAG_REST_TICKS as usize + 5);
+        }
+
+        fn command(&mut self, name: &str) -> c_int {
+            let i = SPEEDBRAKE_COMMANDS.iter().position(|c| c.ends_with(name)).unwrap();
+            unsafe { on_speedbrake_command(std::ptr::null_mut(), 0, i as *mut c_void) }
+        }
+
+        /// A key: the plugin moves the handle.
+        fn key(&mut self, name: &str) {
+            assert_eq!(self.command(name), 0, "X-Plane must not carry it out as well");
+            self.ticks(5);
+        }
+
+        fn at(&self) -> (f32, f32) {
+            (self.xplm.get_f(self.ratio), self.xplm.get_f(self.lever))
+        }
+    }
+
+    // One test: the command flag is shared, and tests run side by side.
+    #[test]
+    fn the_speedbrake_keys_work_after_the_lever_was_dragged() {
+        let retracted = RETRACTED as f32;
+        let mut rig = Rig::new();
+        rig.key("down_all");
+        assert_eq!(rig.at(), (1., 1.), "extend, never dragged");
+        rig.key("up_all");
+        assert_eq!(rig.at(), (0., retracted), "retract, never dragged");
+
+        rig.drag(0.);
+        assert_eq!(rig.at(), (-0.5, 0.), "armed by hand");
+        rig.key("down_all");
+        assert_eq!(rig.at(), (1., 1.), "extend after arming by hand");
+        rig.key("up_all");
+        assert_eq!(rig.at(), (0., retracted), "retract");
+
+        rig.drag(1.);
+        assert_eq!(rig.at(), (1., 1.), "out by hand");
+        rig.key("up_all");
+        assert_eq!(rig.at(), (0., retracted), "retract after extending by hand");
+
+        rig.key("toggle");
+        assert_eq!(rig.at(), (1., 1.), "toggle out");
+        rig.key("toggle");
+        assert_eq!(rig.at(), (0., retracted), "toggle in");
+        rig.drag(0.);
+        rig.key("toggle");
+        assert_eq!(rig.at(), (1., 1.), "toggle from armed by hand");
+        rig.drag(0.);
+        rig.key("up_one");
+        assert_eq!(rig.at(), (-0.5, 0.), "a step in leaves armed alone");
+        for (key, handle) in [("down_one", 0.25), ("down_one", 0.5), ("down_one", 0.75), ("down_one", 1.), ("down_one", 1.)] {
+            rig.key(key);
+            assert_eq!(rig.at(), (handle, speedbrake_fraction(false, handle as f64) as f32), "steps out of armed");
+        }
+        for handle in [0.75, 0.5, 0.25, 0., 0.] {
+            rig.key("up_one");
+            assert_eq!(rig.at(), (handle, speedbrake_fraction(false, handle as f64) as f32), "steps in");
+        }
+        // From between two steps, to the next one.
+        rig.drag(speedbrake_fraction(false, 0.8) as f32);
+        rig.key("down_one");
+        assert_eq!(rig.at().0, 1.);
+        rig.drag(speedbrake_fraction(false, 0.8) as f32);
+        rig.key("up_one");
+        assert_eq!(rig.at().0, 0.75);
+
+        // A key while the mouse still holds the lever wins.
+        rig.xplm.set_f(rig.lever, 0.);
+        rig.ticks(2);
+        rig.key("down_one");
+        assert_eq!(rig.at(), (0.25, speedbrake_fraction(false, 0.25) as f32));
+
+        // A hardware axis still moves the handle after a key.
+        rig.xplm.set_f(rig.ratio, 0.6);
+        rig.ticks(5);
+        assert_eq!(rig.at(), (0.6, speedbrake_fraction(false, 0.6f32 as f64) as f32));
     }
 }

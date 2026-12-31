@@ -301,3 +301,21 @@ fn an_approach_ending_away_from_the_runway_ends_the_plan_at_its_missed_approach_
     assert_ne!(leg(plan, destination).definition.waypoint_descriptor, Some(fms::plan::DESCRIPTOR_RUNWAY));
     assert_eq!(leg(plan, destination).leg_type, LegType::CF);
 }
+
+/// The descent path only takes altitude limits from legs marked for descent.
+#[test]
+fn closing_the_gap_before_an_approach_keeps_its_first_fix_a_descent_constraint() {
+    let db = fixture_database();
+    let mut fms = Fms::new();
+    let plan = PlanRef::Uplink;
+    fms.execute(&db, Command::NewCityPair { from: "EGLL".into(), to: "KJFK".into(), alternate: None, plan }).unwrap();
+    fms.execute(&db, Command::SetApproach { id: Some("PK6KJFKVORDME 04R".into()), plan, alternate: false }).unwrap();
+    let p = fms.plan(plan).unwrap();
+    let gap = (0..p.leg_count()).rev().find(|i| p.element_at(*i).is_some_and(Element::is_disco) && *i < p.first_missed_approach_leg_index()).expect("a gap before the approach");
+    let first = p.leg_at(gap + 1).unwrap().clone();
+    assert_eq!(first.constraint_type, fms::plan::CONSTRAINT_DES);
+
+    fms.execute(&db, Command::DeleteElementAt { index: gap, insert_discontinuity: false, plan }).unwrap();
+    let joined = fms.plan(plan).unwrap().leg_at(gap).unwrap();
+    assert_eq!((joined.ident.as_str(), joined.constraint_type), (first.ident.as_str(), fms::plan::CONSTRAINT_DES));
+}

@@ -305,6 +305,46 @@ pub fn split_payload(payload_kg: f64, pax_weight_kg: f64, bag_weight_kg: f64) ->
     (pax as i64, cargo)
 }
 
+/// How long X-Plane's payload must hold still before it is taken over.
+const XPLANE_PAYLOAD_SETTLE_S: f64 = 2.;
+/// Movement within this is fuel burn and rounding between X-Plane's totals.
+const XPLANE_PAYLOAD_STEADY_KG: f64 = 100.;
+
+/// Watches for a payload that X-Plane carries and the loadsheet does not know about.
+///
+/// `weight_balance.rs` leaves X-Plane's own payload alone until the loadsheet has one. Until
+/// then the FMS, the PRIMs and the EFB work from an empty aircraft while X-Plane flies a loaded
+/// one (62 t more in a user's flight, so every approach speed was about 10 kt low).
+#[derive(Default)]
+struct XplanePayload {
+    /// The loadsheet has had a payload or the crew is boarding: X-Plane follows it from then on.
+    owned: bool,
+    candidate_kg: f64,
+    steady_s: f64,
+}
+
+impl XplanePayload {
+    /// The payload to load, once.
+    fn step(&mut self, xplane_kg: f64, loadsheet_kg: f64, boarding: bool, delta: f64) -> Option<f64> {
+        let least = crate::weight_balance::MIN_REPORTED_PAYLOAD_LB * crate::weight_balance::LB_TO_KG;
+        self.owned |= boarding || loadsheet_kg > least;
+        if self.owned || xplane_kg <= least {
+            self.steady_s = 0.;
+            return None;
+        }
+        if self.steady_s == 0. || (xplane_kg - self.candidate_kg).abs() > XPLANE_PAYLOAD_STEADY_KG {
+            self.candidate_kg = xplane_kg;
+            self.steady_s = 0.;
+        }
+        self.steady_s += delta;
+        if self.steady_s < XPLANE_PAYLOAD_SETTLE_S {
+            return None;
+        }
+        self.owned = true;
+        Some(xplane_kg)
+    }
+}
+
 /// calculateBoardingTime (A380Payload.tsx:510-548), seconds.
 pub fn boarding_seconds(rate: BoardingRate, doors_open: u32, pax_diff: f64, cargo_diff_kg: f64) -> f64 {
     let multiplier = match rate {
@@ -569,6 +609,8 @@ struct Ids {
 struct Refs {
     groundspeed: Option<DataRef>,
     engines_running: Option<DataRef>,
+    mass_total: Option<DataRef>,
+    mass_fuel: Option<DataRef>,
     gpu_on: Option<DataRef>,
     pushback_attached: Option<DataRef>,
 }
@@ -701,6 +743,7 @@ pub struct Efb {
     /// Seconds until boarding starts after a deboard request (the page's
     /// 500 ms timeout, A380Payload.tsx:483-485).
     deboard_in: Option<f64>,
+    xplane_payload: XplanePayload,
     /// A cold start on the ground (apron or hangar) begins with every ground
     /// power unit plugged in and available, its EXT PWR pushbuttons off.
     ext_power_at_start: bool,
@@ -845,6 +888,8 @@ impl Efb {
             refs: Refs {
                 groundspeed: xplm.find("sim/flightmodel/position/groundspeed"),
                 engines_running: xplm.find("sim/flightmodel/engine/ENGN_running"),
+                mass_total: xplm.find("sim/flightmodel/weight/m_total"),
+                mass_fuel: xplm.find("sim/flightmodel/weight/m_fuel_total"),
                 gpu_on: xplm.find("sim/cockpit2/electrical/GPU_generator_on"),
                 pushback_attached: xplm.find("sim/aircraft/overflow/pushback_attached"),
             },
@@ -866,6 +911,7 @@ impl Efb {
             age_s: 0.,
             spawn_epoch_seen: crate::spawn::epoch(),
             deboard_in: None,
+            xplane_payload: XplanePayload::default(),
             ext_power_at_start: true,
             power_logged: SettledLine::default(),
             satcom_generation: u64::MAX,
@@ -991,6 +1037,7 @@ impl Efb {
         let attached = self.refs.pushback_attached.is_some_and(|d| xplm.get_i(d) != 0);
 
         self.update_ground(vars, xplm, doors, on_ground, attached, groundspeed_ms * KT_PER_MS, delta);
+        self.take_xplane_payload(vars, xplm, delta);
         self.update_payload(vars, doors, on_ground, running[0] != 0 || running[3] != 0, running[..4].iter().any(|&r| r != 0), delta);
         self.update_refuel(vars, on_ground, running[..4].iter().any(|&r| r != 0));
         self.update_other(vars);
@@ -1180,6 +1227,28 @@ impl Efb {
         self.set_setting(vars, Self::setting_index("REFUEL_RATE_SETTING"), refuel_rate);
         vars.write(&self.ids.boarding_started, 1.);
         vars.write(&self.ids.refuel_started, 1.);
+    }
+
+    /// Puts X-Plane's own payload on the loadsheet, as passengers and cargo already aboard.
+    fn take_xplane_payload(&mut self, vars: &mut Vars, xplm: &Xplm, delta: f64) {
+        let (Some(total), Some(fuel)) = (self.refs.mass_total, self.refs.mass_fuel) else { return };
+        let xplane_kg = xplm.get_f(total) as f64 - xplm.get_f(fuel) as f64 - self.empty_weight_kg;
+        let (pw, bw) = (vars.read(&self.ids.pax_weight), vars.read(&self.ids.bag_weight));
+        let aboard = |vars: &mut Vars, seats: &[VariableIdentifier], cargo: &[VariableIdentifier]| {
+            let pax: u32 = seats.iter().zip(SEAT_STATIONS).map(|(id, s)| SeatFlags::from_value(vars.read(id), s.1).count()).sum();
+            pax as f64 * pw + cargo.iter().map(|id| vars.read(id)).sum::<f64>()
+        };
+        let loaded = aboard(vars, &self.ids.seats, &self.ids.cargo).max(aboard(vars, &self.ids.seats_desired, &self.ids.cargo_desired));
+        let boarding = vars.read(&self.ids.boarding_started) != 0.;
+        let Some(kg) = self.xplane_payload.step(xplane_kg, loaded, boarding, delta) else { return };
+        let (pax, cargo) = split_payload(kg, pw, bw);
+        self.target_pax(vars, pax);
+        self.target_cargo(vars, pax, cargo);
+        for (now, desired) in self.ids.seats.iter().zip(&self.ids.seats_desired).chain(self.ids.cargo.iter().zip(&self.ids.cargo_desired)) {
+            let v = vars.read(desired);
+            vars.write(now, v);
+        }
+        crate::log(&format!("loadsheet: took X-Plane's own payload of {kg:.0} kg as {pax} passengers with bags and {cargo:.0} kg of cargo"));
     }
 
     fn update_payload(&mut self, vars: &mut Vars, doors: &Doors, on_ground: bool, eng_1_or_4: bool, engine_running: bool, delta: f64) {
@@ -1603,6 +1672,70 @@ mod tests {
         assert_eq!(split_payload(40_000., 84., 20.), (385, 0.));
         assert_eq!(split_payload(40_050., 84., 20.), (385, 10.));
         assert_eq!(split_payload(-5., 84., 20.), (0, 0.));
+    }
+
+    #[test]
+    fn xplanes_own_payload_goes_on_the_loadsheet_once() {
+        let mut p = XplanePayload::default();
+        // An empty X-Plane aircraft has nothing to take over.
+        assert_eq!(p.step(1., 0., false, 5.), None);
+        // Still loading, then steady but for the fuel burn.
+        assert_eq!(p.step(30_000., 0., false, 1.5), None);
+        assert_eq!(p.step(61_990., 0., false, 1.5), None);
+        assert_eq!(p.step(61_985., 0., false, 1.), Some(61_985.));
+        // The EFB unloading everything afterwards is the crew's decision.
+        assert_eq!(p.step(61_985., 0., false, 10.), None);
+
+        let (pax, cargo) = split_payload(61_985., 84., 20.);
+        let holds = set_target_cargo(pax, cargo, 20.).iter().sum::<f64>();
+        assert!((pax as f64 * 84. + holds - 61_985.).abs() <= 1., "{pax} passengers and {holds} kg");
+    }
+
+    /// What `take_xplane_payload` writes, read back through FlyByWire's own payload system.
+    #[test]
+    fn a_payload_taken_from_xplane_reaches_the_airframe_weight() {
+        use crate::aspects::test_vars::TestVars;
+        use a380_systems::A380;
+        use systems::simulation::Simulation;
+
+        let mut vars = TestVars::default();
+        vars.set("TOTAL WEIGHT", 800_000.);
+        vars.set("SIM ON GROUND", 1.);
+        vars.set("A32NX_WB_PER_PAX_WEIGHT", 84.);
+        vars.set("A32NX_WB_PER_BAG_WEIGHT", 20.);
+        let mut sim = Simulation::new(systems::simulation::StartState::Apron, A380::new, &mut vars);
+        let mut t = 0.;
+        let mut run = |vars: &mut TestVars| {
+            for _ in 0..20 {
+                sim.tick(std::time::Duration::from_millis(50), t, vars);
+                t += 0.05;
+            }
+            vars.value("A32NX_AIRFRAME_ZFW")
+        };
+        let empty = run(&mut vars);
+
+        let (pax, cargo) = split_payload(61_985., 84., 20.);
+        let mut flags: [SeatFlags; 14] = std::array::from_fn(|i| SeatFlags { bits: 0, seats: SEAT_STATIONS[i].1 });
+        set_target_pax(&mut flags, pax, &mut Random::new(1));
+        for ((name, _), f) in SEAT_STATIONS.iter().zip(flags) {
+            vars.set(&format!("A32NX_{name}"), f.value());
+            vars.set(&format!("A32NX_{name}_DESIRED"), f.value());
+        }
+        for ((name, _, _), kg) in CARGO_STATIONS.iter().zip(set_target_cargo(pax, cargo, 20.)) {
+            vars.set(&format!("A32NX_{name}"), kg);
+            vars.set(&format!("A32NX_{name}_DESIRED"), kg);
+        }
+        let loaded = run(&mut vars);
+        assert!((loaded - empty - 61_985.).abs() < 20., "{empty} -> {loaded}");
+    }
+
+    #[test]
+    fn a_payload_on_the_loadsheet_is_left_alone() {
+        let mut p = XplanePayload::default();
+        assert_eq!(p.step(62_000., 40_000., false, 10.), None);
+        assert_eq!(p.step(62_000., 0., false, 10.), None);
+        let mut p = XplanePayload::default();
+        assert_eq!(p.step(62_000., 0., true, 10.), None, "boarding has started");
     }
 
     #[test]

@@ -327,6 +327,10 @@ impl RefuelApplication {
             // TODO FIXME: Add values from either MFD (or EFB)
             refuel_panel_input.target_zero_fuel_weight(),
             refuel_panel_input.target_zero_fuel_weight_cg_mac(),
+            // Fuel loaded in flight goes to the wing tanks: the trim tank could not
+            // be emptied again before the descent.
+            (!context.is_on_ground())
+                .then(|| fuel_system.tank_mass(A380FuelTankType::Trim as usize)),
         );
 
         if !context.is_sim_ready() {
@@ -431,6 +435,7 @@ impl RefuelApplication {
         total_desired_fuel: Mass,
         zero_fuel_weight: Mass,
         zero_fuel_weight_cg_percent_mac: f64,
+        trim_fuel_limit: Option<Mass>,
     ) -> HashMap<A380FuelTankType, Mass> {
         // Note: Does not account for non-fixed H-ARM
 
@@ -451,6 +456,7 @@ impl RefuelApplication {
             zero_fuel_weight,
             zero_fuel_weight_cg_percent_mac,
         );
+        let trim_fuel = trim_fuel_limit.map_or(trim_fuel, |limit| trim_fuel.min(limit));
 
         let wing_fuel = total_desired_fuel - trim_fuel;
 

@@ -377,6 +377,54 @@ fn hyd_deflection_to_msfs_deflection(hyd: f64, min_angle: f64, max_angle: f64) -
 
 const FMS_SPEED_MODE_HOLD_S: f64 = 1.;
 
+/// Follows a radio altimeter's word with the inertial vertical speed between its samples, which come every 80 ms.
+///
+/// The flare law differentiates the radio altitude and fixes the whole flare on that rate in the tick it engages.
+/// Fed the bare steps, a -780 fpm descent reads anywhere from -350 to -1,200 fpm there: KEWR 04L, 27 December 2026,
+/// the nose went down as the flare began and the aircraft touched down at -818 fpm (src/approach_sim.rs).
+#[derive(Clone, Copy, Default)]
+struct RaSmoother {
+    state: Option<RaTrack>,
+}
+
+#[derive(Clone, Copy)]
+struct RaTrack {
+    word: f32,
+    age_s: f64,
+    /// The word carried on with the vertical speed, and the smoothed height.
+    carried_ft: f64,
+    smoothed_ft: f64,
+}
+
+impl RaSmoother {
+    const TAU_S: f64 = 0.4;
+    /// A word that has not changed for this long is the height, not a step on the way.
+    const CARRY_S: f64 = 0.2;
+    /// Terrain and lost echoes step further than this; follow them at once.
+    const JUMP_FT: f64 = 15.;
+
+    fn step(&mut self, word: BaseArinc429, vertical_speed_fpm: BaseArinc429, dt: f64) -> BaseArinc429 {
+        if word.SSM != SSM_NO || vertical_speed_fpm.SSM != SSM_NO {
+            self.state = None;
+            return word;
+        }
+        let climbed_ft = vertical_speed_fpm.Data as f64 / 60. * dt;
+        let new = RaTrack { word: word.Data, age_s: 0., carried_ft: word.Data as f64, smoothed_ft: word.Data as f64 };
+        let mut t = self.state.map_or(new, |t| RaTrack { smoothed_ft: t.smoothed_ft + climbed_ft, ..t });
+        if word.Data != t.word {
+            t = RaTrack { smoothed_ft: t.smoothed_ft, ..new };
+        } else if self.state.is_some() {
+            t.age_s += dt;
+            t.carried_ft = if t.age_s <= Self::CARRY_S { t.carried_ft + climbed_ft } else { new.carried_ft };
+        }
+        let gap = t.carried_ft - t.smoothed_ft;
+        t.smoothed_ft = if gap.abs() > Self::JUMP_FT { t.carried_ft } else { t.smoothed_ft + gap * dt / (dt + Self::TAU_S) };
+        self.state = Some(t);
+        BaseArinc429 { Data: t.smoothed_ft as f32, ..word }
+    }
+}
+
+
 /// One FCU channel, PRIM or SEC input and output, as FlyByWireInterface keeps
 /// them between functions and ticks (FlyByWireInterface.h:110-147).
 pub struct Prims {
@@ -404,6 +452,7 @@ pub struct Prims {
     fadec_buses: [BaseEec; 4],
 
     ra: [BaseRaBus; 3],
+    ra_smoothers: [RaSmoother; 3],
     lgciu: [BaseLgciuBus; 2],
     sfcc: [BaseSfccBus; 2],
     ils: [BaseIlsBus; 2],
@@ -469,6 +518,7 @@ impl Prims {
             fcu_buses: Default::default(),
             fadec_buses: Default::default(),
             ra: Default::default(),
+            ra_smoothers: Default::default(),
             lgciu: Default::default(),
             sfcc: Default::default(),
             ils: Default::default(),
@@ -652,7 +702,7 @@ impl Prims {
         self.update_radio_receiver(vars);
 
         for i in 0..3 {
-            self.update_ra(vars, i);
+            self.update_ra(vars, dt, i);
         }
         for i in 0..2 {
             self.update_lgciu(vars, i);
@@ -701,9 +751,11 @@ impl Prims {
 
     // -- buses from the Rust systems -------------------------------------------
 
-    fn update_ra<V: VariableRegistry + SimulatorReaderWriter>(&mut self, vars: &mut V, i: usize) {
+    fn update_ra<V: VariableRegistry + SimulatorReaderWriter>(&mut self, vars: &mut V, dt: f64, i: usize) {
         // cpp:1292
-        self.ra[i].radio_height_ft = self.names.word(vars, &format!("A32NX_RA_{}_RADIO_ALTITUDE", i + 1));
+        let word = self.names.word(vars, &format!("A32NX_RA_{}_RADIO_ALTITUDE", i + 1));
+        let vs = self.names.word(vars, &format!("A32NX_ADIRS_IR_{}_VERTICAL_SPEED", i + 1));
+        self.ra[i].radio_height_ft = self.ra_smoothers[i].step(word, vs, dt);
     }
 
     fn update_lgciu<V: VariableRegistry + SimulatorReaderWriter>(&mut self, vars: &mut V, i: usize) {
@@ -2159,6 +2211,8 @@ pub(crate) mod tests {
         ias: f64,
         dt: f64,
         time: f64,
+        tla: f64,
+        clb_percent: f64,
         n1: &mut [f64; 4],
     ) -> ([BaseEec; 4], [AthrOut; 4]) {
         let mut eec = [BaseEec::default(); 4];
@@ -2174,9 +2228,9 @@ pub(crate) mod tests {
             input.data.commanded_engine_N1_percent = n1[i];
             input.data.OAT_degC = 15.;
             input.data.TAT_degC = 15.;
-            input.input.TLA_deg = 25.;
+            input.input.TLA_deg = tla;
             input.input.thrust_limit_IDLE_percent = 19.;
-            input.input.thrust_limit_CLB_percent = 82.;
+            input.input.thrust_limit_CLB_percent = clb_percent;
             input.input.thrust_limit_MCT_percent = 88.;
             input.input.thrust_limit_FLEX_percent = 85.;
             input.input.thrust_limit_TOGA_percent = 90.;
@@ -2199,8 +2253,11 @@ pub(crate) mod tests {
         pub fadecs: [FadecModel; 4],
         pub n1: [f64; 4],
         pub time: f64,
+        pub dt: f64,
         pub on_ground: bool,
         pub ias: f64,
+        /// The climb thrust limit, N1.
+        pub clb_percent: f64,
         pub buses: [BasePrimOutBus; 3],
         pub fadec_out: [AthrOut; 4],
         /// What the plugin hands the computers each frame outside the
@@ -2209,6 +2266,36 @@ pub(crate) mod tests {
         /// includes a load factor of zero, so a test that wants the pitch
         /// law to do anything has to set at least that.
         pub readings: SimReadings,
+    }
+
+    #[test]
+    fn the_radio_altitude_falls_evenly_between_the_altimeters_samples() {
+        let normal = |ft: f64| BaseArinc429 { SSM: SSM_NO, Data: ft as f32 };
+        let (dt, fpm) = (0.0315, -780.);
+        let mut smoother = RaSmoother::default();
+        let (mut true_ft, mut word_ft, mut age, mut last) = (200., 200., 0., None);
+        for k in 0..400 {
+            true_ft += fpm / 60. * dt;
+            age += dt;
+            if age >= 0.08 {
+                (word_ft, age) = ((true_ft * 8f64).round() / 8., age - 0.08);
+            }
+            let out = smoother.step(normal(word_ft), normal(fpm), dt).Data as f64;
+            if let (Some(last), true) = (last, k > 60) {
+                let rate: f64 = (out - last) / dt * 60.;
+                assert!((rate - fpm).abs() < 80., "{rate} fpm at {true_ft}");
+                assert!((out - true_ft).abs() < 1., "{out} ft at {true_ft}");
+            }
+            last = Some(out);
+        }
+        // At rest a small vertical speed error does not carry it away.
+        for _ in 0..20_000 {
+            smoother.step(normal(0.), normal(-8.), dt);
+        }
+        assert!((smoother.step(normal(0.), normal(-8.), dt).Data as f64).abs() < 0.2);
+        // Steps too large for a descent, and words that are not normal, pass through.
+        assert_eq!(smoother.step(normal(500.), normal(0.), dt).Data, 500.);
+        assert_eq!(smoother.step(BaseArinc429 { SSM: SSM_NCD, Data: 8_192. }, normal(0.), dt).Data, 8_192.);
     }
 
     pub const DT: f64 = 0.05;
@@ -2224,8 +2311,10 @@ pub(crate) mod tests {
                 fadecs: [FadecModel::new(), FadecModel::new(), FadecModel::new(), FadecModel::new()],
                 n1: [if on_ground { 20. } else { 70. }; 4],
                 time: 10.,
+                dt: DT,
                 on_ground,
                 ias: ias as f64,
+                clb_percent: 82.,
                 buses: Default::default(),
                 fadec_out: Default::default(),
                 readings: SimReadings { nz_g: 1.0, ..Default::default() },
@@ -2244,12 +2333,12 @@ pub(crate) mod tests {
                 inputs.apply(*e);
             }
             self.buses =
-                self.prims.update_with(&mut self.vars, &self.readings, &inputs, DT, self.time, active_failures);
+                self.prims.update_with(&mut self.vars, &self.readings, &inputs, self.dt, self.time, active_failures);
             let (eec, outs) =
-                step_fadecs(&mut self.fadecs, &self.buses, self.on_ground, self.ias, DT, self.time, &mut self.n1);
+                step_fadecs(&mut self.fadecs, &self.buses, self.on_ground, self.ias, self.dt, self.time, self.vars.value("A32NX_AUTOTHRUST_TLA:1"), self.clb_percent, &mut self.n1);
             self.fadec_out = outs;
             self.prims.update_after_fadecs(&mut self.vars, eec);
-            self.time += DT;
+            self.time += self.dt;
         }
 
         pub fn run(&mut self, ticks: usize) {
@@ -2555,6 +2644,87 @@ pub(crate) mod tests {
         assert_eq!(rig.vars.value("A32NX_AUTOTHRUST_STATUS"), 0.);
     }
 
+    /// A rig on the runway with takeoff data in, flaps 2, the flight directors on and the levers at idle.
+    fn ready_for_takeoff(flex_deg_c: f64) -> Rig {
+        let mut rig = Rig::new(true, 0., 0.);
+        rig.vars.set("AIRLINER_V2_SPEED", 150.);
+        rig.vars.set("A32NX_AIRLINER_TO_FLEX_TEMP", flex_deg_c);
+        for n in 1..=2 {
+            rig.vars.word(&format!("A32NX_SFCC_{n}_SLAT_FLAP_SYSTEM_STATUS_WORD"), (1u32 << 19) as f32);
+        }
+        levers(&mut rig, 0.);
+        // SRS takeoff wants 30 s on the ground.
+        rig.run(660);
+        if rig.vars.value("A32NX_FCU_FD_LIGHT_ON") == 0. {
+            rig.tick(&[Event::FcuFdPush]);
+        }
+        rig.run(40);
+        rig
+    }
+
+    fn levers(rig: &mut Rig, tla: f64) {
+        for n in 1..=4 {
+            rig.vars.set(&format!("A32NX_AUTOTHRUST_TLA:{n}"), tla);
+        }
+    }
+
+    /// Autothrust status (0 off, 1 armed, 2 active), autothrust mode and vertical mode, as the PFD reads them.
+    fn fma(rig: &mut Rig) -> [f64; 3] {
+        ["A32NX_AUTOTHRUST_STATUS", "A32NX_AUTOTHRUST_MODE", "A32NX_FMA_VERTICAL_MODE"].map(|n| rig.vars.value(n))
+    }
+
+    #[test]
+    fn the_levers_arm_athr_again_after_a_rejected_takeoff() {
+        for (flex, tla, mode) in [(0., 45., 1.), (57., 35., 3.)] {
+            let mut rig = ready_for_takeoff(flex);
+            assert_eq!(fma(&mut rig), [0., 0., 0.]);
+            levers(&mut rig, tla);
+            rig.run(40);
+            assert_eq!(fma(&mut rig), [1., mode, 40.], "first takeoff, levers at {tla}");
+            for reject in 1..=2 {
+                levers(&mut rig, 0.);
+                rig.run(200);
+                assert_eq!(fma(&mut rig)[..2], [0., 0.], "levers at idle, reject {reject}");
+                // Taxi thrust does not arm it.
+                levers(&mut rig, 8.);
+                rig.run(200);
+                assert_eq!(fma(&mut rig)[..2], [0., 0.], "taxi thrust, reject {reject}");
+                levers(&mut rig, tla);
+                rig.run(40);
+                assert_eq!(fma(&mut rig), [1., mode, 40.], "takeoff after reject {reject}, levers at {tla}");
+            }
+        }
+    }
+
+    #[test]
+    fn athr_disconnected_on_the_takeoff_roll_stays_off_while_the_levers_stay_up() {
+        let mut rig = ready_for_takeoff(0.);
+        levers(&mut rig, 45.);
+        rig.run(40);
+        rig.vars.set("A32NX_AUTOTHRUST_DISCONNECT", 1.);
+        rig.run(4);
+        rig.vars.set("A32NX_AUTOTHRUST_DISCONNECT", 0.);
+        rig.run(200);
+        assert_eq!(fma(&mut rig), [0., 0., 40.]);
+    }
+
+    #[test]
+    fn cycling_the_flight_directors_resets_a_rejected_takeoff() {
+        let mut rig = ready_for_takeoff(0.);
+        levers(&mut rig, 45.);
+        rig.run(40);
+        levers(&mut rig, 0.);
+        rig.run(200);
+        rig.tick(&[Event::FcuFdPush]);
+        rig.run(20);
+        rig.tick(&[Event::FcuFdPush]);
+        rig.run(20);
+        assert_eq!(fma(&mut rig), [0., 0., 0.]);
+        levers(&mut rig, 45.);
+        rig.run(40);
+        assert_eq!(fma(&mut rig), [1., 1., 40.]);
+    }
+
     #[test]
     fn athr_pushbutton_below_100_ft_does_not_engage() {
         // Fg.cpp:1185-1187: the pushbutton engages only above 100 ft RA.
@@ -2634,6 +2804,43 @@ pub(crate) mod tests {
         for n in TrimPulses::NAMES {
             assert_eq!(rig.vars.value(n), 0., "{n}");
         }
+    }
+
+    /// The stabiliser, in degrees nose up, after `ticks` on the ground with
+    /// `pulse` sent on the ticks `pressed` picks. The hydraulics are a plain
+    /// rate limit towards the commanded position.
+    fn stabiliser_after(pulse: &str, ticks: usize, pressed: impl Fn(usize) -> bool) -> f64 {
+        let mut rig = Rig::new(true, 0., 0.);
+        let mut ths = 2.;
+        for i in 0..ticks + 40 {
+            // The first two seconds only let the computers start.
+            if i >= 40 && pressed(i - 40) {
+                crate::handling::write_trim_pulse(&mut rig.vars, pulse);
+            }
+            rig.vars.set("A32NX_HYD_FINAL_THS_DEFLECTION", ths);
+            rig.tick(&[]);
+            if i < 40 {
+                continue;
+            }
+            let circuit = if rig.vars.value("A32NX_THS_GREEN_SERVO_SOLENOID_ENERGIZED") == 1. { "GREEN" } else { "YELLOW" };
+            let commanded = -rig.vars.value(&format!("A32NX_THS_{circuit}_COMMANDED_POSITION"));
+            ths += (commanded - ths).clamp(-0.6 * DT, 0.6 * DT);
+        }
+        ths
+    }
+
+    #[test]
+    fn a_held_trim_key_moves_the_stabiliser_steadily() {
+        let ticks = (10. / DT) as usize;
+        let rest = stabiliser_after("XP_PITCH_TRIM_UP_PULSE", ticks, |_| false);
+        let press = stabiliser_after("XP_PITCH_TRIM_UP_PULSE", ticks, |i| i == 0);
+        let up = stabiliser_after("XP_PITCH_TRIM_UP_PULSE", ticks, |_| true);
+        let down = stabiliser_after("XP_PITCH_TRIM_DOWN_PULSE", ticks, |_| true);
+        println!("rest {rest:.3} one press {press:.3} held up {up:.3} held down {down:.3}");
+        assert!((rest - 2.).abs() < 0.01, "moved untouched: {rest}");
+        assert!((press - rest).abs() < 0.05, "one press: {press}");
+        assert!((1.4..2.7).contains(&(up - rest)), "10 s held up: {up}");
+        assert!((1.4..2.7).contains(&(rest - down)), "10 s held down: {down}");
     }
 
     #[test]
@@ -2825,7 +3032,7 @@ pub(crate) mod tests {
         // The FADECs (fed this bus by the same step_fadecs helper
         // engine_commands.rs uses) still see a sane, engaged, in-range N1
         // command and a finite lever position throughout.
-        let (_eec, outs) = step_fadecs(&mut rig.fadecs, &rig.buses, false, rig.ias, DT, rig.time, &mut rig.n1);
+        let (_eec, outs) = step_fadecs(&mut rig.fadecs, &rig.buses, false, rig.ias, DT, rig.time, 25., 82., &mut rig.n1);
         for out in &outs {
             assert_eq!(out.output.athr_control_active, 1);
             assert!(out.output.sim_throttle_lever_pos.is_finite() && out.output.sim_throttle_lever_pos <= 100.);

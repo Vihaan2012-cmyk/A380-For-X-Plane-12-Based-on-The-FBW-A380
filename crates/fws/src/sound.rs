@@ -23,16 +23,17 @@ struct Aural {
     priority: i32,
     kind: Kind,
     length: Option<f64>,
-    periodic: bool,
+    /// Repeated until stopped, with this pause, s.
+    periodic_with_pause: Option<f64>,
     continuous: bool,
 }
 
 const fn lv(key: &'static str, var: &'static str, length: Option<f64>, priority: i32, kind: Kind, continuous: bool) -> Aural {
-    Aural { key, var: Some(var), wwise: None, priority, kind, length, periodic: false, continuous }
+    Aural { key, var: Some(var), wwise: None, priority, kind, length, periodic_with_pause: None, continuous }
 }
 
 const fn ww(key: &'static str, event: &'static str, length: f64, priority: i32) -> Aural {
-    Aural { key, var: None, wwise: Some(event), priority, kind: Kind::SyntheticVoice, length: Some(length), periodic: false, continuous: false }
+    Aural { key, var: None, wwise: Some(event), priority, kind: Kind::SyntheticVoice, length: Some(length), periodic_with_pause: None, continuous: false }
 }
 
 static AURALS: &[Aural] = &[
@@ -52,7 +53,7 @@ static AURALS: &[Aural] = &[
     lv("cChordCont", "A32NX_ALT_DEVIATION", None, 3, Kind::AuralWarning, true),
     ww("minimums", "aural_minimumnew", 0.67, 15),
     ww("hundred_above", "aural_100above", 0.72, 16),
-    Aural { key: "retard", var: None, wwise: Some("new_retard"), priority: 22, kind: Kind::SyntheticVoice, length: Some(0.9), periodic: true, continuous: false },
+    Aural { key: "retard", var: None, wwise: Some("new_retard"), priority: 22, kind: Kind::SyntheticVoice, length: Some(0.9), periodic_with_pause: Some(0.2), continuous: false },
     ww("alt_2500", "new_2500", 1.1, 0),
     ww("alt_2500b", "new_2_500", 1.047, 1),
     ww("alt_2000", "new_2000", 0.72, 2),
@@ -92,11 +93,15 @@ pub struct Sound {
     current: Option<&'static str>,
     remaining: f64,
     keep_max_reverse: bool,
+    /// The periodic sound to play again, and the pause left.
+    repeat: Option<(&'static str, f64)>,
+    /// Periodic sounds stopped since they were last asked for; one still waiting its turn plays once.
+    stopped: Vec<&'static str>,
 }
 
 impl Sound {
     pub fn new(io: Shared) -> Self {
-        let s = Self { io, queue: Vec::new(), single_chimes_pending: 0, current: None, remaining: 0., keep_max_reverse: false };
+        let s = Self { io, queue: Vec::new(), single_chimes_pending: 0, current: None, remaining: 0., keep_max_reverse: false, repeat: None, stopped: Vec::new() };
         for a in AURALS {
             if let Some(var) = a.var {
                 s.var(var, false);
@@ -111,6 +116,7 @@ impl Sound {
 
     pub fn enqueue_sound(&mut self, key: &str) {
         let Some(s) = aural(key) else { return };
+        self.stopped.retain(|k| *k != s.key);
         if self.current == Some(s.key) {
             return;
         }
@@ -126,6 +132,26 @@ impl Sound {
             self.stop_current_sound();
         }
         self.queue.retain(|k| *k != key);
+    }
+
+    /// The condition of a periodic sound has ended: it finishes what it is saying and does not start again.
+    pub fn stop_repeating(&mut self, key: &str) {
+        self.repeat = self.repeat.filter(|(k, _)| *k != key);
+        self.stopped.extend(aural(key).map(|s| s.key));
+    }
+
+    /// FlyByWire gives "RETARD" its pause but never repeats it. It then plays once, below 10 ft in an autoland,
+    /// under the noise of the touchdown.
+    fn repeat_periodic(&mut self, dt_ms: f64) {
+        let Some((key, pause)) = &mut self.repeat else { return };
+        if self.current == Some(*key) {
+            return;
+        }
+        *pause -= dt_ms / 1000.;
+        if *pause <= 0. {
+            let key = *key;
+            self.enqueue_sound(key);
+        }
     }
 
     fn stop_current_sound(&mut self) {
@@ -161,7 +187,9 @@ impl Sound {
         self.current = Some(key);
         self.remaining = if s.continuous { f64::INFINITY } else { s.length.unwrap_or(0.) };
         self.queue.retain(|k| *k != key);
-        let _ = s.periodic;
+        if let Some(pause) = s.periodic_with_pause.filter(|_| !self.stopped.contains(&s.key)) {
+            self.repeat = Some((s.key, pause));
+        }
     }
 
     fn select_and_play(&mut self, startup_completed: bool, audio_lost: bool) {
@@ -196,6 +224,7 @@ impl Sound {
             }
             return;
         }
+        self.repeat_periodic(dt_ms);
         if self.current.is_some() && self.remaining > 0. {
             if self.remaining - dt_ms / 1000. > 0. {
                 self.remaining -= dt_ms / 1000.;
@@ -221,6 +250,11 @@ impl Sound {
         }
     }
 
+    #[cfg(test)]
+    pub fn is_waiting(&self, key: &str) -> bool {
+        self.queue.contains(&key)
+    }
+
     fn set_output(&mut self, var: &str, value: bool) {
         if var == KEEP_MAX_REVERSE {
             self.keep_max_reverse = value;
@@ -229,5 +263,58 @@ impl Sound {
 
     pub fn keep_max_reverse_played(&self) -> bool {
         self.keep_max_reverse
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs for `seconds` and gives the times at which "RETARD" was played.
+    fn listen(s: &mut Sound, io: &Shared, seconds: f64) -> Vec<f64> {
+        let mut heard = Vec::new();
+        for k in 0..(seconds / 0.05) as usize {
+            io.borrow_mut().out.clear();
+            s.on_update(50., true, false);
+            if io.borrow().out.iter().any(|e| format!("{e:?}").contains("new_retard")) {
+                heard.push(k as f64 * 0.05);
+            }
+        }
+        heard
+    }
+
+    #[test]
+    fn retard_repeats_until_it_is_stopped() {
+        let io = Shared::default();
+        let mut s = Sound::new(io.clone());
+        s.enqueue_sound("retard");
+        let heard = listen(&mut s, &io, 5.5);
+        assert!((4..=6).contains(&heard.len()), "{heard:?}");
+        assert!(heard.windows(2).all(|w| (1.05..1.35).contains(&(w[1] - w[0]))), "{heard:?}");
+        s.stop_repeating("retard");
+        assert!(listen(&mut s, &io, 5.).len() <= 1);
+        assert_eq!(listen(&mut s, &io, 5.).len(), 0);
+    }
+
+    #[test]
+    fn retard_with_the_levers_already_at_idle_is_heard_once() {
+        let io = Shared::default();
+        let mut s = Sound::new(io.clone());
+        s.enqueue_sound("alt_10");
+        s.on_update(50., true, false);
+        s.enqueue_sound("retard");
+        s.stop_repeating("retard");
+        assert_eq!(listen(&mut s, &io, 6.).len(), 1);
+        s.enqueue_sound("retard");
+        assert!(listen(&mut s, &io, 6.).len() > 3, "the next landing repeats again");
+    }
+
+    #[test]
+    fn other_callouts_play_once() {
+        let io = Shared::default();
+        let mut s = Sound::new(io.clone());
+        s.enqueue_sound("alt_50");
+        listen(&mut s, &io, 3.);
+        assert!(s.repeat.is_none() && s.queue.is_empty() && s.current.is_none());
     }
 }

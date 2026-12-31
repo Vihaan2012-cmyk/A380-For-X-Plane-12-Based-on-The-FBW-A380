@@ -15,8 +15,10 @@ pub fn cut_width_nm(taws_rnp_nm: f64) -> f64 {
     (2. * taws_rnp_nm).min(MAX_CUT_WIDTH_NM)
 }
 
+/// The cell at `level`, or else the nearest finer level that knows the point, or else a coarser one.
 fn cell_of(map: &TerrainMap, lat: f64, lon: f64, level: usize) -> Option<Cell> {
-    map.levels[level..].iter().find_map(|g| g.elevation_at(lat, lon).filter(|c| c.elevation_ft().is_some()))
+    let (finer, coarser) = map.levels.split_at(level);
+    coarser[..1].iter().chain(finer.iter().rev()).chain(&coarser[1..]).find_map(|g| g.elevation_at(lat, lon).filter(|c| c.elevation_ft().is_some()))
 }
 
 /// Highest terrain across the cut at every `step_nm` from 0 to `range_nm` along `path`
@@ -122,6 +124,22 @@ mod tests {
         let p = profile_along(&m, &path, 10., 1., 2.);
         assert_eq!(p[2], ProfilePoint::Land(200.));
         assert_eq!(p[9], ProfilePoint::Water(0.));
+    }
+
+    #[test]
+    fn a_gap_in_the_range_level_is_filled_from_the_finer_level() {
+        let mut m = filled(|_, _| Probe::Hit { elevation_ft: 1200., water: false });
+        let path = [(0., 0.), GeoGrid::offset(0., 0., 40., 0.)];
+        assert_eq!(m.level_for(40.), 1);
+        let coarse = &mut m.levels[1];
+        for j in 0..coarse.n {
+            for i in 0..coarse.n {
+                coarse.store(i, j, Probe::Miss);
+            }
+        }
+        let p = profile_along(&m, &path, 40., 1., 1.);
+        assert!(p[..=20].iter().all(|p| *p == ProfilePoint::Land(1200.)), "{p:?}");
+        assert_eq!(p[35], ProfilePoint::Unknown);
     }
 
     #[test]

@@ -257,7 +257,7 @@ fn control_inner(c: &Ctx, it: &Item) -> Node {
         return Node::el("div", "st-inline").child(left).child(button("small", it.button.as_deref().unwrap_or("")));
     }
     if it.reset {
-        return Node::el("div", "st-inline").child(button("small grey", "Reset state")).child(button("small", "New airframe"));
+        return Node::el("div", "st-inline").child(button("small grey", "Repair airframe")).child(button("small grey", "Reset state")).child(button("small", "New airframe"));
     }
     if it.callouts {
         let flags: u32 = val.parse().unwrap_or(0);

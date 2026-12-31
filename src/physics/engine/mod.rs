@@ -498,6 +498,14 @@ const OIL_SHARE_OF_MECHANICAL_LOSS: f64 = 0.15;
 /// Bearing churning heat into the oil at design N3, W, scaled by N3 squared (GENERIC).
 const BEARING_CHURN_W_AT_DESIGN_N3: f64 = 40_000.0;
 
+/// The idle core speed loop (`Engine::idle_core_fuel`): percent below
+/// FlyByWire's idle N3 it holds, its gains in kg/s of corrected fuel per
+/// percent (and per percent second), and its limit as a part of design fuel.
+const IDLE_CORE_MARGIN_PCT: f64 = 1.5;
+const IDLE_CORE_KP: f64 = 0.02;
+const IDLE_CORE_KI: f64 = 0.004;
+const IDLE_CORE_MAX_FUEL_FRACTION: f64 = 0.15;
+
 /// One engine: three spools, a fuel governor, and the slow thermal states
 /// (the hot section's metal, the TGT probe, the oil system).
 #[derive(Clone)]
@@ -525,6 +533,9 @@ pub struct Engine {
     /// the N1 governor owns the fuel until the flame goes out. See the
     /// handover in `step`.
     start_complete: bool,
+    /// Integral of the idle core speed loop, kg/s of corrected fuel. See
+    /// `idle_core_fuel`.
+    idle_core_integral: f64,
     /// The combustor's flame: lit by the igniters once fuel is flowing and
     /// the core passes the combustion floor, then self-sustaining until it
     /// goes out (flame-out, fuel off, or the core below the floor). With
@@ -705,8 +716,25 @@ impl Engine {
             oil: oil::OilSystem::new(T_REF_K),
             soaked: false,
             start_complete: false,
+            idle_core_integral: 0.0,
             flame_lit: false,
         }
+    }
+
+    /// The least fuel that keeps a running core at idle speed, kg/s.
+    ///
+    /// An EEC holds idle on core speed as well as fan speed. In a descent the
+    /// airflow alone turns the fan faster than its idle target, so the N1 loop
+    /// asks for no fuel; without this the core ran down (N3 32 % at 3,000 ft and
+    /// 250 kt with normal bleed) and the flame could go out. FlyByWire's idle N3
+    /// is the target, less a margin that leaves the ground and approach idle,
+    /// which the N1 loop holds within it, alone.
+    fn idle_core_fuel(&mut self, n3_pct: f64, idle_n3_pct: f64, mdot_to_combustor: f64, fuel_scale: f64, dt: f64) -> f64 {
+        let error = idle_n3_pct - IDLE_CORE_MARGIN_PCT - n3_pct;
+        let most = self.gas.design.wf_kg_s * IDLE_CORE_MAX_FUEL_FRACTION;
+        self.idle_core_integral = (self.idle_core_integral + IDLE_CORE_KI * error * dt).clamp(0.0, most);
+        let fuel = (IDLE_CORE_KP * error + self.idle_core_integral).clamp(0.0, most) * fuel_scale;
+        fuel.min(mdot_to_combustor * self.gas.design.wf_kg_s / self.gas.design.mdot_core_kg_s.max(1e-6))
     }
 
     /// Put the spools straight at idle, skipping the start.
@@ -910,7 +938,10 @@ impl Engine {
                     * self.start_tgt_cutback(n3_pct)
             };
             self.governor.track_scaled(scheduled, n1_corr, self.gas.design.wf_kg_s, fuel_scale);
+            self.idle_core_integral = 0.0;
             scheduled
+        } else if inputs.fuel_valve_open && lit {
+            wf.max(self.idle_core_fuel(n3_pct, fbw_idle_n3, mdot_to_combustor, fuel_scale, dt) * self.running_tgt_cutback(n3_pct, inputs.tgt_limit_c))
         } else {
             wf
         };
@@ -2211,6 +2242,37 @@ mod idle_against_flybywire {
         assert!(out.n3_pct < idle_n3 + 10.0, "N3 {} far above FBW idle {idle_n3}", out.n3_pct);
         let ff_kg_h = out.fuel_flow_kg_s * 3600.0;
         assert!((ff_kg_h / idle_ff_kg_h - 1.0).abs() < 0.25, "idle fuel {ff_kg_h} kg/h vs FBW {idle_ff_kg_h}");
+    }
+
+    /// Idle at 250 kt and 3,000 ft with normal bleed and generator load: ram air turns the fan past its idle target, so
+    /// the N1 loop alone let the core run down to a stop.
+    #[test]
+    fn the_core_holds_idle_speed_through_a_low_idle_descent_and_spools_up_from_it() {
+        let (p, t, mach) = (90_812.0, 282.2, 0.39);
+        let (n1, n3) = crate::fadec::idle_n1_n3(3_000.0, mach, t - 273.15);
+        let correction = crate::fadec::ratios::theta2(mach, t - 273.15).sqrt();
+        let inputs = EngineInputs {
+            ambient_pressure_pa: p,
+            ambient_temp_k: t,
+            mach,
+            true_airspeed_m_s: mach * (GAMMA_AIR * R_AIR * t).sqrt(),
+            target_n1_corrected_pct: n1 / correction,
+            starter_supply_fraction: 0.0,
+            bleed_extraction_kg_s: 0.7,
+            gearbox_elec_load_w: 40_000.0,
+            gearbox_hyd_load_w: 20_000.0,
+            ..super::tests::isa_sea_level()
+        };
+        let mut engine = idle_engine();
+        for _ in 0..(300.0 / 0.05) as usize {
+            let out = engine.step(&EngineInputs { dt_s: 0.05, ..inputs });
+            assert!(out.n3_pct > n3 - 4.0, "N3 {} against FBW idle {n3}", out.n3_pct);
+        }
+        let mut seconds = 0.0;
+        while engine.step(&EngineInputs { dt_s: 0.05, target_n1_corrected_pct: 80.0 / correction, ..inputs }).n1_pct < 70.0 {
+            seconds += 0.05;
+            assert!(seconds < 20.0, "still spooling up after {seconds} s");
+        }
     }
 
     /// W74: the latch's gate value used to be a second, local re-derivation

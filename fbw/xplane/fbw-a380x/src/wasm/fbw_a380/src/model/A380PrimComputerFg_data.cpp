@@ -5159,6 +5159,7 @@ A380PrimComputerFg::Parameters_A380PrimComputerFg_T A380PrimComputerFg::A380Prim
   },
   0.0,
   -10.0,
+
   0.35,
   5.0,
   -5.0,
@@ -5252,7 +5253,10 @@ A380PrimComputerFg::Parameters_A380PrimComputerFg_T A380PrimComputerFg::A380Prim
   -1.0,
   0.0,
   3.0F,
-  10.0F,
+
+  // X-Plane port: 10.0F in FlyByWire's. N1 per g of load factor: it brings thrust sooner in a level-off, but also feeds
+  // a swing between the autothrust and altitude hold (KEWR, 26 and 27 December 2026; src/approach_sim.rs).
+  5.0F,
 
   { 10.0F, 10.0F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F },
 

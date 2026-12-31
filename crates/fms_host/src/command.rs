@@ -8,6 +8,8 @@ pub enum HostCommand {
     Plan(PlanCommand),
     Perf(fms_data::Command),
     UplinkSimbrief(Ofp),
+    /// The text of an X-Plane `.fms` file; the answer is `Snapshot::plan_file`.
+    UplinkPlanFile(String),
     /// CPNY WIND REQUEST sent for `plan` (the active one for the temporary).
     WindUplinkRequest { plan: usize },
     /// The company's answer: the SimBrief OFP, or `None` when nothing came back.

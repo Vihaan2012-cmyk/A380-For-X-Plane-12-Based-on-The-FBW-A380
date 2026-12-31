@@ -243,7 +243,7 @@ impl Guidance {
             let geometry = self.geometries.get_mut(&key).unwrap();
             let dtg = geometry.distance_to_go(active_idx, ppos);
             self.active_leg_dtg = dtg;
-            self.active_leg_complete_dtg = dtg.map(|d| d + geometry.leg_lengths(active_idx)[2]);
+            self.active_leg_complete_dtg = geometry.complete_leg_distance_to_go(active_idx, ppos);
             let Some(params) = geometry.guidance_parameters(active_idx, ppos, track, gs, tas) else { return };
             let active_spec_ci = matches!(fms.active().and_then(|p| p.leg_at(active_idx)).map(|l| l.leg_type), Some(LegType::CI | LegType::VI));
             let law = if active_spec_ci && params.cross_track_error == 0. && params.phi_command == 0. { LAW_TRACK } else { LAW_LATERAL_PATH };
@@ -422,7 +422,6 @@ impl Guidance {
     pub fn along_track_distance_to_destination(&self, fms: &Fms, inputs: &Inputs) -> Option<f64> {
         let plan = fms.active()?;
         let key = (0, false);
-        let g = self.geometries.get(&key)?;
         if !self.states.get(&key).is_some_and(|s| s.legs.iter().any(|l| *l)) {
             return Some(0.);
         }
@@ -442,7 +441,7 @@ impl Guidance {
         let leg = plan.leg_at(reference)?;
         let dtg = match (leg.leg_type, leg.termination_waypoint()) {
             (LegType::IF, Some(w)) => distance_to(ppos, Coord::new(w.location.lat, w.location.long)),
-            _ => g.distance_to_go(reference, ppos)?,
+            _ => self.geometries.get(&key)?.complete_leg_distance_to_go(reference, ppos)?,
         };
         to_end.is_finite().then_some(dtg + to_end)
     }

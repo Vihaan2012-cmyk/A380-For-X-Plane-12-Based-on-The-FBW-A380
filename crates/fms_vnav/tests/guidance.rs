@@ -200,3 +200,63 @@ fn tod_reached_and_pause() {
     assert!(g.out.pfd_msg_td_reached);
     assert_eq!(g.out.popups.len(), 1, "no second pause while the first is latched");
 }
+
+/// KMIA to KDEN, 27 December 2026: trailing the idle path by about 50 ft, DES left it and came back every few seconds,
+/// and the autothrust went between THR IDLE and SPEED.
+#[test]
+fn trailing_the_idle_path_by_fifty_feet_stays_on_it() {
+    let cfg = AircraftConfig::a380();
+    let prof = profile(&cfg);
+    let mut p = params();
+    let mut rel = AircraftToDescentProfileRelation::default();
+    let mut g = DescentGuidance::new(&cfg);
+    g.update_profile(&mut rel, Some(&prof));
+    let i = inputs(FcuModes { vertical: vertical::DES, speed_managed: true, ..Default::default() });
+    for (deviation, submode) in [(0., RequestedVerticalMode::VpathThrust), (-55., RequestedVerticalMode::VpathThrust), (55., RequestedVerticalMode::VpathThrust), (-90., RequestedVerticalMode::VpathThrust), (-400., RequestedVerticalMode::VsSpeed), (-90., RequestedVerticalMode::VsSpeed)] {
+        p.present_altitude = 19500.0 + deviation;
+        g.update(50.0, 60.0, &mut rel, Some(&prof), &p, &GuidanceInputs { inertial_vertical_speed: Some(-2100.0), ..i });
+        g.update(50.0, 60.0, &mut rel, Some(&prof), &p, &GuidanceInputs { inertial_vertical_speed: Some(-2100.0), ..i });
+        assert_eq!(g.des_submode(), submode, "{deviation} ft");
+    }
+}
+
+/// Behind a constraint the path goes down at once and leaves the levelled aircraft some 200 ft above it.
+#[test]
+fn above_the_geometric_path_the_speed_stays_on_the_autothrust() {
+    let cfg = AircraftConfig::a380();
+    let prof = profile(&cfg);
+    let mut p = params();
+    let mut rel = AircraftToDescentProfileRelation::default();
+    let mut g = DescentGuidance::new(&cfg);
+    g.update_profile(&mut rel, Some(&prof));
+    let i = GuidanceInputs { inertial_vertical_speed: Some(-1400.0), ground_speed: 250., current_airspeed: 210., speeds_managed_pfd: 210., ..inputs(FcuModes { vertical: vertical::DES, speed_managed: true, ..Default::default() }) };
+    for (deviation, submode, correction) in [(250., RequestedVerticalMode::VpathSpeed, 40.), (20., RequestedVerticalMode::VpathSpeed, 20.), (400., RequestedVerticalMode::SpeedThrust, 40.)] {
+        p.present_altitude = 1525. + deviation;
+        g.update(50.0, 5.0, &mut rel, Some(&prof), &p, &i);
+        g.update(50.0, 5.0, &mut rel, Some(&prof), &p, &i);
+        assert_eq!(g.des_submode(), submode, "{deviation} ft");
+        assert!((g.out.fg_target_altitude - (i.current_pressure_altitude - correction)).abs() < 1., "{deviation} ft");
+    }
+}
+
+/// YSNF to YBCG, 28 December 2026: thrust came at 230 kt for a 250 kt target, too late for engines at idle, went at 235 again.
+#[test]
+fn thrust_comes_before_the_lower_margin_and_stays_until_the_target_is_passed() {
+    let cfg = AircraftConfig::a380();
+    let prof = profile(&cfg);
+    let mut p = params();
+    p.present_altitude = 19500.0;
+    let mut rel = AircraftToDescentProfileRelation::default();
+    let mut g = DescentGuidance::new(&cfg);
+    g.update_profile(&mut rel, Some(&prof));
+    let i = inputs(FcuModes { vertical: vertical::DES, speed_managed: true, ..Default::default() });
+    let mut fly = |ias: f64| {
+        for _ in 0..3 {
+            g.update(50.0, 60.0, &mut rel, Some(&prof), &p, &GuidanceInputs { current_airspeed: ias, ..i });
+        }
+        g.des_submode()
+    };
+    for (ias, submode) in [(300., RequestedVerticalMode::VpathThrust), (292., RequestedVerticalMode::VpathThrust), (289., RequestedVerticalMode::VpathSpeed), (304., RequestedVerticalMode::VpathSpeed), (306., RequestedVerticalMode::VpathThrust), (292., RequestedVerticalMode::VpathThrust)] {
+        assert_eq!(fly(ias), submode, "{ias} kt");
+    }
+}

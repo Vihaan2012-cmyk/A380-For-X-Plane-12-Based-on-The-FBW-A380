@@ -416,7 +416,7 @@ fn must_draw_black(dest_native: bool, src_native: bool) -> bool {
 }
 
 #[cfg(feature = "native-displays")]
-const NATIVE_REPORT_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+const NATIVE_REPORT_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The screens whose Chromium view can stop painting: picked native and with
 /// a native frame already uploaded. The Chromium picture is never shown on a
@@ -979,8 +979,8 @@ impl Displays {
         if let Some(Ok(r)) = self.renderer.as_mut() {
             r.gpu_end(index);
             let now = std::time::Instant::now();
-            if self.gpu_reported_at.is_none_or(|t| now - t >= std::time::Duration::from_secs(10)) {
-                let window = self.gpu_reported_at.map_or(10.0, |t| (now - t).as_secs_f64());
+            if self.gpu_reported_at.is_none_or(|t| now - t >= std::time::Duration::from_secs(60)) {
+                let window = self.gpu_reported_at.map_or(60.0, |t| (now - t).as_secs_f64());
                 self.gpu_reported_at = Some(now);
                 let rows = r.gpu_report();
                 if !rows.is_empty() {
@@ -1638,7 +1638,7 @@ impl Displays {
         if id == MFD_SCREEN && matches!(kind, Pointer::Move) && crate::native_displays::input::is_native(MFD_SCREEN) {
             crate::mfd_native_host::hover(cx, cy);
         }
-        if id == MFD_SCREEN && matches!(kind, Pointer::Wheel) && crate::mfd_native_host::wheel(cx, delta) {
+        if id == MFD_SCREEN && matches!(kind, Pointer::Wheel) && crate::mfd_native_host::wheel(cx, delta, &crate::mfd_native_host::cached_var) {
             return true;
         }
         if id == MFD_SCREEN && matches!(kind, Pointer::Down) && crate::mfd_native_host::pointer(cx, cy, &crate::mfd_native_host::cached_var) {

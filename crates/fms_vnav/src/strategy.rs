@@ -34,6 +34,7 @@ fn env(p: &ComputationParameters, atm: &Atmosphere, c: SurfaceConfig) -> StepEnv
         speedbrakes_extended: c.speedbrakes_extended,
         flaps: c.flap_conf,
         gear_extended: c.gear_extended,
+        thrust: None,
     }
 }
 

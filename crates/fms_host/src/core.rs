@@ -53,6 +53,34 @@ pub struct Snapshot {
     /// The computed speeds, levels and weights the PERF pages show.
     #[serde(default)]
     pub perf_live: PerfLive,
+    /// How the last `.fms` file went. Not restored after a crash.
+    #[serde(default)]
+    pub plan_file: Option<PlanFileResult>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PlanFileResult {
+    /// The `HostCommand::UplinkPlanFile` this answers.
+    pub id: u64,
+    /// Why the plan could not be loaded at all.
+    pub error: Option<String>,
+    /// What the navigation database did not have (`SID CPT3G`, `WAYPOINT ABCDE`).
+    pub skipped: Vec<String>,
+}
+
+/// A speed as the PERF tables show it: knots, a Mach number, or both.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TableSpeed {
+    pub knots: Option<f64>,
+    pub mach: Option<f64>,
+}
+
+/// The next cruise step or the top of descent, from the present position.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CruisePrediction {
+    pub is_step: bool,
+    pub distance_nm: f64,
+    pub seconds: f64,
 }
 
 /// What the MFD PERF pages show that the crew did not type: the computed
@@ -81,6 +109,18 @@ pub struct PerfLive {
     pub cg_percent: Option<f64>,
     pub dest_efob_kg: Option<f64>,
     pub dest_seconds: Option<f64>,
+    pub cruise_prediction: Option<CruisePrediction>,
+    /// To the top of climb, while it is ahead.
+    pub climb_prediction: Option<CruisePrediction>,
+    /// Nautical miles to the top of descent, whatever steps come first.
+    pub top_of_descent_nm: Option<f64>,
+    pub selected_speed: TableSpeed,
+    /// ECON climb, and the speed limit while the aircraft is below its altitude.
+    pub climb_speed: TableSpeed,
+    pub climb_speed_limit: Option<TableSpeed>,
+    /// The managed speed at the cruise level, or at the present altitude once in cruise.
+    pub cruise_speed: TableSpeed,
+    pub descent_speed: TableSpeed,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -143,6 +183,7 @@ const FMS_CYCLE_TIME_MS: f64 = 250.;
 const CONFIG_ACCEL_ALT_FT: f64 = 1500.;
 const LB_TO_KG: f64 = 0.453_592_37;
 const DEST_DATA_CHECK_PERIOD_MS: f64 = 15_000.;
+const CRUISE_LEVEL_CONFIRM_MS: f64 = 3_000.;
 
 #[derive(Default)]
 struct HoldState {
@@ -177,6 +218,8 @@ pub struct FmsCore {
     last_fp_version: Option<(bool, u32)>,
     last_efis: Option<[(i32, f64); 2]>,
     last_master_prim_fcu: Option<[f64; 4]>,
+    /// Time since the FCU altitude was last turned, until `check_cruise_level_change` has dealt with it.
+    fcu_altitude_turned_ms: Option<f64>,
     last: Inputs,
     fms_cycle_ms: f64,
     cruise_latch: Option<f64>,
@@ -200,6 +243,9 @@ pub struct FmsCore {
     check_speed_mode: bool,
     zfw_init_displayed: u32,
     zfw_init_settable: bool,
+    /// The zero fuel weight (t) and CG (%) `update_weights` last filled in.
+    zfw_filled_in: Option<(f64, f64)>,
+    plan_file: Option<PlanFileResult>,
 }
 
 impl Default for FmsCore {
@@ -261,6 +307,7 @@ impl FmsCore {
             last_fp_version: None,
             last_efis: None,
             last_master_prim_fcu: None,
+            fcu_altitude_turned_ms: None,
             last: Inputs::default(),
             fms_cycle_ms: 0.,
             cruise_latch: None,
@@ -284,6 +331,8 @@ impl FmsCore {
             check_speed_mode: false,
             zfw_init_displayed: 0,
             zfw_init_settable: false,
+            zfw_filled_in: None,
+            plan_file: None,
         }
     }
 
@@ -337,6 +386,7 @@ impl FmsCore {
             pseudo_waypoints,
             navaids: self.navaids_view(),
             perf_live: self.perf_live.clone(),
+            plan_file: self.plan_file.clone(),
         }
     }
 
@@ -446,6 +496,7 @@ impl FmsCore {
             ph if ph <= FlightPhase::Takeoff => (pd.and_then(|d| d.acceleration_altitude()), pd.and_then(|d| d.engine_out_acceleration_altitude())),
             _ => (None, None),
         };
+        p.transition_altitude_ft = pd.and_then(|d| d.transition_altitude());
         p.fm_acc_alt_ft = acc;
         p.fm_eo_acc_alt_ft = eo;
         p
@@ -507,6 +558,15 @@ impl FmsCore {
                 let r = fms::uplink::uplink_flight_plan_from_simbrief(&mut self.fms, db, &ofp, &mut log).map_err(|e| e.to_string());
                 self.sink.out.messages.extend(log);
                 r
+            }
+            HostCommand::UplinkPlanFile(text) => {
+                let r = fms::xplane_plan::XplanePlan::parse(&text)
+                    .and_then(|p| fms::xplane_plan::uplink_xplane_plan(&mut self.fms, db, &p).map_err(|e| e.to_string()));
+                if r.is_err() {
+                    self.fms.delete(PlanRef::Uplink);
+                }
+                self.plan_file = Some(PlanFileResult { id, error: r.as_ref().err().cloned(), skipped: r.as_ref().ok().cloned().unwrap_or_default() });
+                r.map(|_| ())
             }
             HostCommand::WindUplinkRequest { plan } => match self.wind_plan(plan) {
                 Some(p) => {
@@ -680,6 +740,7 @@ impl FmsCore {
         }
         self.phase.update(dt_ms, &pi);
         self.fcu_phase_events(inputs, &pi);
+        self.check_cruise_level_change(dt_ms, inputs);
         self.process_transitions(db);
         if self.phase.phase() == FlightPhase::Done && self.is_reset && self.fms.active().is_some_and(|p| p.origin_airport.is_some()) {
             let pi = self.current_phase_inputs();
@@ -1011,6 +1072,23 @@ impl FmsCore {
         self.run_sync_perf();
     }
 
+    /// `FmcAircraftInterface.checkCruiseLevelChangeDueToFcu`: an FCU altitude turned above the cruise level in a climb
+    /// becomes the new cruise level after 3 s, without a push. FlyByWire resets its own timer, so there it never happens.
+    fn check_cruise_level_change(&mut self, dt_ms: f64, inputs: &Inputs) {
+        let Some(waited) = self.fcu_altitude_turned_ms else { return };
+        let climbing = [11, 13, 17, 18].iter().any(|b| inputs.word3_bit(*b));
+        if self.phase.phase() != FlightPhase::Climb {
+            self.fcu_altitude_turned_ms = None;
+        } else if !climbing {
+            // Level at a constraint, for example: it counts once the climb goes on.
+        } else if waited + dt_ms >= CRUISE_LEVEL_CONFIRM_MS {
+            self.fcu_altitude_turned_ms = None;
+            self.on_step_climb_descent();
+        } else {
+            self.fcu_altitude_turned_ms = Some(waited + dt_ms);
+        }
+    }
+
     fn delete_outdated_cruise_steps(&mut self, old_level: f64, new_level: f64) {
         let climb = new_level > old_level;
         let Some(plan) = self.fms.plans[0].as_mut() else { return };
@@ -1088,9 +1166,14 @@ impl FmsCore {
         self.sink.set("A32NX_FM_GROSS_WEIGHT", gw.unwrap_or(0.));
         if !inputs.cold_and_dark_spawn && inputs.airframe_zfw_kg > 0. && inputs.airframe_zfw_cg_percent > 0. {
             let pd = self.fms.perf.ensure(0);
-            if pd.zero_fuel_weight.is_none_or(|z| z == 0.) && pd.zero_fuel_weight_center_of_gravity.is_none_or(|c| c == 0.) {
-                pd.zero_fuel_weight = Some(inputs.airframe_zfw_kg / 1_000.);
-                pd.zero_fuel_weight_center_of_gravity = Some(inputs.airframe_zfw_cg_percent);
+            let entered = (pd.zero_fuel_weight, pd.zero_fuel_weight_center_of_gravity);
+            let empty = entered.0.is_none_or(|z| z == 0.) && entered.1.is_none_or(|c| c == 0.);
+            let airframe = (inputs.airframe_zfw_kg / 1_000., inputs.airframe_zfw_cg_percent);
+            // The figures filled in here follow the loading; a crew entry is never replaced.
+            let ours = self.zfw_filled_in.is_some_and(|(z, c)| entered == (Some(z), Some(c)));
+            if empty || (ours && self.zfw_filled_in != Some(airframe)) {
+                (pd.zero_fuel_weight, pd.zero_fuel_weight_center_of_gravity) = (Some(airframe.0), Some(airframe.1));
+                self.zfw_filled_in = Some(airframe);
             }
         }
     }
@@ -1482,6 +1565,23 @@ impl FmsCore {
         let rec_max_fl = self.fms.perf_state.rec_max_flight_level;
         let runway_bearing = active.and_then(|p| p.destination_runway.as_ref()).map(|r| r.magnetic_bearing);
         let (head_wind, cross_wind) = wind_components(pd.as_ref().and_then(|d| d.approach_wind_direction), pd.as_ref().and_then(|d| d.approach_wind_magnitude), runway_bearing);
+        let cost_index = pd.as_ref().and_then(|d| d.cost_index).or(active.and_then(|p| p.performance.cost_index));
+        let pilot_descent_speed = pd.as_ref().and_then(|d| d.pilot_managed_descent_speed);
+        let climb_speed_limit = pd.as_ref().and_then(|d| match (d.climb_speed_limit_speed, d.climb_speed_limit_altitude) {
+            (Some(speed), Some(under_altitude)) if speed != 0. && under_altitude != 0. => Some(SpeedLimit { speed, under_altitude }),
+            _ => None,
+        });
+        let cruise_speed = {
+            use fms_perf::cost_index::{managed_cruise_speed, managed_cruise_speed_mach};
+            let level_ft = pd.as_ref().and_then(|d| d.cruise_flight_level).map(|fl| fl * 100.).filter(|_| phase < FlightPhase::Cruise);
+            let altitude = level_ft.unwrap_or(inputs.indicated_altitude_ft);
+            let pressure = level_ft.map(fms_perf::isa::isa_pressure_hpa).or(inputs.static_pressure_hpa);
+            let limit = climb_speed_limit.filter(|l| altitude < l.under_altitude).map_or(f64::INFINITY, |l| l.speed);
+            match fms_perf::managed::managed_targets(managed_cruise_speed().min(limit), managed_cruise_speed_mach(), pressure) {
+                (_, true) => TableSpeed { knots: None, mach: Some(managed_cruise_speed_mach()) },
+                (knots, false) => TableSpeed { knots: Some(knots), mach: None },
+            }
+        };
         self.perf_live = PerfLive {
             rec_max_fl,
             opt_fl: weights::opt_flight_level(rec_max_fl, false, phase),
@@ -1498,16 +1598,37 @@ impl FmsCore {
             approach_vref: speeds.approach_vref,
             approach_head_wind: head_wind,
             approach_cross_wind: cross_wind,
-            managed_speed_active: self.managed_pfd > 0.,
+            managed_speed_active: inputs.fcu_speed_managed,
             trip_fuel_kg: trip_kg,
             trip_seconds: dest_pred.map(|p| p.seconds_from_present),
             cg_percent: inputs.fqms_cg_percent,
             dest_efob_kg,
             dest_seconds: dest_pred.map(|p| p.seconds_from_present),
+            top_of_descent_nm: self.vnav.driver.prediction_to(&[fms_vnav::profile::Reason::TopOfDescent]).map(|p| p.distance_from_present_position),
+            climb_prediction: self.vnav.driver.prediction_to(&[fms_vnav::profile::Reason::TopOfClimb]).map(|p| CruisePrediction {
+                is_step: false,
+                distance_nm: p.distance_from_present_position,
+                seconds: p.seconds_from_present,
+            }),
+            cruise_prediction: self.vnav.driver.perf_crz_to_prediction().map(|p| CruisePrediction {
+                is_step: p.reason != fms_vnav::profile::Reason::TopOfDescent,
+                distance_nm: p.distance_from_present_position,
+                seconds: p.seconds_from_present,
+            }),
+            selected_speed: TableSpeed { knots: Some(inputs.fcu_speed).filter(|v| *v >= 1.), mach: Some(inputs.fcu_speed).filter(|v| *v > 0. && *v < 1.) },
+            climb_speed: TableSpeed { knots: Some(fms_perf::cost_index::managed_climb_speed(cost_index)), mach: Some(fms_perf::cost_index::managed_climb_speed_mach()) },
+            climb_speed_limit: climb_speed_limit.filter(|l| inputs.indicated_altitude_ft < l.under_altitude).map(|l| TableSpeed {
+                knots: Some(l.speed),
+                mach: inputs.static_pressure_hpa.map(|p| fms_perf::isa::kcas_to_mach(l.speed, p)),
+            }),
+            cruise_speed,
+            descent_speed: TableSpeed {
+                knots: Some(fms_perf::cost_index::managed_descent_speed(cost_index, pilot_descent_speed)),
+                mach: Some(fms_perf::cost_index::managed_descent_speed_mach(pd.as_ref().and_then(|d| d.pilot_managed_descent_mach))),
+            },
         };
         self.speeds = speeds;
-        let cost_index = pd.as_ref().and_then(|d| d.cost_index).or(active.and_then(|p| p.performance.cost_index));
-        let managed_descent = fms_perf::cost_index::managed_descent_speed(cost_index, pd.as_ref().and_then(|d| d.pilot_managed_descent_speed));
+        let managed_descent = fms_perf::cost_index::managed_descent_speed(cost_index, pilot_descent_speed);
         let leg_constraints = active
             .and_then(|p| self.vnav.managed_point(p.active_leg_index.max(0) as usize))
             .map(|p| LegSpeedConstraints { climb_speed: p.climb_speed, descent_speed: p.descent_speed, previous_descent_speed: p.previous_descent_speed });
@@ -1518,7 +1639,7 @@ impl FmsCore {
             hold_speed_target: self.hold.speed_target,
             v2_kt: pd.as_ref().and_then(|d| d.v2),
             cost_index,
-            pilot_descent_speed_kt: pd.as_ref().and_then(|d| d.pilot_managed_descent_speed),
+            pilot_descent_speed_kt: pilot_descent_speed,
             pilot_descent_mach: pd.as_ref().and_then(|d| d.pilot_managed_descent_mach),
             green_dot_kt: speeds.green_dot,
             cas_kt: inputs.cas_kt,
@@ -1529,10 +1650,7 @@ impl FmsCore {
             engine_out: inputs.engine_out,
             open_or_managed_climb_active: inputs.word3_bit(11) || inputs.word3_bit(13),
             fms_cycle_time_ms: dt_ms.clamp(0., FMS_CYCLE_TIME_MS),
-            climb_speed_limit: pd.as_ref().and_then(|d| match (d.climb_speed_limit_speed, d.climb_speed_limit_altitude) {
-                (Some(speed), Some(under_altitude)) if speed != 0. && under_altitude != 0. => Some(SpeedLimit { speed, under_altitude }),
-                _ => None,
-            }),
+            climb_speed_limit,
             vnav_managed_pfd_kt: self.vnav.driver.out.speeds_managed_pfd.unwrap_or(self.managed_pfd),
         });
         if managed.is_mach != self.managed_is_mach {
@@ -1636,6 +1754,7 @@ impl FmsCore {
         let (vs, fpa) = (arinc_value(now[1]).unwrap_or(0.), arinc_value(now[2]).unwrap_or(0.));
         if now[0] != last[0] && normal(now[0]) {
             self.phase.handle_fcu_alt_knob_turn(dist, vs, fpa, pi);
+            self.fcu_altitude_turned_ms = Some(0.);
         }
         let mut step = false;
         if (now[1] != last[1] && normal(now[1])) || (now[2] != last[2] && normal(now[2])) {
@@ -1815,6 +1934,20 @@ mod tests {
         let v = core.snapshot().navaids;
         assert!(v.deselected.is_empty());
         assert_eq!((v.vor[1].ident.as_deref(), v.vor[1].frequency, v.vor[1].freq_manual), (None, Some(110.3), true));
+    }
+
+    #[test]
+    fn the_filled_in_zero_fuel_weight_follows_the_loading_until_the_crew_enters_one() {
+        let mut core = FmsCore::default();
+        let zfw = |core: &FmsCore| core.fms.perf.get(0).and_then(|d| d.zero_fuel_weight.zip(d.zero_fuel_weight_center_of_gravity));
+        let load = |kg: f64, cg: f64| Inputs { airframe_zfw_kg: kg, airframe_zfw_cg_percent: cg, ..Inputs::default() };
+        core.update_weights(&load(300_000., 29.));
+        assert_eq!(zfw(&core), Some((300., 29.)));
+        core.update_weights(&load(362_000., 34.));
+        assert_eq!(zfw(&core), Some((362., 34.)));
+        core.fms.perf.ensure(0).zero_fuel_weight = Some(355.);
+        core.update_weights(&load(320_000., 31.));
+        assert_eq!(zfw(&core), Some((355., 34.)));
     }
 
     #[test]
@@ -2129,5 +2262,733 @@ mod tests {
         }
         failures.dedup();
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// The route from AROKE to the ILS 04L at Newark, as the navigation data codes it: EMBAY "J" 2,800 ft, HOWYA "H" 2,000 ft.
+    fn newark_core(db: &MemoryNavDb, inputs: &Inputs) -> FmsCore {
+        use fms::plan::{Element, SegmentKind};
+        let threshold = (40.681658, -74.175458);
+        let final_fix = |nm: f64| (threshold.0 - nm / 60. * 26f64.to_radians().cos(), threshold.1 - nm / 60. * 26f64.to_radians().sin() / 40.6f64.to_radians().cos());
+        let mut core = FmsCore::new();
+        core.tick(db, 50., inputs);
+        let plan = core.fms.plans[0].as_mut().expect("active plan");
+        for (ident, at, leg_type, altitude) in [
+            ("AROKE", (40.472378, -73.902115), LegType::IF, None),
+            ("CAGAG", (40.311634, -74.159729), LegType::TF, None),
+            ("BOUCK", (40.335262, -74.404350), LegType::TF, None),
+            ("EMBAY", final_fix(11.), LegType::TF, Some(("J", 2800.))),
+            ("HOWYA", final_fix(5.9), LegType::TF, Some(("H", 2000.))),
+            ("RW04L", threshold, LegType::TF, None),
+        ] {
+            let mut leg = star_leg(ident, at.0, at.1, leg_type, altitude, None);
+            if altitude.is_some() {
+                leg.definition.altitude2 = Some(2000.);
+            }
+            if ident == "HOWYA" {
+                leg.definition.approach_waypoint_descriptor = Some(5);
+            }
+            if ident == "RW04L" {
+                leg.definition.approach_waypoint_descriptor = Some(8);
+                leg.definition.vertical_angle = Some(-3.1);
+            }
+            plan.seg_mut(SegmentKind::Enroute).legs.push(Element::Leg(Box::new(leg)));
+        }
+        plan.active_leg_index = 1;
+        plan.increment_version();
+        let perf = core.fms.perf.ensure(0);
+        perf.cruise_flight_level = Some(35.);
+        perf.cost_index = Some(48.);
+        perf.zero_fuel_weight = Some(362.);
+        perf.zero_fuel_weight_center_of_gravity = Some(35.);
+        core
+    }
+
+    /// Flies the route at 3,500 ft and 260 kt with an aircraft that does exactly what the FMS asks. `selected` is set and
+    /// DES engaged `push_nm` from the runway; it levels at the constraint the autopilot is given and resumes when that goes.
+    /// Returns each second's distance to the runway and altitude.
+    fn fly_newark(push_nm: f64, selected: f64) -> Vec<(f64, f64)> {
+        watch_newark(push_nm, selected, |_, _, _| ())
+    }
+
+    /// [`fly_newark`], handing each second's distance to the runway, inputs and outputs to `each`.
+    fn watch_newark(push_nm: f64, selected: f64, mut each: impl FnMut(f64, &Inputs, &Outputs)) -> Vec<(f64, f64)> {
+        let db = MemoryNavDb::default();
+        let mut inputs = Inputs {
+            lat: 40.4723,
+            lon: -73.9022,
+            on_ground: false,
+            indicated_altitude_ft: 3500.,
+            plane_altitude_ft: 3500.,
+            pressure_altitude_ft: Some(3500.),
+            n2: [90.; 4],
+            fcu_selected_altitude_ft: 3500.,
+            fcu_speed: -1.,
+            fcu_speed_managed: true,
+            lateral_mode: 20,
+            vertical_mode: 10,
+            fqms_gross_weight_kg: Some(396_000.),
+            fqms_fuel_on_board_kg: Some(34_000.),
+            fqms_cg_percent: Some(35.),
+            cas_kt: Some(250.),
+            true_airspeed_kt: 260.,
+            ground_speed_kt: 260.,
+            ..Inputs::default()
+        };
+        let mut core = newark_core(&db, &inputs);
+        let points: Vec<Coord> = core.fms.active().unwrap().all_legs().iter().filter_map(|e| e.leg()?.definition.waypoint.as_ref()).map(|w| Coord::new(w.location.lat, w.location.long)).collect();
+        let length = |i: usize| fms_lnav::geo::distance_to(points[i], points[i + 1]);
+        enter(&mut core, FlightPhase::Cruise);
+        let (mut leg, mut along, mut altitude, mut levelled_at) = (0, 1., 3500.0_f64, None);
+        let mut flown = Vec::new();
+        loop {
+            along += inputs.ground_speed_kt / 3600.;
+            if along > length(leg) {
+                along -= length(leg);
+                leg += 1;
+                if leg == points.len() - 1 {
+                    return flown;
+                }
+                let plan = core.fms.plans[0].as_mut().unwrap();
+                plan.active_leg_index = leg as i64 + 1;
+                plan.increment_version();
+            }
+            let to_go = length(leg) - along + (leg + 1..points.len() - 1).map(length).sum::<f64>();
+            if to_go < push_nm && inputs.vertical_mode == 10 {
+                inputs.fcu_selected_altitude_ft = selected;
+                inputs.vertical_mode = 23;
+                core.tick(&db, 50., &inputs);
+                enter(&mut core, FlightPhase::Descent);
+            }
+            let asked = |name: &str| written(&core, name).unwrap_or(0.);
+            let constraint = asked("A32NX_FG_ALTITUDE_CONSTRAINT");
+            if inputs.vertical_mode == 20 && levelled_at != Some(constraint) {
+                inputs.vertical_mode = 23;
+            }
+            let speed = asked("A32NX_FG_TARGET_VERTICAL_SPEED");
+            let mut vs = match asked("A32NX_FG_REQUESTED_VERTICAL_MODE") as i32 {
+                _ if inputs.vertical_mode != 23 => 0.,
+                1 if core.phase.phase() == FlightPhase::Approach => -2100.,
+                1 => -1400.,
+                // About what the autopilot does: 39 ft above the path it flew 600 ft/min more than the path (KMIA to KDEN).
+                2 | 3 => speed + 15. * (asked("A32NX_FG_TARGET_ALTITUDE") - altitude),
+                4 => inputs.ground_speed_kt * 101.27 * speed.to_radians().tan(),
+                _ => speed,
+            };
+            // An autopilot pulls about 0.1 g.
+            let last_vs = inputs.inertial_vertical_speed.unwrap_or(0.);
+            vs = vs.clamp(last_vs - 200., last_vs + 200.);
+            let floor = constraint.max(inputs.fcu_selected_altitude_ft);
+            if inputs.vertical_mode == 23 && altitude + vs / 60. <= floor {
+                (altitude, vs, levelled_at, inputs.vertical_mode) = (floor, 0., Some(constraint), 20);
+            }
+            altitude += vs / 60.;
+            let (a, b) = (points[leg], points[leg + 1]);
+            let f = along / length(leg);
+            inputs.lat = a.lat + f * (b.lat - a.lat);
+            inputs.lon = a.long + f * (b.long - a.long);
+            inputs.true_track = fms_lnav::geo::bearing_to(a, b);
+            inputs.true_heading = inputs.true_track;
+            inputs.indicated_altitude_ft = altitude;
+            inputs.plane_altitude_ft = altitude;
+            inputs.pressure_altitude_ft = Some(altitude);
+            inputs.inertial_vertical_speed = Some(vs);
+            inputs.barometric_vertical_speed = Some(vs);
+            inputs.enable_approach_phase = asked_approach(&core);
+            if core.phase.phase() == FlightPhase::Approach {
+                let cas = inputs.cas_kt.unwrap_or(0.);
+                let slower = (cas - 1.2).max(written(&core, "A32NX_SPEEDS_MANAGED_PFD").unwrap_or(0.)).min(cas);
+                (inputs.cas_kt, inputs.true_airspeed_kt, inputs.ground_speed_kt) = (Some(slower), slower * 1.04, slower * 1.04);
+            }
+            let out = core.tick(&db, 1000., &inputs);
+            each(to_go, &inputs, &out);
+            flown.push((to_go, altitude));
+        }
+    }
+
+    /// Pushed before, at and past the top of descent, 16.9 nm out: never below EMBAY's 2,800 ft before EMBAY, and 2,000 ft
+    /// shortly before HOWYA.
+    #[test]
+    fn a_managed_descent_keeps_an_ils_fix_limit_and_reaches_the_next_one_on_time() {
+        for push_nm in [38., 23., 16.8, 14.] {
+            let flown = fly_newark(push_nm, 2000.);
+            let lowest = flown.iter().filter(|(to_go, _)| *to_go > 11.1).map(|f| f.1).fold(f64::INFINITY, f64::min);
+            assert!((2750. ..2900.).contains(&lowest), "pushed {push_nm} nm out: {lowest:.0} ft before EMBAY");
+            let level = flown.iter().find(|(_, altitude)| *altitude < 2010.).expect("reaches 2,000 ft").0;
+            assert!((6. ..9.).contains(&level), "pushed {push_nm} nm out: 2,000 ft at {level:.1} nm, HOWYA is at 5.9");
+        }
+    }
+
+    /// YSNF to YBCG, 28 December 2026: the descent was computed for 4,000 lb left at the runway, 25 t too light.
+    #[test]
+    fn the_descent_path_is_computed_for_the_fuel_left_at_the_destination() {
+        let mut inputs = Inputs { lat: 40.4723, lon: -73.9022, on_ground: false, indicated_altitude_ft: 3500., plane_altitude_ft: 3500., pressure_altitude_ft: Some(3500.), n2: [90.; 4], fcu_selected_altitude_ft: 3500., fcu_speed: -1., fcu_speed_managed: true, lateral_mode: 20, vertical_mode: 10, fqms_gross_weight_kg: Some(396_000.), fqms_fuel_on_board_kg: Some(34_000.), fqms_cg_percent: Some(35.), cas_kt: Some(250.), true_airspeed_kt: 260., ground_speed_kt: 260., ..Inputs::default() };
+        let db = MemoryNavDb::default();
+        let mut core = newark_core(&db, &inputs);
+        enter(&mut core, FlightPhase::Cruise);
+        for _ in 0..20 {
+            inputs.lon -= 0.0001;
+            core.tick(&db, 1000., &inputs);
+        }
+        let landing = core.vnav.driver.descent_profile.as_ref().unwrap().checkpoints.last().unwrap().remaining_fuel_on_board * LB_TO_KG;
+        assert!((30_000. ..34_000.).contains(&landing), "{landing:.0} kg");
+    }
+
+    /// Slowing down from DECEL to the approach speed the FMS asked for idle and speed on the elevator from EMBAY on: 2,200
+    /// ft/min and 480 ft below the path at KEWR on 27 December 2026.
+    #[test]
+    fn the_descent_stays_on_its_path_while_slowing_to_the_approach_speed() {
+        let (mut slowing, mut steepest) = (0, 0.0_f64);
+        watch_newark(16.8, 2000., |to_go, inputs, out| {
+            let asked = |name: &str| out.vars.iter().rev().find(|(n, _)| n == name).map(|v| v.1);
+            if inputs.vertical_mode == 23 && (6. ..11.).contains(&to_go) {
+                assert_ne!(asked("A32NX_FG_REQUESTED_VERTICAL_MODE"), Some(1.), "{to_go:.1} nm out");
+                slowing += i32::from(inputs.cas_kt.unwrap() > 160.);
+                steepest = steepest.min(inputs.inertial_vertical_speed.unwrap());
+            }
+        });
+        assert!(slowing > 10, "{slowing}");
+        assert!((-1200. ..-500.).contains(&steepest), "{steepest:.0} ft/min");
+    }
+
+    /// 1,000 ft selected, below both limits: 2,800 ft holds to EMBAY and 2,000 ft to HOWYA.
+    /// The vertical display put DECEL as far ahead as it is from the start of the path: 7 nm on a photo where the ND had it at 3.5.
+    #[test]
+    fn the_vertical_display_and_the_nd_place_decel_at_the_same_distance() {
+        let mut checked = 0;
+        watch_newark(16.8, 2000., |to_go, inputs, out| {
+            // On the straight leg to EMBAY, 11 nm out.
+            let Some((_, Value::Array(symbols))) = out.bus.iter().find(|(t, _)| t == "vdSymbols_L") else { return };
+            let Some(decel) = symbols.iter().find(|s| s["ident"] == "(DECEL)").filter(|_| (12. ..19.).contains(&to_go)) else { return };
+            let at = |k: &str| decel["location"][k].as_f64().unwrap();
+            let on_nd = fms_lnav::geo::distance_to(Coord::new(inputs.lat, inputs.lon), Coord::new(at("lat"), at("long")));
+            let on_vd = decel["distanceFromAirplane"].as_f64().unwrap();
+            assert!((on_nd - on_vd).abs() < 0.5, "{to_go:.1} nm out: ND {on_nd:.1}, VD {on_vd:.1}");
+            checked += 1;
+        });
+        assert!(checked > 10, "{checked}");
+    }
+
+    #[test]
+    fn a_managed_descent_keeps_the_final_approach_fix_limit() {
+        let flown = fly_newark(16.8, 1000.);
+        let lowest = |from: f64| flown.iter().filter(|(to_go, _)| *to_go > from).map(|f| f.1).fold(f64::INFINITY, f64::min);
+        assert!(lowest(11.1) >= 2750., "{:.0} ft before EMBAY", lowest(11.1));
+        assert!(lowest(6.) >= 1990., "{:.0} ft before HOWYA", lowest(6.));
+    }
+
+    /// Flies a 200 nm route from 1,600 ft with an aircraft that climbs at 2,000 ft/min in CLB and levels where the FMS says.
+    fn fly_departure(legs: &[(f64, Option<(&str, f64)>, Option<f64>)], qnh_offset_ft: f64, cruise_ft: f64, each: impl FnMut(f64, f64, &FmsCore)) -> FmsCore {
+        fly_departure_in_wind(legs, qnh_offset_ft, cruise_ft, 0., None, each)
+    }
+
+    /// The same with a wind from the north, which is ahead, and a TRIP WIND entry.
+    fn fly_departure_in_wind(legs: &[(f64, Option<(&str, f64)>, Option<f64>)], qnh_offset_ft: f64, cruise_ft: f64, wind_kt: f64, trip_wind: Option<f64>, mut each: impl FnMut(f64, f64, &FmsCore)) -> FmsCore {
+        use fms::plan::{Element, SegmentKind};
+        let db = MemoryNavDb::default();
+        let mut inputs = Inputs {
+            lat: 40.,
+            lon: -70.,
+            on_ground: false,
+            indicated_altitude_ft: 1600.,
+            plane_altitude_ft: 1600.,
+            pressure_altitude_ft: Some(1600. + qnh_offset_ft),
+            baro_altitude_ft: Some(1600.),
+            n2: [90.; 4],
+            fcu_selected_altitude_ft: cruise_ft,
+            fcu_speed: -1.,
+            fcu_speed_managed: true,
+            lateral_mode: 20,
+            vertical_mode: 22,
+            fqms_gross_weight_kg: Some(396_000.),
+            fqms_fuel_on_board_kg: Some(34_000.),
+            fqms_cg_percent: Some(35.),
+            cas_kt: Some(250.),
+            true_airspeed_kt: 260.,
+            ground_speed_kt: 260.,
+            true_track: 0.,
+            ambient_wind_speed_kt: wind_kt,
+            ..Inputs::default()
+        };
+        let mut core = FmsCore::new();
+        core.tick(&db, 50., &inputs);
+        let plan = core.fms.plans[0].as_mut().expect("active plan");
+        let at = |nm: f64| (40. + nm / 60.04, -70.);
+        plan.seg_mut(SegmentKind::Enroute).legs.push(Element::Leg(Box::new(star_leg("START", 40., -70., LegType::IF, None, None))));
+        for (i, (nm, altitude, speed)) in legs.iter().enumerate() {
+            let mut leg = star_leg(&format!("FIX{i}"), at(*nm).0, at(*nm).1, LegType::TF, *altitude, *speed);
+            if altitude.is_some() || speed.is_some() {
+                leg.constraint_type = 1;
+            }
+            plan.seg_mut(SegmentKind::Enroute).legs.push(Element::Leg(Box::new(leg)));
+        }
+        plan.active_leg_index = 1;
+        plan.increment_version();
+        let perf = core.fms.perf.ensure(0);
+        perf.cruise_flight_level = Some(cruise_ft / 100.);
+        perf.cost_index = Some(48.);
+        perf.pilot_trip_wind = trip_wind;
+        perf.database_transition_altitude = Some(18_000.);
+        perf.zero_fuel_weight = Some(362.);
+        perf.zero_fuel_weight_center_of_gravity = Some(35.);
+        core.tick(&db, 50., &inputs);
+        enter(&mut core, FlightPhase::Climb);
+        let (mut flown, mut altitude) = (0.5, 1600.0_f64);
+        while flown < legs[legs.len() - 1].0 - 2. {
+            flown += inputs.ground_speed_kt / 3600.;
+            let active = legs.iter().position(|l| l.0 > flown).unwrap() as i64 + 1;
+            let plan = core.fms.plans[0].as_mut().unwrap();
+            if plan.active_leg_index != active {
+                plan.active_leg_index = active;
+                plan.increment_version();
+            }
+            let constraint = written(&core, "A32NX_FG_ALTITUDE_CONSTRAINT").unwrap_or(0.);
+            let limit = if constraint > 0. { constraint.min(cruise_ft) } else { cruise_ft };
+            altitude = (altitude + 2000. / 60.).min(limit.max(altitude));
+            inputs.vertical_mode = if altitude < limit { 22 } else if limit < cruise_ft { 20 } else { 10 };
+            (inputs.lat, inputs.lon) = at(flown);
+            inputs.indicated_altitude_ft = altitude;
+            inputs.plane_altitude_ft = altitude;
+            inputs.baro_altitude_ft = Some(altitude);
+            inputs.pressure_altitude_ft = Some(altitude + qnh_offset_ft);
+            core.tick(&db, 1000., &inputs);
+            inputs.cas_kt = written(&core, "A32NX_SPEEDS_MANAGED_PFD").filter(|v| *v > 100.).or(inputs.cas_kt);
+            each(flown, altitude, &core);
+        }
+        core
+    }
+
+    const DEPARTURE: [(f64, Option<(&str, f64)>, Option<f64>); 6] =
+        [(6., Some(("-", 9000.)), None), (12., Some(("-", 9000.)), Some(210.)), (18., Some(("-", 9000.)), None), (28., Some(("-", 9000.)), None), (60., None, None), (260., None, None)];
+
+    /// Behind a fix it had passed, the climb prediction flew backwards to it: negative times and a speed of -942 kt.
+    #[test]
+    fn climb_predictions_stay_ordered_past_an_altitude_constraint() {
+        let mut checked = 0;
+        fly_departure(&DEPARTURE, 0., 15_000., |d, altitude, core| {
+            assert!(d > 28. || altitude <= 9010., "above the constraint: {altitude:.0} ft at {d:.1} nm");
+            let Some(profile) = core.vnav.mcdu_profile() else { return };
+            let ahead: Vec<_> = profile.checkpoints.iter().filter(|c| c.distance_from_start < 100.).collect();
+            assert!(ahead.iter().all(|c| c.seconds_from_present >= 0. && (100. ..400.).contains(&c.speed)), "at {d:.1} nm");
+            assert!(ahead.windows(2).all(|w| w[1].seconds_from_present >= w[0].seconds_from_present - 0.1), "at {d:.1} nm");
+            checked += 1;
+        });
+        assert!(checked > 500);
+    }
+
+    /// A 3,500 ft cruise on 1025 hPa is FL032, and on 1001 hPa FL038: the cruise phase starts at 3,500 ft indicated on both.
+    #[test]
+    fn a_low_cruise_starts_at_its_indicated_altitude_whatever_the_qnh() {
+        for offset in [-320., 340.] {
+            let mut started = None;
+            let core = fly_departure(&DEPARTURE, offset, 3_500., |_, altitude, core| {
+                if core.phase.phase() == FlightPhase::Cruise && started.is_none() {
+                    started = Some(altitude);
+                }
+            });
+            assert_eq!(core.phase.phase(), FlightPhase::Cruise);
+            assert!(started.is_some_and(|a| (3440. ..=3500.).contains(&a)), "offset {offset}: {started:?}");
+        }
+    }
+
+    /// The FMS asked for `BAROMETRIC_CORRECTED_ALTITUDE_1`, which nothing writes, and took the pressure altitude instead.
+    #[test]
+    fn the_baro_corrected_altitude_is_the_air_data_references() {
+        let adirs = include_str!("../../../fbw/xplane/fbw-common/src/wasm/systems/systems/src/navigation/adirs.rs");
+        let (mut asked, mut unknown) = (0, Vec::new());
+        let inputs = Inputs::from_vars(|name| {
+            if let Some(what) = name.strip_prefix("L:A32NX_ADIRS_ADR_1_") {
+                asked += 1;
+                if !adirs.contains(&format!("\"{what}\"")) {
+                    unknown.push(what.to_owned());
+                }
+            }
+            if name == "L:A32NX_ADIRS_ADR_1_BARO_CORRECTED_ALTITUDE_1" { arinc(3_500.) } else { 0. }
+        });
+        assert_eq!(inputs.baro_altitude_ft, Some(3_500.));
+        assert!(asked >= 4 && unknown.is_empty(), "{asked}, {unknown:?}");
+    }
+
+    /// PERF CRZ's time and distance to the top of descent count down through a low climb and cruise, at the 250 kt limit.
+    #[test]
+    fn the_time_and_distance_to_the_top_of_descent_count_down() {
+        let mut last: Option<(f64, f64)> = None;
+        let (mut seen, mut in_cruise) = (0, 0);
+        fly_departure(&DEPARTURE, 0., 3_500., |flown, _, core| {
+            let live = &core.perf_live;
+            assert_eq!(live.cruise_speed, TableSpeed { knots: Some(250.), mach: None });
+            let Some(p) = live.cruise_prediction.filter(|p| p.distance_nm > 0.) else { return };
+            assert!(!p.is_step);
+            let at = flown + p.distance_nm;
+            assert!(last.is_none_or(|(l, s)| (l - at).abs() < 5. && p.seconds < s + 60.), "{p:?} at {flown:.1} nm, was {last:?}");
+            last = Some((at, p.seconds));
+            seen += 1;
+            in_cruise += i32::from(core.phase.phase() == FlightPhase::Cruise);
+        });
+        assert!(seen > 500 && in_cruise > 500, "{seen} {in_cruise}");
+    }
+
+    #[test]
+    fn the_top_of_climb_is_predicted_until_the_cruise() {
+        let (mut seen, mut last) = (0, f64::INFINITY);
+        fly_departure(&DEPARTURE, 0., 15_000., |_, altitude, core| {
+            let ahead = core.perf_live.climb_prediction.filter(|p| p.distance_nm > 0.);
+            if core.phase.phase() == FlightPhase::Cruise {
+                assert!(ahead.is_none_or(|p| p.distance_nm < 1.), "{ahead:?} in cruise");
+            } else if altitude < 14_000. {
+                let Some(p) = ahead else { assert!(altitude < 2_000., "none at {altitude:.0} ft"); return };
+                assert!(p.seconds > 0. && p.distance_nm < 60. && p.distance_nm < last + 5., "{p:?} at {altitude:.0} ft, was {last:.1}");
+                last = p.distance_nm;
+                seen += 1;
+            }
+        });
+        assert!(seen > 200, "{seen}");
+    }
+
+    /// On TF legs, which carry no course, neither the wind outside nor the TRIP WIND entry reached the predictions.
+    #[test]
+    fn a_headwind_lengthens_the_time_to_the_top_of_descent() {
+        let speed = |wind_kt: f64, trip_wind| {
+            let mut found = None;
+            fly_departure_in_wind(&DEPARTURE, 0., 15_000., wind_kt, trip_wind, |flown, _, core| {
+                if flown > 100. && found.is_none() {
+                    assert_eq!(core.phase.phase(), FlightPhase::Cruise);
+                    let p = core.perf_live.cruise_prediction.expect("a prediction to the top of descent");
+                    found = Some(p.distance_nm / p.seconds * 3600.);
+                }
+            });
+            found.expect("reached 100 nm")
+        };
+        let calm = speed(0., None);
+        let measured = speed(80., None);
+        assert!((calm - measured - 80.).abs() < 5., "{calm:.0} and {measured:.0} kt over the ground");
+        let entered = speed(0., Some(-60.));
+        assert!(calm - entered > 5., "{calm:.0} and {entered:.0} kt over the ground");
+    }
+
+    fn arinc(value: f64) -> f64 {
+        3. * 4_294_967_296. + f64::from((value as f32).to_bits())
+    }
+
+    fn arinc_word(bit: u32) -> f64 {
+        arinc(f64::from(1u32 << (bit - 1)))
+    }
+
+    fn asked_approach(core: &FmsCore) -> bool {
+        written(core, "A32NX_FM_ENABLE_APPROACH_PHASE") == Some(1.)
+    }
+
+    struct Moment {
+        along: f64,
+        altitude: f64,
+        cas: f64,
+        mach: f64,
+        vs: f64,
+    }
+
+    /// A 700 nm flight at FL350 with a step climb to FL370 and STAR limits, by an aircraft that does what the FMS asks.
+    /// DES is pushed at the top of descent the FMS shows, plus `late_nm`.
+    /// The wind is `head_wind_kt` at FL350 and proportionally less below.
+    fn fly_long(late_nm: f64, head_wind_kt: f64, mut each: impl FnMut(&Moment, &Inputs, &FmsCore)) {
+        use fms::plan::{Element, SegmentKind, CONSTRAINT_CLB};
+        use fms_vnav::profile::Reason;
+        let route: [(&str, f64, Option<(&str, f64)>, Option<f64>); 13] = [
+            ("SID1", 8., Some(("-", 5000.)), None),
+            ("SID2", 25., Some(("-", 12000.)), None),
+            ("ENR1", 100., None, None),
+            ("STEP", 350., None, None),
+            ("ENR2", 500., None, None),
+            ("STAR1", 590., Some(("+", 24000.)), None),
+            ("STAR2", 620., Some(("@", 14000.)), Some(280.)),
+            ("STAR3", 640., Some(("-", 11000.)), Some(250.)),
+            ("STAR4", 655., Some(("+", 7000.)), None),
+            ("STAR5", 668., Some(("@", 5000.)), Some(210.)),
+            ("INTC", 682., Some(("J", 3000.)), None),
+            ("FAF", 693.5, Some(("H", 2050.)), None),
+            ("RW36", 700., None, None),
+        ];
+        let at = |nm: f64| (30. + nm / 60.04, -70.);
+        let db = MemoryNavDb::default();
+        let mut inputs = Inputs {
+            lat: 30.,
+            lon: -70.,
+            on_ground: false,
+            indicated_altitude_ft: 1600.,
+            plane_altitude_ft: 1600.,
+            pressure_altitude_ft: Some(1600.),
+            baro_altitude_ft: Some(1600.),
+            n2: [90.; 4],
+            fcu_selected_altitude_ft: 35_000.,
+            fcu_speed: -1.,
+            fcu_speed_managed: true,
+            lateral_mode: 20,
+            vertical_mode: 22,
+            fqms_gross_weight_kg: Some(440_000.),
+            fqms_fuel_on_board_kg: Some(80_000.),
+            fqms_cg_percent: Some(35.),
+            cas_kt: Some(200.),
+            true_airspeed_kt: 205.,
+            ground_speed_kt: 205.,
+            ambient_temperature_c: 11.8,
+            ..Inputs::default()
+        };
+        let mut core = FmsCore::new();
+        core.tick(&db, 50., &inputs);
+        let plan = core.fms.plans[0].as_mut().expect("active plan");
+        let legs = &mut plan.seg_mut(SegmentKind::Enroute).legs;
+        legs.push(Element::Leg(Box::new(star_leg("START", 30., -70., LegType::IF, None, None))));
+        for (i, (ident, nm, altitude, speed)) in route.iter().enumerate() {
+            let mut leg = star_leg(ident, at(*nm).0, at(*nm).1, LegType::TF, *altitude, *speed);
+            if i < 2 {
+                leg.constraint_type = CONSTRAINT_CLB;
+            }
+            if *ident == "FAF" {
+                leg.definition.approach_waypoint_descriptor = Some(5);
+            }
+            if *ident == "RW36" {
+                leg.definition.approach_waypoint_descriptor = Some(8);
+                leg.definition.vertical_angle = Some(-3.);
+            }
+            legs.push(Element::Leg(Box::new(leg)));
+        }
+        plan.active_leg_index = 1;
+        plan.increment_version();
+        let perf = core.fms.perf.ensure(0);
+        perf.cruise_flight_level = Some(350.);
+        perf.cost_index = Some(48.);
+        perf.database_transition_altitude = Some(18_000.);
+        perf.zero_fuel_weight = Some(360.);
+        perf.zero_fuel_weight_center_of_gravity = Some(35.);
+        core.tick(&db, 50., &inputs);
+        enter(&mut core, FlightPhase::Climb);
+
+        let atmosphere = fms_vnav::atmosphere::Atmosphere::new(0., 36_089.);
+        let (mut m, mut fuel) = (Moment { along: 0.5, altitude: 1600., cas: 200., mach: 0.3, vs: 0. }, 80_000.);
+        let (mut levelled_at, mut push_at) = (None, f64::INFINITY);
+        while m.along < 692. {
+            let dt = if inputs.vertical_mode == 10 { 4. } else { 1. };
+            m.mach = atmosphere.mach_from_cas(m.altitude, m.cas);
+            let tas = atmosphere.tas_from_mach(m.altitude, m.mach);
+            inputs.ambient_wind_speed_kt = head_wind_kt * m.altitude / 35_000.;
+            let ground_speed = tas - inputs.ambient_wind_speed_kt;
+            m.along += ground_speed * dt / 3600.;
+            let active = route.iter().position(|r| r.1 > m.along).unwrap() as i64 + 1;
+            let plan = core.fms.plans[0].as_mut().unwrap();
+            if plan.active_leg_index != active {
+                plan.active_leg_index = active;
+                plan.increment_version();
+            }
+            let asked = |name: &str| written(&core, name).unwrap_or(0.);
+            let constraint = asked("A32NX_FG_ALTITUDE_CONSTRAINT");
+            let target_cas = asked("A32NX_SPEEDS_MANAGED_PFD");
+            let selected = inputs.fcu_selected_altitude_ft;
+            let phase = core.phase.phase();
+            let tod = core.vnav.mcdu_profile().and_then(|p| {
+                let at = |reason| p.checkpoints.iter().find(|c| c.reason == reason).map(|c| c.distance_from_start);
+                Some(at(Reason::TopOfDescent)? - at(Reason::PresentPosition)?)
+            });
+            if phase == FlightPhase::Cruise && inputs.vertical_mode == 10 {
+                if m.along > 350. && selected < 37_000. {
+                    inputs.fcu_selected_altitude_ft = 37_000.;
+                    inputs.vertical_mode = 12;
+                    inputs.master_prim_fcu = [arinc(37_000.), 0., 0., arinc_word(13)];
+                } else if m.along > 400. && tod.map_or(push_at.is_finite(), |t| t < 1.) {
+                    push_at = push_at.min(m.along + late_nm);
+                }
+                if m.along >= push_at {
+                    inputs.fcu_selected_altitude_ft = 3_000.;
+                    inputs.vertical_mode = 23;
+                    inputs.master_prim_fcu = [arinc(3_000.), 0., 0., arinc_word(12)];
+                    core.tick(&db, 50., &inputs);
+                    enter(&mut core, FlightPhase::Descent);
+                }
+                m.vs = 0.;
+            } else if matches!(inputs.vertical_mode, 12 | 20 | 22) && !matches!(phase, FlightPhase::Descent | FlightPhase::Approach) {
+                let limit = if constraint > 0. && inputs.vertical_mode != 12 { constraint.min(selected) } else { selected };
+                m.vs = (2400. - m.altitude * 0.05).min((limit - m.altitude) * 60. / dt);
+                inputs.vertical_mode = match m.vs {
+                    v if v > 0. => if inputs.vertical_mode == 12 { 12 } else { 22 },
+                    _ if limit < selected => 20,
+                    _ => 10,
+                };
+            } else {
+                if inputs.vertical_mode == 20 && levelled_at != Some(constraint) {
+                    inputs.vertical_mode = 23;
+                }
+                let speed = asked("A32NX_FG_TARGET_VERTICAL_SPEED");
+                m.vs = match asked("A32NX_FG_REQUESTED_VERTICAL_MODE") as i32 {
+                    _ if inputs.vertical_mode != 23 => 0.,
+                    1 => -tas * 101.27 * if target_cas < m.cas - 2. { 0.02 } else { 0.055 },
+                    2 | 3 => speed + 5. * (asked("A32NX_FG_TARGET_ALTITUDE") - m.altitude),
+                    4 => ground_speed * 101.27 * speed.to_radians().tan(),
+                    _ => speed,
+                };
+                let floor = constraint.max(selected);
+                if inputs.vertical_mode == 23 && m.altitude + m.vs / 60. * dt <= floor {
+                    (m.altitude, m.vs, levelled_at, inputs.vertical_mode) = (floor, 0., Some(constraint), 20);
+                }
+            }
+            m.altitude += m.vs / 60. * dt;
+            m.cas += (target_cas - m.cas).clamp(-0.6 * dt, 0.6 * dt);
+            fuel -= dt * if m.vs < 0. { 0.6 } else { 3.3 };
+            inputs.enable_approach_phase = asked_approach(&core);
+            (inputs.lat, inputs.lon) = at(m.along);
+            inputs.indicated_altitude_ft = m.altitude;
+            inputs.plane_altitude_ft = m.altitude;
+            inputs.pressure_altitude_ft = Some(m.altitude);
+            inputs.baro_altitude_ft = Some(m.altitude);
+            inputs.ambient_temperature_c = 15. - 0.0019812 * m.altitude.min(36_089.);
+            inputs.cas_kt = Some(m.cas);
+            inputs.static_pressure_hpa = Some(1013.25 * (1. - 6.8756e-6 * m.altitude.min(36_089.)).powf(5.2559) * (-(m.altitude - 36_089.).max(0.) / 20_806.).exp());
+            (inputs.true_airspeed_kt, inputs.ground_speed_kt) = (tas, ground_speed);
+            inputs.fqms_fuel_on_board_kg = Some(fuel);
+            inputs.fqms_gross_weight_kg = Some(360_000. + fuel);
+            inputs.inertial_vertical_speed = Some(m.vs);
+            inputs.barometric_vertical_speed = Some(m.vs);
+            core.tick(&db, dt * 1000., &inputs);
+            each(&m, &inputs, &core);
+        }
+    }
+
+    /// Climb limits, the change to Mach, the step climb, and every STAR limit, with DES pushed at the top of descent and
+    /// 15 nm after it, and in a head wind.
+    #[test]
+    fn a_long_flight_keeps_its_climb_and_star_limits() {
+        for (late_nm, head_wind_kt) in [(0., 0.), (15., 0.), (0., 80.)] {
+            let (mut mach_from, mut cruise_from, mut level) = (None, None, None);
+            let mut at = BTreeMap::new();
+            fly_long(late_nm, head_wind_kt, |m, _, core| {
+                let phase = core.phase.phase();
+                assert!(m.along > 8. || m.altitude <= 5_001.);
+                assert!(m.along > 25. || m.altitude <= 12_001.);
+                assert!(m.along < 100. || m.along > 590. || m.altitude >= 23_999. || phase == FlightPhase::Climb, "below 24,000 ft at {:.0} nm", m.along);
+                if core.managed_is_mach && mach_from.is_none() {
+                    mach_from = Some(m.mach);
+                }
+                if phase == FlightPhase::Cruise {
+                    cruise_from = cruise_from.or(Some(m.altitude));
+                    level = core.fms.perf.get(0).and_then(|d| d.cruise_flight_level);
+                }
+                for fix in [590, 620, 640, 655, 668] {
+                    if m.along >= f64::from(fix) {
+                        at.entry(fix).or_insert((m.altitude, m.cas));
+                    }
+                }
+            });
+            assert!(mach_from.is_some_and(|m| (0.83..0.85).contains(&m)), "{mach_from:?}");
+            assert!(cruise_from.is_some_and(|a| (34_940. ..35_001.).contains(&a)), "{cruise_from:?}");
+            assert_eq!(level, Some(370.));
+            assert!(at[&640].0 <= 11_050. && at[&640].1 < 252., "{at:?}");
+            assert!((6_970. ..7_100.).contains(&at[&655].0), "{at:?}");
+            assert!((4_970. ..5_100.).contains(&at[&668].0), "{at:?}");
+            assert!(at[&620].1 < 282.);
+            if late_nm == 0. {
+                assert!((23_950. ..24_100.).contains(&at[&590].0) && (13_950. ..14_100.).contains(&at[&620].0), "{at:?}");
+            }
+        }
+    }
+
+    /// Turned up while climbing in CLB: the cruise level follows after 3 s at the new value. Turned down, it stays.
+    #[test]
+    fn an_fcu_altitude_above_the_cruise_level_becomes_the_new_one_in_a_climb() {
+        let db = MemoryNavDb::default();
+        let mut inputs = Inputs { on_ground: false, indicated_altitude_ft: 9_000., pressure_altitude_ft: Some(9_000.), n2: [90.; 4], vertical_mode: 22, ..Inputs::default() };
+        let mut core = newark_core(&db, &inputs);
+        core.fms.perf.ensure(0).cruise_flight_level = Some(310.);
+        inputs.master_prim_fcu = [arinc(31_000.), 0., 0., arinc_word(11)];
+        core.tick(&db, 50., &inputs);
+        enter(&mut core, FlightPhase::Climb);
+        let level = |core: &FmsCore| core.fms.perf.get(0).unwrap().cruise_flight_level;
+        for (selected, seconds, expected) in [(33_000., 2, 310.), (35_000., 2, 310.), (35_000., 2, 350.), (20_000., 5, 350.)] {
+            inputs.master_prim_fcu[0] = arinc(selected);
+            for _ in 0..seconds * 10 {
+                core.tick(&db, 100., &inputs);
+            }
+            assert_eq!(level(&core), Some(expected), "after {seconds} s at {selected}");
+        }
+    }
+
+    /// TOGA on the way to the runway leg, then the missed approach from the navigation data and a second approach.
+    #[test]
+    fn a_go_around_strings_the_missed_approach_and_hands_over_its_altitudes_and_speed() {
+        use fms::service::Command;
+        let db = MemoryNavDb::from_fixture_json(include_str!("../../fms/tests/fixtures/navdb.json")).unwrap();
+        let mut inputs = Inputs {
+            lat: 40.60,
+            lon: -73.80,
+            on_ground: false,
+            indicated_altitude_ft: 400.,
+            plane_altitude_ft: 400.,
+            pressure_altitude_ft: Some(400.),
+            baro_altitude_ft: Some(400.),
+            radio_height_ft: Some(390.),
+            n1: [60.; 4],
+            n2: [90.; 4],
+            fcu_selected_altitude_ft: 5000.,
+            fcu_speed: -1.,
+            fcu_speed_managed: true,
+            lateral_mode: 20,
+            vertical_mode: 31,
+            fqms_gross_weight_kg: Some(390_000.),
+            fqms_fuel_on_board_kg: Some(28_000.),
+            fqms_cg_percent: Some(35.),
+            cas_kt: Some(142.),
+            true_airspeed_kt: 143.,
+            ground_speed_kt: 143.,
+            ..Inputs::default()
+        };
+        let mut core = FmsCore::new();
+        core.tick(&db, 50., &inputs);
+        core.fms.execute(&db, Command::NewCityPair { from: "EGLL".into(), to: "KJFK".into(), alternate: None, plan: PlanRef::Active }).unwrap();
+        core.fms.execute(&db, Command::SetApproach { id: Some("PK6KJFKVORDME 04R".into()), plan: PlanRef::Active, alternate: false }).unwrap();
+        core.fms.execute(&db, Command::TemporaryInsert).unwrap();
+        let perf = core.fms.perf.ensure(0);
+        perf.cruise_flight_level = Some(350.);
+        perf.cost_index = Some(48.);
+        perf.zero_fuel_weight = Some(362.);
+        perf.zero_fuel_weight_center_of_gravity = Some(35.);
+        let plan = core.fms.plans[0].as_mut().unwrap();
+        plan.remove_range(0, 2);
+        plan.active_leg_index = plan.destination_leg_index().unwrap() as i64;
+        let hold_fix = plan.leg_count() - 2;
+        plan.leg_at_mut(hold_fix).unwrap().definition.altitude_descriptor = Some("@".to_string());
+        plan.leg_at_mut(hold_fix).unwrap().definition.altitude1 = Some(3000.);
+        plan.increment_version();
+        enter(&mut core, FlightPhase::Approach);
+        for _ in 0..40 {
+            core.tick(&db, 50., &inputs);
+        }
+        assert_eq!(written(&core, "A32NX_FM1_ACC_ALT"), Some(bnr_word(0., 1, 17, 131072., 0.)));
+
+        inputs.vertical_mode = 41;
+        for _ in 0..40 {
+            core.tick(&db, 50., &inputs);
+        }
+        let plan = core.fms.active().unwrap();
+        let ahead: Vec<&str> = (plan.active_leg_index as usize..).map_while(|i| plan.leg_at(i)).map(|l| l.ident.as_str()).collect();
+        assert_eq!(ahead, ["MA04R", "420", "INTCPT", "DPK", "DPK"]);
+        let after = plan.active_leg_index as usize + ahead.len();
+        assert!(plan.element_at(after).unwrap().is_disco());
+        assert_eq!(plan.leg_at(after + 1).unwrap().ident, "BEBKE", "the approach again behind the missed approach");
+        for (name, value) in [
+            ("A32NX_FMGC_FLIGHT_PHASE", 6.),
+            ("A32NX_GOAROUND_INIT_SPEED", 142.),
+            ("A32NX_SPEEDS_MANAGED_PFD", core.speeds.green_dot.unwrap()),
+            ("A32NX_FM1_THR_RED_ALT", bnr_word(1510., 3, 17, 131072., 0.)),
+            ("A32NX_FM1_ACC_ALT", bnr_word(1510., 3, 17, 131072., 0.)),
+            ("A32NX_FM_VERTICAL_PROFILE_AVAIL", 1.),
+            ("A32NX_FG_ALTITUDE_CONSTRAINT", 3000.),
+        ] {
+            assert_eq!(written(&core, name), Some(value), "{name}");
+        }
+
+        inputs.vertical_mode = 10;
+        core.tick(&db, 50., &inputs);
+        core.command(&db, Envelope { id: 1, command: HostCommand::ActivateApproach });
+        for _ in 0..40 {
+            core.tick(&db, 50., &inputs);
+        }
+        assert_eq!(written(&core, "A32NX_FMGC_FLIGHT_PHASE"), Some(5.));
+        assert_eq!(written(&core, "A32NX_SPEEDS_MANAGED_PFD"), Some(142.));
+        assert_eq!(written(&core, "A32NX_FG_ALTITUDE_CONSTRAINT"), Some(0.));
     }
 }

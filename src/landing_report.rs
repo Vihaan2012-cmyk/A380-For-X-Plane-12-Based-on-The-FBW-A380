@@ -16,7 +16,9 @@ use crate::xp::{DataRef, Xplm};
 use crate::Vars;
 
 const MIN_FLIGHT_S: f64 = 30.0;
-const BOUNCE_WINDOW_S: f64 = 4.0;
+/// Longer off the ground than this is a go-around, not a bounce.
+const BOUNCE_S: f64 = 4.0;
+/// Down for this long without a bounce, the landing is over.
 const SETTLE_S: f64 = 5.0;
 const KEEP: usize = 50;
 const FPM_PER_FPS: f64 = 60.0;
@@ -88,18 +90,18 @@ pub struct Detector {
 impl Detector {
     pub fn step(&mut self, f: &Frame, dt: f64) -> Option<Landing> {
         if let Some((landing, since, on_ground_now)) = self.pending.as_mut() {
+            // Counted from the last contact or bounce: a landing that bounced for over 4 s was dropped as a go-around.
             *since += dt;
+            if f.on_ground != *on_ground_now {
+                *on_ground_now = f.on_ground;
+                *since = 0.;
+                landing.bounces += u32::from(!f.on_ground);
+            }
             if f.on_ground {
                 landing.g = landing.g.max(f.g);
-                if !*on_ground_now {
-                    *on_ground_now = true;
-                }
-            } else if *on_ground_now && *since <= BOUNCE_WINDOW_S {
-                landing.bounces += 1;
-                *on_ground_now = false;
             }
             let settled = f.on_ground && *since >= SETTLE_S;
-            let went_around = !f.on_ground && *since > BOUNCE_WINDOW_S;
+            let went_around = !f.on_ground && *since > BOUNCE_S;
             if settled {
                 return self.pending.take().map(|(l, _, _)| l);
             }
@@ -276,6 +278,8 @@ mod tests {
         let out = fly(&mut d, &[(air(-400.), 60.), (ground(1.5), 0.5), (air(100.), 1.0), (ground(1.2), 6.)]);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].bounces, 1);
+        let out = fly(&mut Detector::default(), &[(air(-818.), 60.), (ground(1.5), 0.5), (air(100.), 2.5), (ground(1.2), 0.5), (air(50.), 1.5), (ground(1.1), 6.)]);
+        assert_eq!((out.len(), out[0].bounces, out[0].vs_fpm), (1, 2, -818.), "still a landing after bouncing for 5 s");
         let mut tg = Detector::default();
         assert!(fly(&mut tg, &[(air(-300.), 60.), (ground(1.2), 2.0), (air(800.), 30.)]).is_empty());
         assert!(fly(&mut Detector::default(), &[(ground(1.0), 10.), (air(500.), 5.), (ground(1.0), 10.)]).is_empty(), "a hop is not a flight");

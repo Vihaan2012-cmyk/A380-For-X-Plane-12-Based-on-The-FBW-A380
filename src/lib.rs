@@ -75,6 +75,7 @@ mod lights;
 // [slot modules: oxygen] Crew and passenger oxygen quantity, consumption,
 // low-pressure caution and mask deployment.
 mod oxygen;
+mod flight_events;
 mod flight_watch;
 mod cabin_mood;
 #[cfg(feature = "js")]
@@ -89,6 +90,8 @@ mod native_systems_host_patches;
 mod native_fms_shadow;
 #[cfg(feature = "native-displays")]
 mod mfd_native_host;
+#[cfg(feature = "native-displays")]
+mod plan_files;
 #[cfg(feature = "native-displays")]
 mod oit_native_host;
 #[cfg(feature = "js")]
@@ -117,6 +120,7 @@ mod cockpit_levers;
 pub mod xp;
 // [slot modules: flight_controls] X-Plane's surfaces follow FlyByWire's actuators.
 mod control_response;
+mod pitch_power;
 mod roll_power;
 mod flight_controls;
 mod handling;
@@ -137,6 +141,8 @@ pub mod scenarios;
 // doc for the seam and how to add scenarios.
 #[cfg(test)]
 mod offline_harness;
+#[cfg(test)]
+mod approach_sim;
 // The engine/fuel chain of `Plugin::tick`, runnable against `Xplm::dummy()`
 // for the offline emulator (see the module doc).
 #[cfg(any(test, feature = "test-support"))]
@@ -1479,6 +1485,7 @@ struct Plugin {
     oxygen: oxygen::Oxygen,
     // [slot fields: cabin option] The EFB's "Passenger cabin" switch.
     flight_watch: flight_watch::FlightWatch,
+    flight_events: flight_events::FlightEvents,
     cabin_mood: cabin_mood::CabinMood,
     spill_lights: spill_lights::SpillLights,
     wing_flex: wing_flex::WingFlexAnims,
@@ -1801,7 +1808,6 @@ struct Computed {
     mass: Option<DataRef>,
     paused: Option<DataRef>,
     sim_step: Option<DataRef>,
-    sim_speed: Option<DataRef>,
     gear_deploy: Option<DataRef>,
     zulu: Option<DataRef>,
     local_time: Option<DataRef>,
@@ -2088,7 +2094,6 @@ impl Plugin {
             mass: xplm.find("sim/flightmodel/weight/m_total"),
             paused: xplm.find("sim/time/paused"),
             sim_step: xplm.find("sim/operation/misc/frame_rate_period"),
-            sim_speed: xplm.find("sim/time/sim_speed_actual"),
             gear_deploy: xplm.find("sim/flightmodel2/gear/deploy_ratio"),
             zulu: xplm.find("sim/time/zulu_time_sec"),
             local_time: xplm.find("sim/time/local_time_sec"),
@@ -2160,6 +2165,7 @@ impl Plugin {
             // [slot init: oxygen]
             oxygen,
             flight_watch: flight_watch::FlightWatch::default(),
+            flight_events: flight_events::FlightEvents::default(),
             cabin_mood: cabin_mood::CabinMood::default(),
             spill_lights: spill_lights::SpillLights::default(),
             wing_flex: wing_flex::WingFlexAnims::new(),
@@ -2255,7 +2261,7 @@ impl Plugin {
 
     fn sim_delta(&self, elapsed_wall_s: f64) -> f64 {
         let x = self.vars.xplm;
-        sim_delta(elapsed_wall_s, self.computed.sim_step.map(|d| x.get_f(d) as f64), self.computed.sim_speed.map(|d| x.get_f(d) as f64))
+        sim_delta(elapsed_wall_s, self.computed.sim_step.map(|d| x.get_f(d) as f64))
     }
 
     /// Decide the start state again once X-Plane has placed the aircraft,
@@ -2349,6 +2355,10 @@ impl Plugin {
             self.vars.write(&id, *value);
         }
         if !loading {
+            fuel::Fuel::set_pump_buttons(&mut self.vars, state.into());
+            if let Some(fuel) = self.fuel.as_mut() {
+                fuel.respawn();
+            }
             let read = |name: &str| cockpit.iter().find(|(n, _)| n == name).map_or(0., |(_, v)| *v);
             log(&format!(
                 "start state {}: {} cockpit controls from FlyByWire's flight file, gear lever {}, parking brake {}",
@@ -2380,6 +2390,17 @@ impl Plugin {
             if let Some(copy) = aircraft_reset::backup(self.persistence.path()) {
                 log(&format!("reset: the old airframe is kept as {}", copy.display()));
             }
+        }
+        self.persistence.repair_structure();
+        if kind == aircraft_reset::Kind::Repair {
+            for (id, _) in self.damage.structure.strength.overstress_levels() {
+                mel::request_repair(id);
+            }
+            self.damage.structure.strength = Default::default();
+            log("reset: wings, tail and engine pylons repaired to full strength");
+            return;
+        }
+        if kind == aircraft_reset::Kind::Airframe {
             let (config, _) = self.random_failures.snapshot();
             self.persistence.reset();
             self.persistence.state.random_failures_config = config;
@@ -2405,6 +2426,7 @@ impl Plugin {
         crate::spawn::mark_new_spawn();
         let _ = self.persistence.save();
         log(match kind {
+            aircraft_reset::Kind::Repair => return,
             aircraft_reset::Kind::Airframe => "reset: new airframe (wear, hours, MEL, tech log, walkaround) and every system back to its start state",
             aircraft_reset::Kind::AircraftState => "reset: failures cleared, damage repaired, breakers reset, systems back to their start state",
         });
@@ -2510,7 +2532,7 @@ impl Plugin {
         // `correctness.before_systems` hands the active failure set to the
         // systems tick below.
         self.breakers.pre_systems(&mut self.vars, &mut self.circuits);
-        self.sensors.update_inputs(&mut self.vars, xplm, self.time);
+        self.sensors.update_inputs(&mut self.vars, xplm, self.fbw_extras.runways(), self.time);
         // hyperrealism.md physics workstream 4: before the systems tick,
         // which reads its ADIRS_SENSED_* outputs in place of raw X-Plane
         // truth (docs/physics/adirs.md; patches/fbw-rust/navigation-sensors.patch).
@@ -2548,6 +2570,7 @@ impl Plugin {
         self.surv_panel.update(&mut self.vars, xplm);
         self.ground_service_panel.update(&mut self.vars);
         let events = afs_events::take();
+        self.flight_events.buttons(&events);
         // Sidestick priority takeover pushbuttons: a held state (see
         // afs_events::PriorityTakeoverCommands), written straight into the
         // LVars the PRIM/SEC discrete inputs read every tick
@@ -2870,6 +2893,7 @@ impl Plugin {
         if !crate::xp_writes_skip("forces") {
             self.drag_match.update(xplm, delta, true, self.engine_forces.applied_thrust_n());
         }
+        self.flight_events.update(&mut self.vars, xplm, self.fbw_extras.runways(), delta);
         self.flight_watch.update(&mut self.vars, delta);
         self.cabin_mood.update(&mut self.vars, xplm, delta);
         self.spill_lights.update(&mut self.vars);
@@ -2907,7 +2931,7 @@ impl Plugin {
         // worker, its thresholds back; TCAS targets before the scripts ask.
         self.mapdata.update(&mut self.vars, xplm);
         crate::perf::lap("native: terrain_probe");
-        terrain_probe::tick(&mut self.vars, self.time);
+        terrain_probe::tick(&mut self.vars, self.fbw_extras.runways(), self.time);
         crate::perf::lap("tick-after-systems: maintenance_log");
         self.maintenance_log.update(&mut self.vars, xplm);
         // Scripts after the systems, as MSFS instruments update after them.
@@ -3634,11 +3658,10 @@ unsafe extern "C" fn flight_loop(
 
 static mut DIAG_SAMPLER: Option<diag::Sampler> = None;
 
-/// One frame of sim time: X-Plane's physics step times how many of them the
-/// frame ran (`sim_speed_actual`: 4 at 4x time acceleration, per DataRefs.txt).
-fn sim_delta(elapsed_wall_s: f64, sim_step_s: Option<f64>, sim_speed: Option<f64>) -> f64 {
-    let speed = sim_speed.filter(|s| s.is_finite() && *s >= 1.).unwrap_or(1.);
-    let step = sim_step_s.filter(|s| s.is_finite() && *s > 0.).unwrap_or(elapsed_wall_s) * speed;
+/// One frame of sim time. `frame_rate_period` already counts time acceleration: multiplied by the sim speed as well, the
+/// plugin's clock ran 60 s in 30 s of X-Plane's at 2x (flight of 28 December 2026, "state:" lines).
+fn sim_delta(elapsed_wall_s: f64, sim_step_s: Option<f64>) -> f64 {
+    let step = sim_step_s.filter(|s| s.is_finite() && *s > 0.).unwrap_or(elapsed_wall_s);
     step.clamp(0.001, 0.2)
 }
 
@@ -3727,7 +3750,11 @@ pub unsafe extern "C" fn XPluginStart(
     let xplm_ref = &raw mut XPLM;
     *xplm_ref = Some(xplm);
     diag::start();
-    log(&format!("starting on {} {}, X-Plane at {:?}", std::env::consts::OS, std::env::consts::ARCH, xp::system_path()));
+    log(&format!("starting on {} {}, X-Plane at {:?}", std::env::consts::OS, std::env::consts::ARCH, xp::system_path().map(|p| flight_events::without_user(&p.to_string_lossy()))));
+    // Set by whoever builds a test version: which changes it carries.
+    if let Some(build) = option_env!("FBW_TEST_BUILD") {
+        log(&format!("test build: {build}"));
+    }
     if let Some(dir) = diag::dir() {
         log(&format!("diagnostics capture is on: {}", dir.display()));
     }
@@ -3810,6 +3837,7 @@ pub unsafe extern "C" fn XPluginDisable() {
             // [slot release: flight_controls] Surfaces back to X-Plane.
             plugin.flight_controls.release(xplm);
             plugin.handling.release(xplm);
+            plugin.cockpit_levers.release(xplm);
             // W209: hands X-Plane's own hypoxia/oxygen system back
             // (`oxygen::Oxygen::release`, `override_oxygen_system`).
             plugin.oxygen.release(xplm);
@@ -3926,21 +3954,14 @@ mod tests {
 
     #[test]
     fn the_systems_tick_on_x_planes_sim_step_when_low_fps_slows_its_clock() {
-        assert_eq!(sim_delta(0.124, Some(0.05), None), 0.05, "8 fps: X-Plane advanced 0.05 s of flight, not 0.124");
-        assert_eq!(sim_delta(0.033, Some(0.033), None), 0.033);
-        assert_eq!(sim_delta(0.04, None, None), 0.04);
-        assert_eq!(sim_delta(0.04, Some(0.), None), 0.04);
-        assert_eq!(sim_delta(0.04, Some(f64::NAN), None), 0.04);
-        assert_eq!(sim_delta(5.0, Some(3.0), None), 0.2);
-        assert_eq!(sim_delta(0.0, None, None), 0.001);
-    }
-
-    #[test]
-    fn time_acceleration_advances_the_systems_by_the_sims_actual_speed() {
-        assert_eq!(sim_delta(0.025, Some(0.025), Some(4.)), 0.1, "4x: four physics steps per frame");
-        assert_eq!(sim_delta(0.025, Some(0.025), Some(1.)), 0.025);
-        assert_eq!(sim_delta(0.025, Some(0.025), Some(0.)), 0.025, "paused reads 0; the pause check handles it");
-        assert_eq!(sim_delta(0.025, Some(0.025), Some(f64::NAN)), 0.025);
+        assert_eq!(sim_delta(0.124, Some(0.05)), 0.05, "8 fps: X-Plane advanced 0.05 s of flight, not 0.124");
+        assert_eq!(sim_delta(0.033, Some(0.033)), 0.033);
+        assert_eq!(sim_delta(0.018, Some(0.036)), 0.036, "2x: X-Plane's step is already doubled");
+        assert_eq!(sim_delta(0.04, None), 0.04);
+        assert_eq!(sim_delta(0.04, Some(0.)), 0.04);
+        assert_eq!(sim_delta(0.04, Some(f64::NAN)), 0.04);
+        assert_eq!(sim_delta(5.0, Some(3.0)), 0.2);
+        assert_eq!(sim_delta(0.0, None), 0.001);
     }
 
     /// W99: `A32NX_RUDDER_PEDAL_POSITION` read a constant 13.6054% at cold

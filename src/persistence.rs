@@ -136,6 +136,8 @@ pub struct Persistence {
     path: PathBuf,
     /// Seconds of real time since the last save (periodic save timer).
     since_save: f64,
+    /// The setting was off when the aircraft loaded, so `state` never held the saved airframe and must not replace it.
+    set_aside: bool,
     pub state: AirframeState,
 }
 
@@ -146,9 +148,19 @@ const SAVE_INTERVAL_S: f64 = 120.0;
 impl Persistence {
     /// `xplane_root` is X-Plane's own root (the directory `Output/` lives
     /// under); the plugin already knows it to find `Output/preferences/`.
+    ///
+    /// With `xphfbw.persistence` off the aircraft starts as a new airframe,
+    /// and the saved one waits in its file until the setting is on again.
     pub fn new(xplane_root: &Path) -> Self {
+        Self::open(xplane_root, crate::app_settings::current().persistence)
+    }
+
+    fn open(xplane_root: &Path, enabled: bool) -> Self {
         let path = xplane_root.join("Output").join("preferences").join("fbw_a380x_airframe.json");
-        let state = Self::load(&path).unwrap_or_default();
+        let state = if enabled { Self::load(&path).unwrap_or_default() } else { AirframeState::default() };
+        if !enabled && path.is_file() {
+            crate::log("airframe wear and damage persistence is off: the saved wear and damage were not loaded");
+        }
         if !state.tyres.is_empty() {
             crate::physics::tyre::restore_airframe(state.tyres.clone());
         }
@@ -156,7 +168,7 @@ impl Persistence {
         if let Some(o) = &state.oxygen {
             crate::deep::oxygen::live::request_restore(o.clone());
         }
-        Self { path, since_save: 0.0, state }
+        Self { path, since_save: 0.0, set_aside: !enabled, state }
     }
 
     fn load(path: &Path) -> Option<AirframeState> {
@@ -194,9 +206,8 @@ impl Persistence {
     /// live on every call, so turning it off mid-session stops the
     /// periodic autosave, the exit save, and "reset airframe"'s save from
     /// writing anything further; the file already on disk (if any) is left
-    /// exactly as it was. In-memory wear/damage/failure state keeps
-    /// updating regardless: this setting is about the file, not the
-    /// simulation.
+    /// exactly as it was, and not loaded at the next aircraft load either.
+    /// In-memory wear/damage/failure state keeps updating regardless.
     pub fn save(&self) -> std::io::Result<()> {
         self.save_if_enabled(crate::app_settings::current().persistence)
     }
@@ -206,11 +217,8 @@ impl Persistence {
     /// the "disabled means untouched" behaviour is unit-testable without
     /// the real process-wide settings watcher.
     fn save_if_enabled(&self, enabled: bool) -> std::io::Result<()> {
-        if !enabled {
+        if !enabled || self.set_aside {
             return Ok(());
-        }
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir)?;
         }
         let mut state = self.state.clone();
         if let Some(tyres) = crate::physics::tyre::snapshot() {
@@ -218,7 +226,14 @@ impl Persistence {
         }
         state.cms = crate::maintenance_log::saved();
         state.oxygen = crate::deep::oxygen::live::latest_saved().or(state.oxygen);
-        let json = serde_json::to_string_pretty(&state).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        self.write(&state)
+    }
+
+    fn write(&self, state: &AirframeState) -> std::io::Result<()> {
+        if let Some(dir) = self.path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let json = serde_json::to_string_pretty(state).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
         let path = &self.path;
         let write = move || state_snapshot::codec::write_atomic(path, json.as_bytes());
         match file_mutex() {
@@ -245,10 +260,22 @@ impl Persistence {
         &self.path
     }
 
+    /// Makes every wing, tail and pylon sound again, here and in the file, which keeps the rest of what it holds even
+    /// while the setting is off.
+    pub fn repair_structure(&mut self) {
+        self.state.structure = Default::default();
+        let Some(mut saved) = Self::load(&self.path).filter(|s| s.structure != Default::default()) else { return };
+        saved.structure = Default::default();
+        if let Err(e) = self.write(&saved) {
+            crate::log(&format!("could not save the repair to fbw_a380x_airframe.json: {e}"));
+        }
+    }
+
     /// "New airframe": wipe all wear/damage/MEL/failure history and save
     /// immediately, for the Study panel's reset action.
     pub fn reset(&mut self) {
         self.state = AirframeState::default();
+        self.set_aside = false;
         crate::physics::tyre::restore_airframe(Vec::new());
         crate::maintenance_log::clear();
         let _ = self.save();
@@ -313,6 +340,28 @@ mod tests {
         let p = Persistence::new(&dir);
         assert_eq!(p.state.airframe_hours, 7.0, "the rest of an old file must still load");
         assert!(p.state.walkaround_installed.is_empty(), "a missing field defaults to an empty map");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn with_the_setting_off_saved_damage_is_set_aside_and_can_be_repaired() {
+        let dir = std::env::temp_dir().join(format!("fbw_persistence_off_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut p = Persistence::open(&dir, true);
+        p.state.airframe_hours = 42.0;
+        p.state.structure.pylon[1] = 1.2;
+        p.save_if_enabled(true).unwrap();
+
+        let mut off = Persistence::open(&dir, false);
+        assert_eq!(off.state.structure, Default::default(), "starts undamaged");
+        assert_eq!(off.state.airframe_hours, 0.0);
+        off.save_if_enabled(true).unwrap();
+        assert_eq!(Persistence::open(&dir, true).state.structure.pylon[1], 1.2, "switched on again later, the saved airframe is still there");
+
+        off.repair_structure();
+        let repaired = Persistence::open(&dir, true);
+        assert_eq!(repaired.state.structure, Default::default());
+        assert_eq!(repaired.state.airframe_hours, 42.0, "only the damage goes");
         std::fs::remove_dir_all(&dir).ok();
     }
 

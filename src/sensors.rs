@@ -33,6 +33,7 @@
 //! | GPS GROUND TRUE TRACK | flightmodel/position/hpath | [0, 360) |
 //! | GPS GROUND MAGNETIC TRACK | hpath + (mag_psi - psi) | [0, 360) |
 //! | INCIDENCE ALPHA | flightmodel/position/alpha | degrees, same sign |
+//! | MAGVAR | World Magnetic Model (wmm.rs) at latitude, longitude | degrees, east positive |
 //! | PLANE HEADING DEGREES MAGNETIC | flightmodel/position/mag_psi | degrees |
 //! | PLANE LONGITUDE | flightmodel/position/longitude | degrees |
 //! | LIGHT BEACON | cockpit2/switches/beacon_on | bool |
@@ -42,6 +43,7 @@
 //! | NAV ...:3 (the PRIMs' ILS) | cockpit2/radios/.../nav_*[2] | see [`Ils`] |
 //! | AMBIENT IN CLOUD (ICE-001) | weather/aircraft/cloud_base_msl_m[0..3], cloud_tops_msl_m, cloud_coverage_percent, flightmodel/position/elevation | see [`is_in_cloud`] |
 
+use crate::extra_backend_fbw::Runways;
 use std::ffi::{c_char, c_int, c_void, CString};
 
 use systems::simulation::{SimulatorReaderWriter, VariableIdentifier, VariableRegistry};
@@ -270,18 +272,31 @@ pub fn course_deviation_deg(lat: f64, lon: f64, anchor_lat: f64, anchor_lon: f64
 }
 
 /// The localizer serving the aircraft among a frequency's antennas (lat, lon, true course), with its
-/// deviation: the nearest within reach that has the aircraft in its front sector, as both ends of a
-/// runway can share a frequency (EGLL 09R and 27L on 109.50) and the other end's antenna is nearer.
-fn serving_localizer(lat: f64, lon: f64, sites: &[(f64, f64, f64)]) -> Option<((f64, f64, f64), f64)> {
+/// deviation: the nearest within reach that has the aircraft in its front sector and serves the landing
+/// direction (`landing_true_deg`), as both ends of a runway can share a frequency (EGLL 09R and 27L on
+/// 109.50, KEWR 04L and 22R on 110.75). The other end's antenna is the nearer one, and short final
+/// passes over it into its front sector.
+fn serving_localizer(lat: f64, lon: f64, landing_true_deg: f64, sites: &[(f64, f64, f64)]) -> Option<((f64, f64, f64), f64)> {
     sites
         .iter()
         .filter(|&&(la, lo, _)| (lat - la).abs() < 0.4 && (lon - lo).abs() < 0.6)
+        .filter(|&&(_, _, course)| normalise_180(course - landing_true_deg).abs() < 90.)
         .map(|&(la, lo, course)| ((la, lo, course), course_deviation_deg(lat, lon, la, lo, course)))
         .filter(|(_, d)| d.abs() < LOC_FRONT_DEG)
         .min_by(|((a1, o1, _), _), ((a2, o2, _), _)| {
             let d = |la: f64, lo: f64| crate::false_glideslope::distance_m(lat, lon, la, lo);
             d(*a1, *o1).total_cmp(&d(*a2, *o2))
         })
+}
+
+/// The true direction the approach lands in: the FMS's magnetic course (negative when it has none), else where
+/// the aircraft points.
+fn landing_direction_deg(ls_course_deg: f64, magvar_deg: f64, heading_true_deg: f64) -> f64 {
+    if ls_course_deg >= 0. {
+        ls_course_deg - magvar_deg
+    } else {
+        heading_true_deg
+    }
 }
 
 /// True height above the aerodrome for a barometric one when colder than ISA (ICAO PANS-OPS cold temperature correction).
@@ -392,6 +407,8 @@ struct Ils {
     /// Every localizer antenna on the frequency: (lat, lon, true course).
     loc_sites: Option<(c_int, Vec<(f64, f64, f64)>)>,
     geometric_loc_noted: Option<(c_int, i64)>,
+    /// The serving localizer and its beam on the runway's own centreline, once the runways are read.
+    centred: Option<((f64, f64, f64), (f64, f64, f64))>,
     /// The frequency whose glide slope was last taken from the nav database, logged once.
     own_gs_noted: Option<c_int>,
     borrowed_gs_noted: Option<c_int>,
@@ -403,6 +420,8 @@ struct Ils {
     fls_active_id: VariableIdentifier,
     /// FMA lateral/vertical mode, FG roll command, FG track error: for the approach log.
     approach_ids: [VariableIdentifier; 4],
+    ls_course_id: VariableIdentifier,
+    loop_ids: [VariableIdentifier; 4],
     approach_logged: f64,
     altitude: Option<DataRef>,
 }
@@ -462,6 +481,7 @@ impl Ils {
             looked_up: None,
             loc_sites: None,
             geometric_loc_noted: None,
+            centred: None,
             own_gs_noted: None,
             borrowed_gs_noted: None,
             nav3_gs_seen: None,
@@ -469,11 +489,13 @@ impl Ils {
             fls_active_id: vars.get("FLS_1_ACTIVE".to_owned()),
             approach_ids: ["FMA_LATERAL_MODE", "FMA_VERTICAL_MODE", "FG_PHI_COMMAND", "FG_TRACK_ANGLE_ERROR"].map(|n| vars.get(n.to_owned())),
             approach_logged: f64::NEG_INFINITY,
+            ls_course_id: vars.get("FM_LS_COURSE".to_owned()),
+            loop_ids: ["PRIM_1_PFD_SELECTED_SPEED", "AUTOTHRUST_N1_COMMANDED:1", "LEFT_OUTBOARD_ELEV_GREEN_COMMANDED_POSITION", "HYD_FINAL_THS_DEFLECTION"].map(|n| vars.get(n.to_owned())),
             altitude: xplm.find("sim/cockpit2/gauges/indicators/altitude_ft_pilot"),
         }
     }
 
-    fn update(&mut self, vars: &mut Vars, xplm: &Xplm, psi: f64, mag_psi: f64, longitude: f64, time: f64) {
+    fn update(&mut self, vars: &mut Vars, xplm: &Xplm, runways: Option<&Runways>, psi: f64, mag_psi: f64, longitude: f64, time: f64) {
         let n = ILS_RECEIVER + 1;
         let ints = |d: Option<DataRef>| {
             let mut v = [0 as c_int; ILS_RECEIVER + 1];
@@ -544,7 +566,12 @@ impl Ils {
         let near = |site: &GsSite| (lat - site.lat).abs() < 0.4 && (longitude - site.lon).abs() < 0.6;
         // X-Plane's needle dot is no fixed angle (the beam's width follows the runway), while FlyByWire's LOC
         // law takes the deviation as a true angle; with the antenna known it is measured from it, as MSFS does.
-        let serving = if loc_valid { serving_localizer(lat, longitude, self.localizers(freq)) } else { None };
+        let landing = landing_direction_deg(vars.read(&self.ls_course_id), magnetic_minus_true(psi, mag_psi), psi);
+        let serving = if loc_valid { serving_localizer(lat, longitude, landing, self.localizers(freq)) } else { None };
+        let serving = serving.map(|(site, _)| {
+            let (la, lo, course) = self.centred_beam(site, runways);
+            ((la, lo, course), course_deviation_deg(lat, longitude, la, lo, course))
+        });
         let geometric_loc = serving.map(|(_, d)| d);
         let hdef_dots = floats(self.hdef)[ILS_RECEIVER] as f64;
         let loc_deg = geometric_loc.unwrap_or(hdef_dots * LOC_DEG_PER_DOT);
@@ -627,11 +654,14 @@ impl Ils {
         if (30. ..=34.).contains(&lateral) && (time - self.approach_logged).abs() >= 1. {
             self.approach_logged = time;
             let x = |n: &str| xplm.find(n).map_or(f64::NAN, |d| xplm.get_f(d) as f64);
+            let [speed_target, n1_command, elevator, stabiliser] = self.loop_ids.map(|id| vars.read(&id));
+            let speed_target = crate::prim::from_simvar(speed_target).Data;
             crate::log(&format!(
-                "approach: lat {lateral} vert {vertical_mode} loc {:.3} deg dme {:.2} gs {:.3} deg ({}) | phi cmd {phi_c:.1} roll {:.1} hdg {:.1} trk {:.1} trk err {track_err:.2} | vs {:.0} ias {:.0} alpha {:.1}",
+                "approach: lat {lateral} vert {vertical_mode} loc {:.3} deg dme {:.2} gs {:.3} deg ({}) | phi cmd {phi_c:.1} roll {:.1} hdg {:.1} trk {:.1} trk err {track_err:.2} | vs {:.0} ias {:.1} alpha {:.1} | pitch {:.2} q {:.2} elev {elevator:.1} ths {stabiliser:.2} | spd tgt {speed_target:.0} N1 cmd {n1_command:.1} | agl {:.0} ft",
                 values[1], values[5], values[3], if values[2] > 0. { "valid" } else { "flag" },
                 x("sim/flightmodel/position/phi"), x("sim/flightmodel/position/psi"), x("sim/flightmodel/position/hpath"),
                 x("sim/flightmodel/position/vh_ind_fpm"), x("sim/flightmodel/position/indicated_airspeed"), x("sim/flightmodel/position/alpha"),
+                x("sim/flightmodel/position/theta"), x("sim/flightmodel/position/Q"), x("sim/flightmodel/position/y_agl") / 0.3048,
             ));
         }
         for (id, v) in self.ids.iter().zip(values) {
@@ -672,6 +702,20 @@ impl Ils {
             lon,
             elevation_m,
         })
+    }
+
+    /// `site`'s beam moved onto the centreline of the runway it serves, where the scenery has one. The nav database's
+    /// antenna can stand beside the painted centreline: KEWR 04L's by 13 ft, all of which the autoland flew.
+    fn centred_beam(&mut self, site: (f64, f64, f64), runways: Option<&Runways>) -> (f64, f64, f64) {
+        if let Some((_, beam)) = self.centred.filter(|(s, _)| *s == site) {
+            return beam;
+        }
+        let Some(runways) = runways else { return site };
+        let beam = runways.centred_beam(site.0, site.1, site.2).unwrap_or(site);
+        self.centred = Some((site, beam));
+        let moved_ft = crate::false_glideslope::distance_m(site.0, site.1, beam.0, beam.1) / 0.3048;
+        crate::log(&format!("ils: localizer beam moved {moved_ft:.1} ft onto the runway's centreline, course {:.3} to {:.3} true", site.2, beam.2));
+        beam
     }
 
     /// Every localizer antenna on `freq` (lat, lon, true course), read once per frequency by walking
@@ -785,7 +829,7 @@ pub struct Sensors {
     baro_stby: Option<DataRef>,
     alt_stby: Option<DataRef>,
     pressure_alt: Option<DataRef>,
-    // hpath, psi, mag_psi, alpha, longitude, beacon, pushback
+    // hpath, psi, mag_psi, alpha, longitude, beacon, pushback, Better Pushback, latitude
     scalars: Vec<Option<DataRef>>,
     // Variables.
     compression: [VariableIdentifier; 5],
@@ -803,6 +847,7 @@ pub struct Sensors {
     magnetic_track: VariableIdentifier,
     alpha: VariableIdentifier,
     heading_magnetic: VariableIdentifier,
+    magvar: VariableIdentifier,
     longitude: VariableIdentifier,
     beacon: VariableIdentifier,
     pushback: VariableIdentifier,
@@ -855,6 +900,8 @@ impl Sensors {
         let magnetic_track = vars.get("GPS GROUND MAGNETIC TRACK".into());
         let alpha = vars.get("INCIDENCE ALPHA".into());
         let heading_magnetic = vars.get("PLANE HEADING DEGREES MAGNETIC".into());
+        // The FMS takes its variation from here: bearing to the next waypoint, DIR TO.
+        let magvar = vars.get("MAGVAR".into());
         let longitude = vars.get("PLANE LONGITUDE".into());
         let beacon = vars.get("LIGHT BEACON".into());
         let pushback = vars.get("PUSHBACK STATE".into());
@@ -913,6 +960,7 @@ impl Sensors {
                     "sim/cockpit2/switches/beacon_on",
                     "sim/aircraft/overflow/pushback_attached",
                     "bp/connected",
+                    "sim/flightmodel/position/latitude",
                 ],
             ),
             nav_stats_at: None,
@@ -932,6 +980,7 @@ impl Sensors {
             magnetic_track,
             alpha,
             heading_magnetic,
+            magvar,
             longitude,
             beacon,
             pushback,
@@ -949,7 +998,7 @@ impl Sensors {
     }
 
     /// Before the PRIMs and the systems.
-    pub fn update_inputs(&mut self, vars: &mut Vars, xplm: &Xplm, time: f64) {
+    pub fn update_inputs(&mut self, vars: &mut Vars, xplm: &Xplm, runways: Option<&Runways>, time: f64) {
         let floats = |d: Option<DataRef>| {
             d.map(|d| {
                 let mut v = [0f32; 5];
@@ -1089,6 +1138,9 @@ impl Sensors {
         }
         if let Some(lon) = longitude {
             vars.write_from_xplane(&self.longitude, lon);
+            if let Some(lat) = s[8].map(|d| xplm.get_d(d)) {
+                vars.write_from_xplane(&self.magvar, crate::wmm::declination(lat, lon));
+            }
         }
         if let Some(d) = s[5] {
             vars.write_from_xplane(&self.beacon, (xplm.get_i(d) != 0) as i32 as f64);
@@ -1098,7 +1150,7 @@ impl Sensors {
             vars.write_from_xplane(&self.pushback, pushback_state(xplm.get_i(d) != 0 || better_pushback));
         }
         if let (Some(psi), Some(mag)) = (psi, mag_psi) {
-            self.ils.update(vars, xplm, psi, mag, longitude.unwrap_or(0.), time);
+            self.ils.update(vars, xplm, runways, psi, mag, longitude.unwrap_or(0.), time);
         }
 
         // A-SKID switch: copy the cockpit's own current position through
@@ -1543,13 +1595,38 @@ mod tests {
         let egcc = (53.35, -2.27, 50.);
         let sites = [ibb, egcc, ill];
         // 7 NM east on the 27L final (the 18:50 autosave): IBB is nearer, but the plane is behind it.
-        let (site, d) = serving_localizer(51.46383, -0.23791, &sites).expect("27L serves");
+        let (site, d) = serving_localizer(51.46383, -0.23791, 270., &sites).expect("27L serves");
         assert_eq!(site, ill);
         assert!(d.abs() < 1., "{d}");
         // West of the field it is 09R's.
-        assert_eq!(serving_localizer(51.4645, -0.70, &sites).map(|(s, _)| s), Some(ibb));
+        assert_eq!(serving_localizer(51.4645, -0.70, 90., &sites).map(|(s, _)| s), Some(ibb));
         // Abeam the field, outside both front sectors: none, X-Plane's needle is used.
-        assert!(serving_localizer(51.60, -0.46, &sites).is_none());
+        assert!(serving_localizer(51.60, -0.46, 90., &sites).is_none());
+    }
+
+    /// The 26 December 2026 autoland at KEWR 04L: over 22R's antenna, 0.7 NM before the threshold's glide slope
+    /// antenna, the localizer jumped from 0.05 to 30 degrees and the aircraft rolled off the centreline.
+    #[test]
+    fn short_final_keeps_its_own_localizer_when_it_passes_over_the_opposite_ends() {
+        // FAA AIP KEWR: 04L's antenna beyond the far end, 22R's just before the 04L threshold, both on 110.75.
+        let i_ewr = (40.705053, -74.160587, 25.74);
+        let i_jnn = (40.672887, -74.181035, 205.74);
+        let sites = [i_ewr, i_jnn];
+        let (north, east) = (25.74f64.to_radians().cos() / 60., 25.74f64.to_radians().sin() / 60. / 40.69f64.to_radians().cos());
+        // The FMS's 39 degrees magnetic with 13 west, and its absence with 3 degrees of crab.
+        for landing in [landing_direction_deg(39., 13., 23.), landing_direction_deg(-1., 13., 23.)] {
+            for tenth in 5..=100 {
+                let nm = tenth as f64 / 10.;
+                let (site, d) = serving_localizer(i_ewr.0 - north * nm, i_ewr.1 - east * nm, landing, &sites).expect("04L serves");
+                assert_eq!(site, i_ewr, "{nm} NM from the antenna");
+                assert!(d.abs() < 0.1, "{nm} NM: {d}");
+            }
+        }
+        // Landing the other way it is 22R's, over 04L's antenna too.
+        for nm in [-2., -0.2, 0.5, 1.5] {
+            let served = serving_localizer(i_ewr.0 - north * nm, i_ewr.1 - east * nm, landing_direction_deg(219., 13., 206.), &sites);
+            assert_eq!(served.map(|(s, _)| s), Some(i_jnn), "{nm} NM");
+        }
     }
 
     #[test]

@@ -1,4 +1,6 @@
-use crate::grid::{GeoGrid, Probe};
+use std::collections::VecDeque;
+
+use crate::grid::{Cell, GeoGrid, Probe};
 
 /// GENERIC: cell sizes and grid size chosen so the finest level covers ARC 20 / ROSE 40 and the
 /// coarsest the 640 nm ring.
@@ -6,6 +8,13 @@ pub const LEVEL_CELL_NM: [f64; 4] = [0.25, 1.0, 4.0, 8.0];
 pub const GRID_N: usize = 176;
 pub const MAX_MISS_TRIES: u8 = 3;
 pub const MISS_RETRY_FRAMES: u32 = 120;
+/// X-Plane has scenery only within a degree or two of the aircraft, so cells further ahead miss and are
+/// given up long before the aircraft gets there. This often, one level (in turn) tries a single given-up
+/// cell of every one-degree scenery tile again; a hit means the tile has loaded since, and all its misses
+/// are probed anew.
+pub const TILE_CHECK_FRAMES: u32 = 150;
+/// At most this share of a frame's budget goes to those checks.
+const TILE_CHECK_BUDGET_DIVISOR: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ProbeRequest {
@@ -67,6 +76,7 @@ pub struct TerrainMap {
     pub levels: Vec<GeoGrid>,
     scheduler: Scheduler,
     frame: u32,
+    tile_checks: VecDeque<ProbeRequest>,
     /// Each level's generation when a plan last found nothing to probe: until one changes, the next
     /// plan (other than a miss retry) would find nothing again, so it skips the full scan of every grid.
     idle: Option<Vec<u64>>,
@@ -82,7 +92,7 @@ impl TerrainMap {
     pub fn new(n: usize, cells_nm: &[f64]) -> Self {
         let levels: Vec<GeoGrid> = cells_nm.iter().map(|&c| GeoGrid::new(n, c)).collect();
         let n = levels.first().map_or(n, |g| g.n);
-        TerrainMap { levels, scheduler: Scheduler::new(n), frame: 0, idle: None }
+        TerrainMap { levels, scheduler: Scheduler::new(n), frame: 0, tile_checks: VecDeque::new(), idle: None }
     }
 
     /// The finest level whose grid still covers `radius_nm` around the aircraft.
@@ -97,6 +107,28 @@ impl TerrainMap {
         for g in self.levels.iter_mut() {
             g.recentre(lat, lon);
         }
+        self.queue_tile_checks();
+        let checks = self.tile_checks.len().min(budget / TILE_CHECK_BUDGET_DIVISOR);
+        let mut out: Vec<ProbeRequest> = self.tile_checks.drain(..checks).collect();
+        out.extend(self.plan_cells(track_deg, needed_radius_nm, budget - checks));
+        out
+    }
+
+    fn queue_tile_checks(&mut self) {
+        if self.levels.is_empty() || !self.tile_checks.is_empty() || self.frame % TILE_CHECK_FRAMES != 0 {
+            return;
+        }
+        let check = (self.frame / TILE_CHECK_FRAMES) as usize;
+        let level = check % self.levels.len();
+        let g = &self.levels[level];
+        for (i, j) in g.given_up_by_tile(MAX_MISS_TRIES, check / self.levels.len()) {
+            let (lat, lon) = g.cell_centre(i, j);
+            self.tile_checks.push_back(ProbeRequest { level, i, j, lat, lon, generation: g.generation });
+        }
+    }
+
+    /// This frame's unknown cells and due miss retries.
+    fn plan_cells(&mut self, track_deg: f64, needed_radius_nm: f64, budget: usize) -> Vec<ProbeRequest> {
         let retry = self.frame % MISS_RETRY_FRAMES == 0;
         let generations: Vec<u64> = self.levels.iter().map(|g| g.generation).collect();
         if !retry && self.idle.as_ref() == Some(&generations) {
@@ -128,7 +160,11 @@ impl TerrainMap {
         if g.generation != req.generation && g.index_of(req.lat, req.lon) != Some((req.i, req.j)) {
             return false;
         }
+        let missed = matches!(g.cell(req.i, req.j), Cell::Miss { .. });
         g.store(req.i, req.j, probe);
+        if missed && matches!(probe, Probe::Hit { .. }) {
+            g.forget_misses_in_tile(req.i, req.j);
+        }
         true
     }
 
@@ -223,5 +259,39 @@ mod tests {
         assert_eq!(m.level_for(40.), 1);
         assert_eq!(m.level_for(160.), 2);
         assert_eq!(m.level_for(640.), 3);
+    }
+
+    /// X-Plane's scenery as the plugin sees it: whole one-degree tiles, the aircraft's own and
+    /// those around it; a probe elsewhere misses.
+    fn loaded(aircraft: (f64, f64), lat: f64, lon: f64) -> Probe {
+        let near = |a: f64, b: f64| (a.floor() - b.floor()).abs() <= 1.;
+        if near(aircraft.0, lat) && near(aircraft.1, lon) {
+            world(lat, lon)
+        } else {
+            Probe::Miss
+        }
+    }
+
+    #[test]
+    fn scenery_that_loads_later_is_picked_up_along_the_flight() {
+        use crate::profile::{profile_along, ProfilePoint};
+        let mut m = TerrainMap::default();
+        // 460 kt north along 152.9E from 33.9S, 60 frames a second, 40 nm range as in flight YSNF-YBCG.
+        let (mut lat, lon) = (-33.9, 152.9);
+        let step = 460. / 3600. / 60. / 60.;
+        let (mut unknown, mut total) = (0, 0);
+        for frame in 0..40 * 60 * 60 {
+            for r in m.plan(lat, lon, 0., 40., 256) {
+                let p = loaded((lat, lon), r.lat, r.lon);
+                m.store(&r, p);
+            }
+            if frame > 3600 && frame % 600 == 0 {
+                let p = profile_along(&m, &[(lat, lon), (lat + 2., lon)], 40., 1., 1.);
+                unknown += p.iter().filter(|p| **p == ProfilePoint::Unknown).count();
+                total += p.len();
+            }
+            lat += step;
+        }
+        assert!(unknown * 100 < total, "{unknown} of {total} points unknown");
     }
 }

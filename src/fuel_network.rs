@@ -84,7 +84,9 @@
 //!    41 gal together, and its 1-gallon "Extra" tanks already give each
 //!    engine the start-up buffer.
 //! 3. **Sharing.** When several sinks share a bottleneck, the split comes
-//!    from a max-flow solution, not from any documented rule.
+//!    from a max-flow solution, not from any documented rule. Tanks filling
+//!    through one line share it equally: FBW opens the valves of feed tanks 2
+//!    and 3 together and expects both to fill.
 //! 4. **Imbalance conditions.** `TankImbalance*` compares the signed
 //!    difference (first target minus second) with the threshold, and
 //!    `TankAbsImbalance*` compares the absolute difference. Both thresholds
@@ -669,6 +671,7 @@ struct JunctionTopo {
 }
 
 /// Max-flow network (Edmonds-Karp) with float capacities.
+#[derive(Clone)]
 struct FlowNet {
     adj: Vec<Vec<usize>>,
     to: Vec<usize>,
@@ -694,6 +697,85 @@ impl FlowNet {
     }
     fn flow(&self, e: usize) -> f64 {
         (self.orig[e] - self.cap[e]).max(0.0)
+    }
+    /// Sets the capacity of an arc that carries nothing yet.
+    fn set_cap(&mut self, e: usize, c: f64) {
+        self.cap[e] = c;
+        self.orig[e] = c;
+    }
+    /// The nodes that more than `least` can still be pushed to from `s`.
+    fn reachable(&self, s: usize, least: f64) -> Vec<bool> {
+        let mut seen = vec![false; self.adj.len()];
+        seen[s] = true;
+        let mut stack = vec![s];
+        while let Some(u) = stack.pop() {
+            for &e in &self.adj[u] {
+                let v = self.to[e];
+                if !seen[v] && self.cap[e] > least {
+                    seen[v] = true;
+                    stack.push(v);
+                }
+            }
+        }
+        seen
+    }
+    /// The maximum flow, shared evenly (max-min) between the sinks behind a
+    /// common bottleneck. `sinks` are the arcs into `t`. A plain
+    /// [`FlowNet::run`] moves the same total but gives a shared line to
+    /// whichever sink it reaches first.
+    fn run_shared(&mut self, s: usize, t: usize, sinks: &[usize]) {
+        let reach = self.reachable(s, EPS);
+        let tail = |net: &Self, e: usize| net.to[e ^ 1];
+        let mut open: Vec<usize> = sinks.iter().copied().filter(|&e| self.cap[e] > EPS && reach[tail(self, e)]).collect();
+        if open.len() < 2 {
+            return self.run(s, t);
+        }
+        let mut whole = self.clone();
+        whole.run(s, t);
+        let total: f64 = open.iter().map(|&e| whole.flow(e)).sum();
+        if total <= EPS {
+            *self = whole;
+            return;
+        }
+        let tiny = 1e-7 * total + EPS;
+        // Each round finds the highest level every open sink can be filled at
+        // together, then settles the sinks that are held there.
+        let mut limit: Vec<(usize, f64)> = Vec::new();
+        while !open.is_empty() {
+            let mut level = total;
+            let mut net;
+            let mut reach;
+            loop {
+                net = self.clone();
+                for &(e, c) in &limit {
+                    net.set_cap(e, c);
+                }
+                for &e in &open {
+                    net.set_cap(e, self.orig[e].min(level));
+                }
+                net.run(s, t);
+                reach = net.reachable(s, tiny);
+                let short: f64 = open.iter().map(|&e| net.cap[e]).sum();
+                // Lowering the level only helps the sinks cut off from the source.
+                let held = open.iter().filter(|&&e| self.orig[e] >= level && !reach[tail(&net, e)]).count();
+                if short <= tiny || held == 0 {
+                    break;
+                }
+                level -= short / held as f64;
+            }
+            let before = open.len();
+            open.retain(|&e| {
+                let done = !reach[tail(&net, e)] || self.orig[e] <= level;
+                if done {
+                    limit.push((e, self.orig[e].min(level)));
+                }
+                !done
+            });
+            if open.is_empty() || open.len() == before {
+                *self = net;
+                return;
+            }
+        }
     }
     fn run(&mut self, s: usize, t: usize) {
         let n = self.adj.len();
@@ -2442,7 +2524,7 @@ impl FuelNetwork {
                 Some(net2.add(u, v, cap))
             })
             .collect();
-        net2.run(s, t);
+        net2.run_shared(s, t, &sink2);
 
         FlowPass {
             f1,
@@ -2560,8 +2642,8 @@ impl FuelNetwork {
 mod tests {
     use super::*;
 
-    const CFG: &str = r"D:\fbw-aircraft\fbw-a380x\src\base\flybywire-aircraft-a380-842\SimObjects\AirPlanes\FlyByWire_A380X\common\config\flight_model.cfg";
-    const TAXI_FLT: &str = r"D:\fbw-aircraft\fbw-a380x\src\base\flybywire-aircraft-a380-842\SimObjects\AirPlanes\FlyByWire_A380X\common\flt\taxi.flt";
+    const CFG: &str = concat!(env!("FBW_TREE"), "/fbw-a380x/src/base/flybywire-aircraft-a380-842/SimObjects/AirPlanes/FlyByWire_A380X/common/config/flight_model.cfg");
+    const TAXI_FLT: &str = concat!(env!("FBW_TREE"), "/fbw-a380x/src/base/flybywire-aircraft-a380-842/SimObjects/AirPlanes/FlyByWire_A380X/common/flt/taxi.flt");
 
     // A380X element indices (flight_model.cfg).
     const LEFT_OUTER: usize = 1;
@@ -2775,6 +2857,48 @@ Pump.2 = Name:PB#Pressure:20#DestinationLine:PBToJ#TankFuelRequired:B#type:elect
         assert!(from_a > 0.0 && from_b > 0.0, "both tanks must feed the gallery: {from_a} / {from_b}");
         assert!((from_a - from_b).abs() < 1e-6 * (from_a + from_b), "uneven draw: {from_a} / {from_b}");
         assert!((net.tank_gallons(3) - (from_a + from_b)).abs() < 1e-6);
+    }
+
+    const SHARED_FILL_CFG: &str = "
+[fuel]
+FUEL_TYPE = 2
+[Fuel_System]
+version = Latest
+engine.1 = name:Eng # index:1
+TANK.1 = Name:Src #capacity: 1000 # unusablecapacity:0
+TANK.2 = Name:X #capacity: 500 # unusablecapacity:0
+TANK.3 = Name:Y #capacity: 500 # unusablecapacity:0
+TANK.4 = Name:Z #capacity: 500 # unusablecapacity:0
+line.1 = Name:SrcToP#Source:Src#Destination:P#FuelFlowAt1PSI:0.001
+line.2 = Name:PToJ#Source:P#Destination:J#FuelFlowAt1PSI:0.001
+line.3 = Name:JToX#Source:J#Destination:X#FuelFlowAt1PSI:0.001
+line.4 = Name:JToY#Source:J#Destination:Y#FuelFlowAt1PSI:0.001
+line.5 = Name:JToZ#Source:J#Destination:Z#FuelFlowAt1PSI:0.001
+Junction.1 = Name:J#InputOnlyLines:PToJ#OutputOnlyLines:JToX,JToY,JToZ
+Pump.1 = Name:P#Pressure:20#DestinationLine:PToJ#TankFuelRequired:Src#type:electric#index:1
+";
+
+    #[test]
+    fn tanks_filling_through_one_line_share_it_equally() {
+        let _serial = crate::failures::tests::serial();
+        let mut net = FuelNetwork::from_cfg(SHARED_FILL_CFG).unwrap();
+        net.set_tank_gallons(1, 900.0);
+        net.pump_on(1);
+        run(&mut net, 20.0, 0.1, [0.0; 4], 0.0);
+        let got = [2, 3, 4].map(|t| net.tank_gallons(t));
+        assert!(got[0] > 0.1, "{got:?}");
+        assert!(got.iter().all(|g| (g - got[0]).abs() < 1e-6), "uneven fill: {got:?}");
+        assert!((got.iter().sum::<f64>() + net.tank_gallons(1) - 900.0).abs() < 1e-6);
+
+        // A full tank leaves its part to the others, and the line stays as busy.
+        let total: f64 = got.iter().sum();
+        let mut full = FuelNetwork::from_cfg(SHARED_FILL_CFG).unwrap();
+        full.set_tank_gallons(1, 900.0);
+        full.set_tank_gallons(2, 500.0);
+        full.pump_on(1);
+        run(&mut full, 20.0, 0.1, [0.0; 4], 0.0);
+        assert!((full.tank_gallons(3) - total / 2.0).abs() < 1e-6);
+        assert!((full.tank_gallons(4) - total / 2.0).abs() < 1e-6);
     }
 
     #[test]

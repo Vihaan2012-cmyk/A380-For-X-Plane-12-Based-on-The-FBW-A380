@@ -109,7 +109,7 @@ fn landings(m: &EfbModel) -> Node {
     box_ = box_
         .child(kv("Speed", &format!("{} kt IAS / {} kt GS", js_round(l.ias_kt), js_round(l.gs_kt))))
         .child(kv("Pitch / bank", &format!("{:.1}\u{b0} / {:.1}\u{b0}", l.pitch_deg, l.roll_deg)))
-        .child(kv("Weight", &format!("{:.1} t (limit {} fpm)", l.weight_kg / 1000.0, js_round(l.limit_fpm))));
+        .child(kv("Weight", &format!("{} (limit {} fpm)", crate::WeightUnit::from_settings(&m.settings).large(l.weight_kg), js_round(l.limit_fpm))));
     if l.bounces > 0 {
         box_ = box_.child(kv("Bounces", &l.bounces.to_string()));
     }

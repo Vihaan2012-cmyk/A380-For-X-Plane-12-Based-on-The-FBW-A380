@@ -611,6 +611,7 @@ struct Refs {
     rho: Option<DataRef>,
     tas: Option<DataRef>,
     roll_plug: Option<DataRef>,
+    pitch_plug: Option<DataRef>,
 }
 
 pub struct FlightControls {
@@ -694,6 +695,7 @@ impl FlightControls {
             rho: xplm.find("sim/weather/rho"),
             tas: xplm.find("sim/flightmodel/position/true_airspeed"),
             roll_plug: xplm.find("sim/flightmodel/forces/L_plug_acf"),
+            pitch_plug: xplm.find("sim/flightmodel/forces/M_plug_acf"),
             tire_force: xplm.find("sim/flightmodel2/gear/tire_vertical_force_n_mtr"),
             pitch_moment: xplm.find("sim/flightmodel/forces/M_total"),
             pitch_moment_aero: xplm.find("sim/flightmodel/forces/M_aero"),
@@ -897,11 +899,16 @@ impl FlightControls {
             }
         }
         set_both(r.rudder1, r.aero_rudder1, VSTAB, s.rudder_deg);
-        if let (Some(rho), Some(tas), Some(plug)) = (r.rho, r.tas, r.roll_plug) {
+        if let (Some(rho), Some(tas)) = (r.rho, r.tas) {
             let tas = xplm.get_f(tas) as f64;
             let q = 0.5 * xplm.get_f(rho) as f64 * tas * tas;
             let extra = crate::roll_power::extra_moment_nm(q, crate::roll_power::mean_differential_deg(&s.ailerons_deg, &XP_AILERON_SPANS_FT));
-            xplm.set_f(plug, (xplm.get_f(plug) as f64 + extra) as f32);
+            let nose_up = crate::pitch_power::extra_moment_nm(q, &s.elevators_deg);
+            for (plug, moment) in [(r.roll_plug, extra), (r.pitch_plug, nose_up)] {
+                if let Some(plug) = plug {
+                    xplm.set_f(plug, (xplm.get_f(plug) as f64 + moment) as f32);
+                }
+            }
         }
 
         let travel = |d: Option<DataRef>| match d.map(|d| xplm.get_f(d) as f64) {

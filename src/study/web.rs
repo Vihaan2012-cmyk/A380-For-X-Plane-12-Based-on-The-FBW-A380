@@ -1101,6 +1101,7 @@ pub(crate) fn apply_action(body: &str) -> Result<(), String> {
             }
         }
         "resetAllBreakers" => crate::breakers::request_reset_all(),
+        "repairAirframe" => crate::aircraft_reset::request(crate::aircraft_reset::Kind::Repair),
         "resetAircraftState" => crate::aircraft_reset::request(crate::aircraft_reset::Kind::AircraftState),
         "resetAirframe" => crate::aircraft_reset::request(crate::aircraft_reset::Kind::Airframe),
         "command" => {
@@ -1661,6 +1662,8 @@ mod tests {
         assert!(apply_action(r#"{"kind":"pullBreaker","id":"tr-1"}"#).is_ok());
         assert!(apply_action(r#"{"kind":"resetBreaker","id":"tr-1"}"#).is_ok());
         assert!(apply_action(r#"{"kind":"resetAllBreakers"}"#).is_ok());
+        assert!(apply_action(r#"{"kind":"repairAirframe"}"#).is_ok());
+        assert_eq!(crate::aircraft_reset::take(), Some(crate::aircraft_reset::Kind::Repair));
         assert!(apply_action(r#"{"kind":"resetAircraftState"}"#).is_ok());
         assert!(apply_action(r#"{"kind":"resetAirframe"}"#).is_ok());
         assert_eq!(crate::aircraft_reset::take(), Some(crate::aircraft_reset::Kind::Airframe));

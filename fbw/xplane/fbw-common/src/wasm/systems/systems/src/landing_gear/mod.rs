@@ -35,6 +35,7 @@ pub struct TiltingGear {
     tilt_animation_id: VariableIdentifier,
     compression_id: VariableIdentifier,
     wheel_speed_id: VariableIdentifier,
+    tire_load_id: VariableIdentifier,
 
     tilt_height_from_low_to_up: Length,
     fwd_contact_point_offset_from_datum_ref_meters: Vector3<f64>,
@@ -45,6 +46,7 @@ pub struct TiltingGear {
     tilt_position: Ratio,
     wheel_speed: AngularVelocity,
     wheel_radius: Length,
+    tire_load: Ratio,
 
     velocity: f64,
     min_pos: Ratio,
@@ -81,6 +83,8 @@ impl TiltingGear {
             compression_id: context
                 .get_identifier(format!("GEAR ANIMATION POSITION:{}", contact_point_id)),
             wheel_speed_id: context.get_identifier(format!("WHEEL_RPM_{}", contact_point_id)),
+            tire_load_id: context
+                .get_identifier(format!("CONTACT POINT COMPRESSION:{}", contact_point_id)),
 
             tilt_height_from_low_to_up,
             fwd_contact_point_offset_from_datum_ref_meters,
@@ -92,6 +96,7 @@ impl TiltingGear {
 
             wheel_speed: AngularVelocity::default(),
             wheel_radius,
+            tire_load: Ratio::default(),
 
             velocity: 0.,
             min_pos: Ratio::default(),
@@ -200,7 +205,12 @@ impl TiltingGear {
 
         self.update_physics(context, fwd_current_tire_height, aft_current_tire_height);
 
-        let bogey_tire_touches_ground = fwd_current_tire_height.get::<meter>()
+        // X-Plane port: a loaded tire turns, too. X-Plane's gear stands lower than these contact points, so nose-up after a
+        // touchdown they hung above the runway, the wheels read stopped and the ground spoilers waited for the nose wheel.
+        let tire_loaded = self.tire_load.get::<ratio>()
+            > LandingGear::COMPRESSION_THRESHOLD_FOR_WEIGHT_ON_WHEELS_RATIO;
+
+        let bogey_tire_touches_ground = tire_loaded || fwd_current_tire_height.get::<meter>()
             <= Self::HEIGHT_TO_ACTIVATE_GROUND_COLLISION_METER
             || aft_current_tire_height.get::<meter>()
                 <= Self::HEIGHT_TO_ACTIVATE_GROUND_COLLISION_METER;
@@ -232,6 +242,7 @@ impl SimulationElement for TiltingGear {
 
     fn read(&mut self, reader: &mut SimulatorReader) {
         self.current_compression = reader.read(&self.compression_id);
+        self.tire_load = reader.read(&self.tire_load_id);
     }
 }
 
@@ -2291,6 +2302,28 @@ mod tests {
 
         assert_ge!(wheel_speed.get::<revolution_per_minute>(), 0.);
         assert_lt!(wheel_speed.get::<revolution_per_minute>(), 50.);
+    }
+
+    /// X-Plane port: KEWR, 27 December 2026: 9 degrees nose up after the touchdown.
+    #[test]
+    fn tilting_gear_wheel_spins_when_its_tire_is_loaded_above_the_modelled_ground() {
+        let mut test_bed = SimulationTestBed::from(ElementCtorFn(test_tilting_gear_left))
+            .with_update_before_power_distribution(|el, context, _| {
+                el.update(context);
+            });
+
+        test_bed.write_by_name("PLANE PITCH DEGREES", 0.);
+        test_bed.write_by_name("PLANE ALT ABOVE GROUND", Length::new::<meter>(2.5));
+        test_bed.write_by_name("GPS GROUND SPEED", 117.);
+        test_bed.run();
+        let rpm: f64 = test_bed.read_by_name("WHEEL_RPM_1");
+        assert_lt!(rpm, 1.);
+
+        test_bed.write_by_name("CONTACT POINT COMPRESSION:1", Ratio::new::<ratio>(0.05));
+        test_bed.run();
+        let rpm: f64 = test_bed.read_by_name("WHEEL_RPM_1");
+        // Over 72 kt, the ground spoilers' own limit.
+        assert_gt!(rpm * 0.146189, 100.);
     }
 
     fn test_tilting_gear_left(context: &mut InitContext) -> TiltingGear {

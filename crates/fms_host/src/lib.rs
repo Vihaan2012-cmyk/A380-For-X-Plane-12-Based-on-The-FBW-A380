@@ -1,6 +1,7 @@
 pub mod command;
 pub mod convert;
 pub mod core;
+pub mod efb_perf;
 pub mod efis;
 pub mod facilities;
 pub mod guidance;
@@ -14,8 +15,8 @@ pub mod symbols;
 pub mod vnav;
 
 pub use command::{Envelope, HostCommand, NavaidEntry};
-pub use core::{FmsCore, NavaidsView, PerfLive, PseudoWaypointPrediction, Snapshot, TunedView, WaypointPrediction};
-pub use fms_perf::FlightPhase;
+pub use core::{CruisePrediction, FmsCore, NavaidsView, PerfLive, PlanFileResult, PseudoWaypointPrediction, Snapshot, TableSpeed, TunedView, WaypointPrediction};
+pub use fms_perf::{self, FlightPhase};
 pub use host::FmsHost;
 pub use inputs::Inputs;
 pub use outputs::{Outputs, Reply};

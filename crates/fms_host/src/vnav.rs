@@ -83,6 +83,19 @@ pub fn constraint_json(c: &fms::plan::AltitudeConstraint) -> Value {
     v
 }
 
+/// The lowest altitude the autopilot may descend to before this fix. FlyByWire reads `@`, `+` and `B` only here, so an
+/// approach fix coded with its glideslope intercept (`I`, `J`) or descent angle (`V`, `X`) set no limit, although the
+/// descent path respects it. Nor did a final approach fix (`G`, `H`: its altitude, then the glideslope's there), which is
+/// no FMS constraint to FlyByWire (`Leg::has_database_altitude_constraint`): with less selected DES could go below it.
+fn descent_floor(c: &fms::plan::AltitudeConstraint) -> Option<f64> {
+    match c.descriptor.as_str() {
+        "@" | "+" | "G" | "H" | "I" | "J" | "V" | "X" => Some(c.altitude1),
+        "B" => Some(c.altitude2.unwrap_or(c.altitude1)),
+        "C" => c.altitude2,
+        _ => None,
+    }
+}
+
 /// One leg's `VerticalWaypointPrediction` (the parts the host publishes).
 #[derive(Clone, Debug)]
 pub struct LegPrediction {
@@ -148,12 +161,21 @@ pub struct VnavHost {
     constraint_alt: f64,
     last_ready: Option<bool>,
     athr_speed_published: bool,
+    /// East and north, in knots, without the turbulence: the arrival times should not follow every gust.
+    steady_wind: Option<(f64, f64)>,
 }
 
 impl Default for VnavHost {
     fn default() -> Self {
-        VnavHost { driver: VnavDriver::new(config()), params: None, modes: FcuModes::default(), predictions: BTreeMap::new(), managed_profile: BTreeMap::new(), constraint_alt: 0., last_ready: None, athr_speed_published: false }
+        VnavHost { driver: VnavDriver::new(config()), params: None, modes: FcuModes::default(), predictions: BTreeMap::new(), managed_profile: BTreeMap::new(), constraint_alt: 0., last_ready: None, athr_speed_published: false, steady_wind: None }
     }
+}
+
+const STEADY_WIND_MS: f64 = 60_000.;
+
+fn wind_components(inputs: &Inputs) -> (f64, f64) {
+    let (sin, cos) = inputs.ambient_wind_direction.to_radians().sin_cos();
+    (inputs.ambient_wind_speed_kt * sin, inputs.ambient_wind_speed_kt * cos)
 }
 
 fn opt(v: Option<f64>) -> f64 {
@@ -258,7 +280,7 @@ impl VnavHost {
     /// The flight plan as the wind model reads it: the legs with their
     /// distances and their own cruise wind levels, and the climb and descent
     /// winds the WIND pages hold.
-    fn wind_plan(plan: &FlightPlan, calc: &[Option<LegCalc>]) -> WindPlan {
+    fn wind_plan(plan: &FlightPlan, calc: &[Option<LegCalc>], pilot_trip_wind: Option<f64>) -> WindPlan {
         let all = plan.all_legs();
         let elements = all
             .iter()
@@ -269,7 +291,8 @@ impl VnavHost {
                 Some(WindLeg {
                     cumulative_distance_with_transitions: c.map_or(0., |c| c.cumulative_distance_with_transitions),
                     distance_with_transitions: c.map_or(0., |c| c.distance_with_transitions),
-                    true_track: leg.definition.course,
+                    // The coded course is absent on TF legs, and magnetic: without a track no wind counts.
+                    true_track: plan.true_track_at(i).or(leg.definition.course),
                     calculated: c.is_some(),
                     cruise_wind_entries: leg.cruise_wind_entries.iter().map(wind_entry).collect(),
                 })
@@ -282,7 +305,7 @@ impl VnavHost {
             max_cruise_wind_levels: MAX_CRUISE_WIND_LEVELS,
             climb_wind_entries: plan.winds.climb.iter().map(wind_entry).collect(),
             descent_wind_entries: plan.winds.descent.iter().map(wind_entry).collect(),
-            pilot_trip_wind: None,
+            pilot_trip_wind,
             origin_altitude: altitude(
                 plan.origin_runway.as_ref().and_then(|r| r.threshold_location.alt),
                 plan.origin_airport.as_ref().and_then(|a| a.location.alt),
@@ -296,7 +319,7 @@ impl VnavHost {
 
     #[cfg(test)]
     pub(crate) fn wind_plan_for_test(plan: &FlightPlan, calc: &[Option<LegCalc>]) -> WindPlan {
-        Self::wind_plan(plan, calc)
+        Self::wind_plan(plan, calc, None)
     }
 
     fn constraint_plan(plan: &FlightPlan, calc: &[Option<LegCalc>]) -> ConstraintPlan {
@@ -348,12 +371,13 @@ impl VnavHost {
         // ConstantWinds every climb, cruise, descent and approach prediction
         // was computed as if there were no wind at all, whatever the WIND
         // pages held (#100, #92, #83).
-        let wplan = Self::wind_plan(plan, calc);
+        let wplan = Self::wind_plan(plan, calc, c.perf.and_then(|d| d.pilot_trip_wind));
+        let (east, north) = self.steady_wind.unwrap_or_else(|| wind_components(c.inputs));
         let measurement = Some(WindEntry {
-            vector: WindVector::from_degrees(c.inputs.ambient_wind_speed_kt, c.inputs.ambient_wind_direction),
+            vector: WindVector::new(east.hypot(north), east.atan2(north)),
             altitude: Some(c.inputs.indicated_altitude_ft),
         })
-        .filter(|_| c.inputs.ambient_wind_speed_kt > 0.);
+        .filter(|m| m.vector.magnitude.is_some_and(|kt| kt > 0.));
         let winds = |_: WindsFor| -> Box<dyn Winds> { Box::new(WindProfile::new(wplan.clone(), measurement, WindFixes::ALL)) };
         let vman = match c.inputs.flaps_handle {
             0 => c.speeds.green_dot.unwrap_or(0.),
@@ -361,6 +385,15 @@ impl VnavHost {
             2 => c.speeds.flap_retraction.unwrap_or(0.),
             3 | 4 => params.approach_speed,
             _ => c.speeds.vls,
+        };
+        // FlyByWire's `getDestEFOB`. Without it the descent was computed for an aircraft landing with 4,000 lb of fuel,
+        // 25 t too light into YBCG, and its idle path was too steep.
+        let on_board = Some(params.fuel_on_board).filter(|f| f.is_finite());
+        let predicted = plan.destination_leg_index().and_then(|i| self.predictions.get(&i)).map(|p| p.estimated_fuel_on_board).filter(|f| f.is_finite());
+        let estimated_destination_fuel = match (predicted, on_board) {
+            (Some(p), Some(f)) => Some(p.min(f)),
+            (None, f) if params.flight_phase >= fms_vnav::profile::FlightPhase::Descent => f,
+            (p, _) => p,
         };
         let ri = RecomputeInputs {
             modes: self.modes,
@@ -373,7 +406,7 @@ impl VnavHost {
             green_dot_speed: c.speeds.green_dot.unwrap_or(0.),
             approach_qnh: qnh_to_millibar(c.perf.and_then(|d| d.approach_qnh).unwrap_or(1013.25)),
             approach_temperature: c.perf.and_then(|d| d.approach_temperature).unwrap_or(0.),
-            estimated_destination_fuel: None,
+            estimated_destination_fuel,
             winds: &winds,
         };
         self.driver.recompute(&params, &ri);
@@ -414,6 +447,9 @@ impl VnavHost {
     /// `VnavDriver.update` plus the L:var writes of the descent guidance.
     pub fn update(&mut self, dt_ms: f64, c: &VnavContext, sink: &mut Sink) {
         self.modes = Self::modes_from(c.inputs);
+        let now = wind_components(c.inputs);
+        let part = (dt_ms / STEADY_WIND_MS).clamp(0., 1.);
+        self.steady_wind = Some(self.steady_wind.map_or(now, |(e, n)| (e + (now.0 - e) * part, n + (now.1 - n) * part)));
         if let Some(params) = self.params.clone() {
             let p = ComputationParameters { flight_phase: vnav_phase(c.phase), present_altitude: c.inputs.indicated_altitude_ft, fcu_altitude: c.inputs.fcu_selected_altitude_ft, isa_deviation: c.inputs.isa_deviation(), ..params };
             let mach_to_kias = |m: f64| p.atmosphere().cas_from_mach(c.inputs.indicated_altitude_ft, m);
@@ -488,7 +524,9 @@ impl VnavHost {
                 sink.set("A32NX_SPEEDS_MANAGED_ATHR", -1.);
             }
         }
-        let ready = self.driver.out.fm_vertical_profile_avail;
+        // A go-around has no predictions, but the missed approach's altitude limits are known, and without this the autopilot
+        // climbs in OP CLB and ignores them.
+        let ready = self.driver.out.fm_vertical_profile_avail || c.phase == FlightPhase::GoAround;
         if self.last_ready != Some(ready) {
             self.last_ready = Some(ready);
             sink.set_bool("A32NX_FM_VERTICAL_PROFILE_AVAIL", ready);
@@ -523,15 +561,18 @@ impl VnavHost {
                     clb_speed = clb_speed.min(s.speed.round());
                 }
             }
-            if let Some(ac) = leg.altitude_constraint().filter(|a| a.altitude1 != 0.) {
-                if leg.constraint_type == 1 && matches!(ac.descriptor.as_str(), "@" | "-" | "B") {
+            if leg.constraint_type == 1 {
+                if let Some(ac) = leg.altitude_constraint().filter(|ac| ac.altitude1 != 0. && matches!(ac.descriptor.as_str(), "@" | "-" | "B")) {
                     clb = clb.min(ac.altitude1.round());
-                } else if leg.constraint_type == 2 {
-                    match ac.descriptor.as_str() {
-                        "@" | "+" => des = des.max(ac.altitude1.round()),
-                        "B" => des = des.max(ac.altitude2.unwrap_or(ac.altitude1).round()),
-                        _ => {}
-                    }
+                }
+            } else if leg.constraint_type == 2 {
+                let final_fix = || {
+                    let d = &leg.definition;
+                    let descriptor = d.altitude_descriptor.clone().filter(|a| a == "G" || a == "H")?;
+                    Some(fms::plan::AltitudeConstraint { descriptor, altitude1: d.altitude1?, altitude2: d.altitude2 })
+                };
+                if let Some(floor) = leg.altitude_constraint().or_else(final_fix).as_ref().and_then(descent_floor) {
+                    des = des.max(floor.round());
                 }
             }
             if let Some(p) = self.managed_profile.get_mut(&i) {

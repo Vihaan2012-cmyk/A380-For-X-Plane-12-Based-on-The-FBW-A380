@@ -22,6 +22,7 @@ use crate::ui::UiState;
 
 pub const PHASE_PREFLIGHT: u8 = 0;
 pub const PHASE_TAKEOFF: u8 = 1;
+pub const PHASE_CLIMB: u8 = 2;
 pub const PHASE_CRUISE: u8 = 3;
 pub const PHASE_DESCENT: u8 = 4;
 pub const PHASE_APPROACH: u8 = 5;
@@ -99,7 +100,7 @@ fn constraint_kind(descriptor: &str) -> &'static str {
 }
 
 fn mag_track(true_track: f64, fix: Option<&Fix>) -> f64 {
-    let mv = fix.and_then(|f| f.mag_var).unwrap_or(0.);
+    let mv = fix.and_then(|f| f.mag_var.or(f.station_declination)).unwrap_or(0.);
     let t = (true_track - mv).rem_euclid(360.);
     if t < 0.5 {
         360.
@@ -151,11 +152,12 @@ fn legs_lines(plan: &FlightPlan, start: usize, altn: bool, preds: Preds, pwps: &
                 let p = preds.and_then(|(m, now)| m.get(&i).map(|p| (p, now)));
                 // FBW `MfdFmsFpln.update`: a pseudo waypoint is listed before the leg it lies on, and takes its share of the leg distance.
                 let mut dist = dist;
+                let mut prev_dfs = (0..i).rev().find_map(|j| preds.and_then(|(m, _)| m.get(&j)).map(|p| p.distance_from_start));
                 for w in pwps.iter().filter(|w| w.displayed_on_mcdu && w.along_leg_index == Some(i)) {
-                    let prev_dfs = (0..i).rev().find_map(|j| preds.and_then(|(m, _)| m.get(&j)).map(|p| p.distance_from_start));
                     let share = prev_dfs.map(|d| (w.distance_from_start - d).max(0.));
                     if let (Some(d), Some(s)) = (dist.as_mut(), share) {
                         *d = (*d - s).max(0.);
+                        prev_dfs = Some(w.distance_from_start);
                     }
                     out.push(LineData {
                         kind: "waypoint".into(),
@@ -453,6 +455,7 @@ pub fn init(ui: &UiState, src: &Sources) -> InitModel {
         to: ident(plan.and_then(|p| p.destination_airport.as_ref())).or_else(|| ui.pending_to.clone()),
         altn: ident(plan.and_then(|p| p.alternate.as_deref()).and_then(|a| a.destination_airport.as_ref())),
         cpny_rte: None,
+        plan_files: src.plan_files.to_vec(),
         altn_rte: None,
         crz_fl: pd.and_then(|d| d.cruise_flight_level),
         crz_temp: pd.and_then(|d| d.cruise_temperature()),
@@ -583,6 +586,86 @@ pub fn perf_tab_default(src: &Sources, idx: usize) -> usize {
     }
 }
 
+fn knots_text(v: Option<f64>) -> Option<String> {
+    v.map(|v| format!("{v:.0}"))
+}
+
+fn mach_text(v: Option<f64>) -> Option<String> {
+    v.map(|v| format!("{v:.2}").trim_start_matches('0').to_string())
+}
+
+/// FBW `MfdFmsPerf.drawPage`: the MODE / SPD / MACH tables of the CLB, CRZ and DES tabs and the CRZ tab's prediction.
+/// The cruise row shows the managed speed really flown, limit included; FBW shows the ECON one, and drops the
+/// prediction again before the cruise phase.
+fn perf_tables(m: &mut PerfModel, plan: Option<&FlightPlan>, src: &Sources) {
+    let live = src.perf_live;
+    let (phase, managed) = (src.phase, live.managed_speed_active);
+    let row = |mode: &str, s: fms_host::TableSpeed| (Some(mode.to_string()), knots_text(s.knots), mach_text(s.mach));
+    let empty = || (None, None, None);
+    let dashed = || Some("--:-- ----".to_string());
+
+    let climb = live.climb_speed_limit.unwrap_or(live.climb_speed);
+    let econ = row("ECON", live.climb_speed);
+    let (first, second, third) = if phase < PHASE_CLIMB {
+        let limit = plan.and_then(|_| m.speed_constraint_speed).filter(|v| *v > 0.);
+        (row("PRESEL", Default::default()), row("MANAGED", fms_host::TableSpeed { knots: limit, mach: None }), econ)
+    } else if managed {
+        (row("MANAGED", climb), empty(), if live.climb_speed_limit.is_some() { econ } else { empty() })
+    } else {
+        (row("SELECTED", live.selected_speed), row("MANAGED", climb), econ)
+    };
+    (m.clb_mode1, m.clb_spd1, m.clb_mach1) = first;
+    (m.clb_mode2, m.clb_spd2, m.clb_mach2) = second;
+    (m.clb_mode3, m.clb_spd3, m.clb_mach3) = third;
+    // On the ground the time is how long it takes, in flight the UTC time of arrival.
+    let now = src.var("E:ZULU TIME");
+    let time_and_distance = |p: fms_host::CruisePrediction| {
+        let at = if phase == 0 { p.seconds } else { now + p.seconds };
+        format!("{} {:>4.0}", mfd_pages_a::fpln::utc_hhmm(at * 1000.), p.distance_nm)
+    };
+    // FBW leaves this prediction out. PRED TO is the cruise level, so it is the top of climb.
+    let climbing = m.loaded_fp_index == 0 && phase <= PHASE_CLIMB;
+    m.climb_pred_ref = m.crz_fl.map(|fl| fl * 100.).filter(|_| climbing);
+    let to_climb = live.climb_prediction.filter(|p| climbing && p.distance_nm >= 0.).map(time_and_distance).or_else(dashed).filter(|_| phase <= PHASE_CLIMB);
+    let first_row = phase >= PHASE_CLIMB || m.climb_presel_speed.is_some();
+    (m.clb_pred1, m.clb_pred2) = if first_row { (to_climb, None) } else { (None, to_climb) };
+
+    let cruise = |mode: &str, s: fms_host::TableSpeed| (Some(mode.to_string()), knots_text(s.knots).or(Some("---".into())), mach_text(s.mach).or(Some(".--".into())));
+    let (first, second) = if phase < PHASE_CRUISE {
+        (row("PRESEL", Default::default()), cruise("MANAGED", live.cruise_speed))
+    } else if managed {
+        (cruise("MANAGED", live.cruise_speed), empty())
+    } else {
+        (cruise("SELECTED", live.selected_speed), cruise("MANAGED", live.cruise_speed))
+    };
+    (m.crz_mode1, m.crz_spd1, m.crz_mach1) = first;
+    (m.crz_mode2, m.crz_spd2, m.crz_mach2) = second;
+    let ahead = live.cruise_prediction.filter(|p| m.loaded_fp_index == 0 && phase < PHASE_DESCENT && p.distance_nm >= 0.);
+    let step = plan.filter(|_| ahead.is_some_and(|p| p.is_step)).and_then(|p| cruise_steps(p).first().copied().map(|s| (p, s)));
+    m.crz_pred = Some(if ahead.is_some_and(|p| p.is_step && p.distance_nm < 20.) { "ahead" } else if step.is_some() { "step" } else { "td" }.to_string());
+    if let Some((plan, (leg, altitude))) = step {
+        m.crz_pred_waypoint = plan.element_at(leg).and_then(|e| e.leg()).map(|l| l.ident.clone()).unwrap_or_default();
+        m.crz_pred_altitude_target = Some(altitude / 100.);
+    }
+    let prediction = ahead.map(time_and_distance).or_else(dashed);
+    // The row the aircraft flies, or will fly.
+    let first_row = phase >= PHASE_CRUISE || m.cruise_presel_speed.is_some();
+    (m.crz_pred1, m.crz_pred2) = if first_row { (prediction, None) } else { (None, prediction) };
+
+    let (first, second) = if phase < PHASE_DESCENT {
+        (row("MANAGED", Default::default()), empty())
+    } else if managed {
+        (row("MANAGED", live.descent_speed), empty())
+    } else {
+        (row("SELECTED", live.selected_speed), row("MANAGED", live.descent_speed))
+    };
+    (m.des_mode1, m.des_spd1, m.des_mach1) = first;
+    (m.des_mode2, m.des_spd2, m.des_mach2) = second;
+    if m.is_active_or_copy {
+        (m.des_managed_spd, m.des_managed_mach) = (live.descent_speed.knots, live.descent_speed.mach);
+    }
+}
+
 pub fn perf(ui: &UiState, src: &Sources) -> PerfModel {
     let idx = plan_index(ui, src);
     let plan = src.plan(idx);
@@ -598,7 +681,7 @@ pub fn perf(ui: &UiState, src: &Sources) -> PerfModel {
     // A level reads as its own number, or stays "---" when the weight it
     // needs is not known yet.
     let fl = |v: Option<f64>| v.map_or_else(|| "---".to_string(), |f| format!("{:03}", f.round() as i64));
-    PerfModel {
+    let mut model = PerfModel {
         captain: ui.captain,
         loaded_fp_index: idx as i32,
         active_flight_phase: src.phase,
@@ -693,7 +776,9 @@ pub fn perf(ui: &UiState, src: &Sources) -> PerfModel {
         dest_eta: dest.filter(|(_, now)| *now > 0.).map_or_else(|| "--:--".to_string(), |(p, now)| mfd_pages_a::fpln::utc_hhmm((now + p.seconds_from_present) * 1000.)),
         dest_efob_kg: dest.map(|(p, _)| p.estimated_fuel_on_board * 0.453_592_37),
         ..PerfModel::default()
-    }
+    };
+    perf_tables(&mut model, plan, src);
+    model
 }
 
 fn wind_alt(alt: Option<f64>, fl: bool) -> String {

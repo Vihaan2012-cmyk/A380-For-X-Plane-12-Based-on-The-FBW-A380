@@ -336,8 +336,13 @@ impl<'a> VnavDriver<'a> {
     }
 
     pub fn perf_crz_to_prediction(&self) -> Option<PerfCrzToPrediction> {
+        self.prediction_to(&[Reason::StepClimb, Reason::StepDescent, Reason::TopOfDescent])
+    }
+
+    /// The first of `reasons` in the flight plan's profile, from the aircraft.
+    pub fn prediction_to(&self, reasons: &[Reason]) -> Option<PerfCrzToPrediction> {
         let m = self.mcdu_profile.as_ref().filter(|m| m.is_ready_to_display)?;
-        let c = m.find_vertical_checkpoint(&[Reason::StepClimb, Reason::StepDescent, Reason::TopOfDescent])?;
+        let c = m.find_vertical_checkpoint(reasons)?;
         Some(PerfCrzToPrediction {
             reason: c.reason,
             distance_from_present_position: c.distance_from_start - self.constraint_reader.distance_to_present_position(),

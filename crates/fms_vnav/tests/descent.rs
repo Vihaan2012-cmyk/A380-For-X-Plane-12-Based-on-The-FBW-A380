@@ -128,3 +128,18 @@ fn constraint_evaluation_matches_the_descriptors() {
     let at = AltitudeConstraint { descriptor: AltitudeDescriptor::AtAlt1, altitude1: 5000.0, altitude2: 0.0 };
     assert_eq!(evaluate_altitude_constraint(&at, 5005.0, 10.0), (true, 5000.0));
 }
+
+/// YSNF to YBCG, 28 December 2026, 336 t: flown at 3.7 degrees and 289 kt it gained 0.2 kt a second, at 2.75 degrees and
+/// 250 kt it lost 0.23.
+#[test]
+fn the_idle_path_is_the_one_the_aircraft_flies_at_a_steady_speed() {
+    use fms_vnav::descent::{DescentStrategy, IdleDescentStrategy};
+    let mut p = params();
+    (p.zero_fuel_weight, p.managed_descent_speed_mach) = (309_000.0 * 2.20462, 0.84);
+    let config = AircraftConfig::a380().as_flown_at_idle();
+    let idle = IdleDescentStrategy::as_flown(&p, &config);
+    for (altitude, cas, angle) in [(25_000.0, 289.0, 2.9), (15_000.0, 289.0, 3.15), (8_000.0, 250.0, 3.5)] {
+        let step = idle.predict_to_altitude(altitude, altitude + 1_500.0, cas, 0.84, 27_000.0 * 2.20462, 0.0, None);
+        assert!((step.path_angle + angle).abs() < 0.12, "{:.2} degrees at {altitude} ft, {cas} kt", step.path_angle);
+    }
+}

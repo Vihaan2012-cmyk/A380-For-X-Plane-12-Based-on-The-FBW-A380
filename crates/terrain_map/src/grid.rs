@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub enum Cell {
     #[default]
@@ -117,6 +119,12 @@ impl GeoGrid {
         self.generation += 1;
     }
 
+    /// The one-degree scenery tile (south-west corner) a cell's centre lies in.
+    fn tile(&self, i: usize, j: usize) -> (i32, i32) {
+        let (lat, lon) = self.cell_centre(i, j);
+        (lat.floor() as i32, lon.floor() as i32)
+    }
+
     pub fn forget_misses(&mut self) {
         for c in self.cells.iter_mut() {
             if matches!(c, Cell::Miss { .. }) {
@@ -124,6 +132,34 @@ impl GeoGrid {
             }
         }
         self.generation += 1;
+    }
+
+    /// Makes every miss in the same scenery tile as cell (`i`, `j`) unknown again, to be probed anew.
+    pub fn forget_misses_in_tile(&mut self, i: usize, j: usize) {
+        let tile = self.tile(i, j);
+        for j in 0..self.n {
+            for i in 0..self.n {
+                if matches!(self.cell(i, j), Cell::Miss { .. }) && self.tile(i, j) == tile {
+                    self.cells[j * self.n + i] = Cell::Unknown;
+                }
+            }
+        }
+        self.generation += 1;
+    }
+
+    /// One cell given up after `max_tries` misses from each scenery tile that has any; `turn` picks
+    /// which one, so a hole in the mesh does not stand for its tile forever.
+    pub fn given_up_by_tile(&self, max_tries: u8, turn: usize) -> Vec<(usize, usize)> {
+        let mut tiles: BTreeMap<(i32, i32), Vec<(usize, usize)>> = BTreeMap::new();
+        for j in 0..self.n {
+            for i in 0..self.n {
+                if matches!(self.cell(i, j), Cell::Miss { tries } if tries >= max_tries) {
+                    tiles.entry(self.tile(i, j)).or_default().push((i, j));
+                }
+            }
+        }
+        // A large odd stride walks all over the tile instead of along one edge.
+        tiles.into_values().map(|cells| cells[turn.wrapping_mul(7919) % cells.len()]).collect()
     }
 
     /// Recentres on the aircraft, keeping every cell that stays inside. Returns true when the grid moved.
@@ -243,14 +279,19 @@ mod tests {
     }
 
     #[test]
-    fn misses_count_up_and_can_be_forgotten() {
+    fn misses_count_up_and_can_be_forgotten_by_tile() {
         let mut g = GeoGrid::new(8, 1.0);
         g.recentre(0., 0.);
+        // Cell (4, 4) is 0N 0E: (1, 1) lies in the tile to the south-west of (5, 5).
         g.store(1, 1, Probe::Miss);
         g.store(1, 1, Probe::Miss);
+        g.store(2, 1, Probe::Miss);
+        g.store(5, 5, Probe::Miss);
+        assert_eq!(g.given_up_by_tile(2, 0), vec![(1, 1)]);
         assert_eq!(g.cell(1, 1), Cell::Miss { tries: 2 });
         assert!(!g.cell(1, 1).needs_probe(2));
-        g.forget_misses();
-        assert_eq!(g.cell(1, 1), Cell::Unknown);
+        g.forget_misses_in_tile(2, 1);
+        assert_eq!((g.cell(1, 1), g.cell(2, 1)), (Cell::Unknown, Cell::Unknown));
+        assert_eq!(g.cell(5, 5), Cell::Miss { tries: 1 });
     }
 }

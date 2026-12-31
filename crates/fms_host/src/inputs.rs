@@ -179,7 +179,7 @@ impl Inputs {
             altitude_above_ground_ft: n(g, "A:PLANE ALT ABOVE GROUND"),
             indicated_altitude_ft: n(g, "A:INDICATED ALTITUDE"),
             pressure_altitude_ft: first_valid(g, &adr("ALTITUDE")),
-            baro_altitude_ft: first_valid(g, &adr("BAROMETRIC_CORRECTED_ALTITUDE_1")),
+            baro_altitude_ft: first_valid(g, &adr("BARO_CORRECTED_ALTITUDE_1")),
             cas_kt: first_valid(g, &adr("COMPUTED_AIRSPEED")),
             static_pressure_hpa: first_valid(g, &adr("CORRECTED_AVERAGE_STATIC_PRESSURE")),
             n1,

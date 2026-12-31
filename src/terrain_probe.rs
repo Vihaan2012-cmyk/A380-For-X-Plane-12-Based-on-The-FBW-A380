@@ -7,11 +7,12 @@ use std::cell::RefCell;
 use std::sync::Mutex;
 
 use gpws::arinc::Word;
-use gpws::taws::{params, Taws, TawsInputs, TawsOutputs, TerrainSampler};
+use gpws::taws::{ne_nm, params, Runway, Taws, TawsInputs, TawsOutputs, TerrainSampler, NM_FT};
 use serde_json::Value;
 use terrain_map::host::{Efis, FmsPath, SideOutput, Status, TerrainHost, PROBE_BUDGET};
 use terrain_map::{AlertArea, AlertLevel, Probe, M_TO_FT};
 
+use crate::extra_backend_fbw::Runways;
 use crate::mapdata::terrain::terronnd::LVAR_THRESHOLDS;
 use crate::native_systems_host_patches::BIT_TERRAIN_FEED;
 use crate::{SimulatorReaderWriter, Vars, NAMED};
@@ -23,6 +24,12 @@ const FMS_VECTORS_KEY: &str = "A32NX_EFIS_VECTORS_L_ACTIVE";
 /// GENERIC: below this radio height the aircraft counts as on the ground for the look-ahead.
 const ON_GROUND_RA_FT: f64 = 5.;
 const MAX_STEP_S: f64 = 0.25;
+/// GENERIC: the shortest runway the look-ahead relaxes for, as in EGPWS airliner databases, so a
+/// farm strip in the hills does not.
+const MIN_RUNWAY_FT: f64 = 3500.;
+/// The look-ahead's reach plus the terminal radius around a runway.
+const RUNWAY_RADIUS_NM: f64 = params::MAX_LOOKAHEAD_NM + params::TERMINAL_RADIUS_NM;
+const RUNWAY_PERIOD_S: f64 = 5.;
 
 type Vector = ((f64, f64), (f64, f64));
 
@@ -188,6 +195,26 @@ pub fn alert_area(s: &Status, gs_kt: f64, flta: gpws::taws::AlertLevel) -> Alert
     }
 }
 
+/// The runways the look-ahead needs around the aircraft, one entry per landing direction, at the
+/// elevation of the terrain grid. Without them it holds its 700 ft en route clearance all the way
+/// down and alerts on every approach.
+pub fn taws_runways(all: &Runways, lat: f64, lon: f64, terrain: &impl TerrainSampler) -> Vec<Runway> {
+    let mut out = Vec::new();
+    for r in all.around(lat, lon) {
+        for (from, to) in [(r.ends[0], r.ends[1]), (r.ends[1], r.ends[0])] {
+            let (n, e) = ne_nm(lat, lon, from.0, from.1);
+            let (rn, re) = ne_nm(from.0, from.1, to.0, to.1);
+            let length_ft = rn.hypot(re) * NM_FT;
+            if n.hypot(e) > RUNWAY_RADIUS_NM || length_ft < MIN_RUNWAY_FT {
+                continue;
+            }
+            let Some(elevation_ft) = terrain.elevation_ft(from.0, from.1) else { continue };
+            out.push(Runway { lat: from.0, lon: from.1, heading_deg: re.atan2(rn).to_degrees().rem_euclid(360.), length_ft, elevation_ft });
+        }
+    }
+    out
+}
+
 /// `xplane-js.bus` batch for the native displays' input tap.
 pub fn bus_batch(side: usize, out: &SideOutput) -> String {
     let s = SIDES[side];
@@ -212,6 +239,8 @@ struct Running {
     taws: Taws,
     last_time: Option<f64>,
     last_track: Option<f64>,
+    runways: Vec<Runway>,
+    runways_at: Option<f64>,
     authoritative: bool,
     summary_at: f64,
     summary: Summary,
@@ -251,7 +280,7 @@ fn probe(lat: f64, lon: f64) -> Probe {
 }
 
 /// Each frame, after the systems and the mapdata update.
-pub fn tick(vars: &mut Vars, time: f64) {
+pub fn tick(vars: &mut Vars, runways: Option<&Runways>, time: f64) {
     let mut lines = Vec::new();
     RUNNING.with(|cell| {
         let mut guard = cell.borrow_mut();
@@ -260,6 +289,8 @@ pub fn tick(vars: &mut Vars, time: f64) {
             taws: Taws::new(),
             last_time: None,
             last_track: None,
+            runways: Vec::new(),
+            runways_at: None,
             authoritative: false,
             summary_at: time,
             summary: Summary::default(),
@@ -300,6 +331,11 @@ pub fn tick(vars: &mut Vars, time: f64) {
             _ => 0.,
         };
         r.last_track = Some(s.track_deg);
+        if r.runways_at.is_none_or(|t| time - t >= RUNWAY_PERIOD_S || time < t) {
+            r.runways_at = Some(time);
+            let host = &r.host;
+            r.runways = runways.map_or_else(Vec::new, |all| taws_runways(all, s.lat, s.lon, &|lat: f64, lon: f64| host.elevation_ft(lat, lon)));
+        }
         let inputs = TawsInputs {
             lat: s.lat,
             lon: s.lon,
@@ -315,7 +351,7 @@ pub fn tick(vars: &mut Vars, time: f64) {
             terr_off: on(&read, "A32NX_GPWS_TERR_OFF"),
             system_off: on(&read, "A32NX_GPWS_SYS_OFF"),
             failed: s.terr_failed || !s.valid,
-            runways: &[],
+            runways: &r.runways,
         };
         let host = &r.host;
         r.taws.update(dt * 1000., &inputs, &|lat: f64, lon: f64| host.elevation_ft(lat, lon), None);
@@ -336,10 +372,11 @@ pub fn tick(vars: &mut Vars, time: f64) {
             r.summary_at = time;
             let filled = (0..r.host.map.levels.len()).map(|l| format!("{:.0}", r.host.map.filled(l) * 100.)).collect::<Vec<_>>().join("/");
             let mut line = format!(
-                "terrain feed: {} probes={} hits={} filled%={filled} flta={:?}",
+                "terrain feed: {} probes={} hits={} filled%={filled} runways={} flta={:?}",
                 if r.authoritative { "authoritative" } else { "shadow" },
                 r.summary.probes,
                 r.summary.hits,
+                r.runways.len(),
                 r.taws.outputs().flta
             );
             for side in 0..2 {
@@ -466,6 +503,92 @@ mod tests {
         let a = alert_area(&s, 250., gpws::taws::AlertLevel::None);
         assert_eq!(a.caution_time_s, params::CAUTION_TIME_S);
         assert_eq!(a.clearance_ft, 700.);
+    }
+
+    use crate::extra_backend_fbw::Runway as AptRunway;
+    use gpws::taws::{offset_nm, AlertLevel as Flta};
+
+    /// Threshold of YBCG 14, course 151 true.
+    const THRESHOLD: (f64, f64) = (-28.1542, 153.4993);
+    const COURSE: f64 = 151.;
+
+    fn at(short_nm: f64, right_nm: f64) -> (f64, f64) {
+        let (s, c) = f64::sin_cos(COURSE.to_radians());
+        offset_nm(THRESHOLD.0, THRESHOLD.1, -short_nm * c - right_nm * s, -short_nm * s + right_nm * c)
+    }
+
+    fn apt(length_nm: f64) -> Runways {
+        let mut all = Runways::default();
+        all.add(AptRunway { ends: [THRESHOLD, at(-length_nm, 0.)], width_m: 45., idents: [*b"14 ", *b"32 "], displaced_m: [0.; 2] });
+        all
+    }
+
+    /// Flies `alt(distance to the threshold)` down the centreline and gives the highest alert.
+    fn fly(runways: &[Runway], gear_down: bool, from_nm: f64, to_nm: f64, alt: impl Fn(f64) -> f64, terrain: &impl TerrainSampler) -> Flta {
+        let mut taws = Taws::new();
+        let (gs_kt, mut worst, mut d) = (135., Flta::None, from_nm);
+        let step = gs_kt / 3600. * 0.5;
+        while d > to_nm {
+            let (lat, lon) = at(d, 0.);
+            let input = TawsInputs {
+                lat,
+                lon,
+                alt_ft: alt(d),
+                gs_kt,
+                track_deg: COURSE,
+                vs_fpm: (alt(d - step) - alt(d)) * 120.,
+                landing_config: gear_down,
+                runways,
+                ..Default::default()
+            };
+            taws.evaluate(0.5, &input, terrain, None);
+            worst = worst.max(taws.outputs().flta);
+            d -= step;
+        }
+        worst
+    }
+
+    fn along(lat: f64, lon: f64) -> f64 {
+        let (n, e) = ne_nm(THRESHOLD.0, THRESHOLD.1, lat, lon);
+        let (s, c) = f64::sin_cos(COURSE.to_radians());
+        -(n * c + e * s)
+    }
+
+    /// The glideslope flown in the log of flight YSNF-YBCG: 655 ft at 2.08 NM, 1,602 ft at 5.05 NM.
+    fn glideslope(d: f64) -> f64 {
+        655. + (d - 2.08) * 318.6
+    }
+
+    #[test]
+    fn the_ils_into_gold_coast_alerts_only_without_runways() {
+        // Level ground, and the hill the radio altimeter saw under the last two miles.
+        let terrain = |lat: f64, lon: f64| Some(if (1.2..2.0).contains(&along(lat, lon)) { 180. } else { 10. });
+        assert_eq!(fly(&[], true, 8., 0.3, glideslope, &terrain), Flta::Warning, "the fault as logged");
+        let runways = taws_runways(&apt(1.35), at(8., 0.).0, at(8., 0.).1, &terrain);
+        assert_eq!(runways.len(), 2);
+        assert!((runways[0].heading_deg - COURSE).abs() < 0.5 && (runways[0].length_ft - 8203.).abs() < 50.);
+        assert_eq!(fly(&runways, true, 8., 0.3, glideslope, &terrain), Flta::None);
+    }
+
+    #[test]
+    fn terrain_in_the_way_still_warns_near_a_runway() {
+        let ridge = |lat: f64, lon: f64| Some(if (4.5..5.5).contains(&along(lat, lon)) { 1700. } else { 10. });
+        let runways = taws_runways(&apt(1.35), at(12., 0.).0, at(12., 0.).1, &ridge);
+        assert_eq!(fly(&runways, true, 12., 5.5, glideslope, &ridge), Flta::Warning, "a ridge through the glideslope");
+        assert_eq!(fly(&runways, false, 12., 5.5, glideslope, &ridge), Flta::Warning, "and with the gear up");
+        let flat = |_: f64, _: f64| Some(10.);
+        assert_eq!(fly(&runways, true, 12., 4., |d| glideslope(d) - 1200., &flat), Flta::Warning, "far below the glideslope");
+        assert_eq!(fly(&runways, false, 12., 2., |_| 90., &flat), Flta::Warning, "level at 90 ft, gear up");
+    }
+
+    #[test]
+    fn short_strips_and_far_or_unprobed_runways_do_not_count() {
+        let flat = |_: f64, _: f64| Some(10.);
+        let here = at(8., 0.);
+        assert!(taws_runways(&apt(0.5), here.0, here.1, &flat).is_empty());
+        assert!(taws_runways(&apt(1.35), here.0, here.1, &|_: f64, _: f64| None).is_empty());
+        let far = at(40., 0.);
+        assert!(taws_runways(&apt(1.35), far.0, far.1, &flat).is_empty());
     }
 
     #[test]

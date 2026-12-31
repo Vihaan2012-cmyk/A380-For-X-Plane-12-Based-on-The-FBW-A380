@@ -49,6 +49,14 @@ const MAX_ACCEPTABLE_SAMPLE_TIME: f64 = 1. / 6.;
 const LOW_PERFORMANCE_TIMER_THRESHOLD: u32 = 3 * 6;
 
 const SIM_SPEED: &str = "sim/time/sim_speed";
+/// X-Plane's ground speed multiplier (Alt-T). It moves the aircraft that many times its own velocity, vertically too.
+const GROUND_SPEED: &str = "sim/time/ground_speed";
+/// The most at which the autopilot holds an altitude in simulation; at 16 it swings and misses one.
+const MAX_GROUND_SPEED: f64 = 8.;
+thread_local! {
+    /// FlyByWire's own rate event changed the sim speed, not X-Plane's Control-T.
+    pub static RATE_KEY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 const TRUE_HEADING: &str = "sim/flightmodel/position/psi";
 const LOCAL_VX: &str = "sim/flightmodel/position/local_vx";
 const LOCAL_VZ: &str = "sim/flightmodel/position/local_vz";
@@ -116,9 +124,74 @@ pub fn source_patches() -> Vec<crate::source_patch::SourcePatch> {
 pub struct Runway {
     pub ends: [(f64, f64); 2],
     pub width_m: f64,
+    /// Each end's number ("04L"), padded with spaces, and how far in its threshold is displaced.
+    pub idents: [[u8; 3]; 2],
+    pub displaced_m: [f64; 2],
+}
+
+/// Where the aircraft is over the runway it points along, feet.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Alignment {
+    pub ident: [u8; 3],
+    /// True.
+    pub course_deg: f64,
+    /// Right of the centreline.
+    pub offset_ft: f64,
+    /// Beyond the landing threshold, a displaced one included.
+    pub past_threshold_ft: f64,
+    /// From the landing threshold to the far end.
+    pub length_ft: f64,
 }
 
 impl Runway {
+    /// Along this runway from the end the aircraft would land over, if it points down it and is within 100 m of its
+    /// centreline and no more than 2 km short of it.
+    pub fn alignment(&self, lat: f64, lon: f64, heading_true_deg: f64) -> Option<Alignment> {
+        const FT: f64 = 1. / 0.3048;
+        let m = 111_319.49;
+        let k = self.ends[0].0.to_radians().cos();
+        (0..2).find_map(|i| {
+            let (from, to) = (self.ends[i], self.ends[1 - i]);
+            let (x, y) = ((to.1 - from.1) * m * k, (to.0 - from.0) * m);
+            let (px, py) = ((lon - from.1) * m * k, (lat - from.0) * m);
+            let length = x.hypot(y);
+            let course = x.atan2(y).to_degrees().rem_euclid(360.);
+            let off = (heading_true_deg - course + 180.).rem_euclid(360.) - 180.;
+            if length < 1. || off.abs() > 30. {
+                return None;
+            }
+            let (along, right) = ((px * x + py * y) / length, (px * y - py * x) / length);
+            (right.abs() < 100. && (-2_000. ..length + 100.).contains(&along)).then(|| Alignment {
+                ident: self.idents[i],
+                course_deg: course,
+                offset_ft: right * FT,
+                past_threshold_ft: (along - self.displaced_m[i]) * FT,
+                length_ft: (length - self.displaced_m[i]) * FT,
+            })
+        })
+    }
+
+    /// The beam a localizer at (`lat`, `lon`) on true course `course_deg` sends when it stands on this runway's extended
+    /// centreline: its place on that line and the line's true course there. `None` when it serves another runway
+    /// (more than 30 m beside the line, before the far threshold or over 1.5 km past it) or is an offset one (over 1 degree).
+    pub fn centred_beam(&self, lat: f64, lon: f64, course_deg: f64) -> Option<(f64, f64, f64)> {
+        let m = 111_319.49;
+        let k = self.ends[0].0.to_radians().cos();
+        (0..2).find_map(|i| {
+            let (from, to) = (self.ends[i], self.ends[1 - i]);
+            let (x, y) = ((to.1 - from.1) * m * k, (to.0 - from.0) * m);
+            let (px, py) = ((lon - from.1) * m * k, (lat - from.0) * m);
+            let length = x.hypot(y);
+            let (along, right) = ((px * x + py * y) / length, (px * y - py * x) / length);
+            if length < 1. || right.abs() > 30. || !(0. ..1_500.).contains(&(along - length)) {
+                return None;
+            }
+            let (la, lo) = (from.0 + y / length * along / m, from.1 + x / length * along / (m * k));
+            let course = (crate::sensors::course_deviation_deg(from.0, from.1, la, lo, 0.)).rem_euclid(360.);
+            ((course - course_deg + 180.).rem_euclid(360.) - 180.).abs().le(&1.).then_some((la, lo, course))
+        })
+    }
+
     /// Whether a point is on the paved rectangle between the thresholds
     /// (apt.dat row 100's end coordinates, which include displaced
     /// thresholds but not blast pads).
@@ -140,14 +213,20 @@ impl Runway {
 }
 
 /// apt.dat 1200 row 100 (land runway): width at field 1, the ends'
-/// latitude and longitude at fields 9-10 and 18-19.
+/// number, latitude, longitude and displaced threshold at fields 8-11 and 17-20.
 pub fn parse_runway(line: &str) -> Option<Runway> {
     let f: Vec<&str> = line.split_whitespace().collect();
     if f.first() != Some(&"100") || f.len() < 20 {
         return None;
     }
     let n = |i: usize| f[i].parse::<f64>().ok();
-    Some(Runway { width_m: n(1)?, ends: [(n(9)?, n(10)?), (n(18)?, n(19)?)] })
+    let ident = |i: usize| {
+        let mut id = [b' '; 3];
+        id.iter_mut().zip(f[i].bytes()).for_each(|(to, from)| *to = from);
+        id
+    };
+    let displaced = |i: usize| f.get(i).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.);
+    Some(Runway { width_m: n(1)?, ends: [(n(9)?, n(10)?), (n(18)?, n(19)?)], idents: [ident(8), ident(17)], displaced_m: [displaced(11), displaced(20)] })
 }
 
 /// Runways by whole-degree cell of their first end.
@@ -160,6 +239,27 @@ impl Runways {
     pub fn add(&mut self, r: Runway) {
         let cell = (r.ends[0].0.floor() as i32, r.ends[0].1.floor() as i32);
         self.cells.entry(cell).or_default().push(r);
+    }
+
+    /// The runway the aircraft points along. Custom Scenery is read after the global airports and wins over them.
+    pub fn alignment(&self, lat: f64, lon: f64, heading_true_deg: f64) -> Option<Alignment> {
+        let (la, lo) = (lat.floor() as i32, lon.floor() as i32);
+        let near = (-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (la + dy, lo + dx)));
+        near.filter_map(|cell| self.cells.get(&cell)).flatten().filter_map(|r| r.alignment(lat, lon, heading_true_deg)).last()
+    }
+
+    /// [`Runway::centred_beam`] for the runway a localizer serves; the last one read wins, as in [`Self::alignment`].
+    pub fn centred_beam(&self, lat: f64, lon: f64, course_deg: f64) -> Option<(f64, f64, f64)> {
+        let (la, lo) = (lat.floor() as i32, lon.floor() as i32);
+        let near = (-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (la + dy, lo + dx)));
+        near.filter_map(|cell| self.cells.get(&cell)).flatten().filter_map(|r| r.centred_beam(lat, lon, course_deg)).last()
+    }
+
+    /// Every runway in the aircraft's one-degree cell and those around it.
+    pub fn around(&self, lat: f64, lon: f64) -> impl Iterator<Item = &Runway> {
+        let (la, lo) = (lat.floor() as i32, lon.floor() as i32);
+        let near = (-1..=1).flat_map(move |dy| (-1..=1).map(move |dx| (la + dy, lo + dx)));
+        near.filter_map(|cell| self.cells.get(&cell)).flatten()
     }
 
     pub fn on_any(&self, lat: f64, lon: f64) -> bool {
@@ -199,6 +299,8 @@ pub struct FlyByWireGlue {
     low_performance_timer: u32,
     target_rate: Option<f64>,
     last_rate: f64,
+    /// The rate that performance or attitude last forced, until time is normal again.
+    ceiling: f64,
 }
 
 struct Ids {
@@ -211,6 +313,8 @@ struct Ids {
     performance_warning: VariableIdentifier,
     min_rate: VariableIdentifier,
     max_rate: VariableIdentifier,
+    autopilots: [VariableIdentifier; 2],
+    vertical_mode: VariableIdentifier,
     on_any_runway: VariableIdentifier,
     automatic_brightness: VariableIdentifier,
     on_ground: VariableIdentifier,
@@ -232,6 +336,10 @@ pub struct Readings {
 }
 
 impl FlyByWireGlue {
+    pub fn runways(&self) -> Option<&Runways> {
+        self.runways.as_ref()
+    }
+
     pub fn new<V: VariableRegistry + SimulatorReaderWriter>(vars: &mut V, load_runways: bool) -> Self {
         let g = |vars: &mut V, n: &str| vars.get(n.to_string());
         let ids = Ids {
@@ -244,6 +352,8 @@ impl FlyByWireGlue {
             performance_warning: g(vars, "PERFORMANCE_WARNING_ACTIVE"),
             min_rate: g(vars, "SIMULATION_RATE_LIMIT_MINIMUM"),
             max_rate: g(vars, "SIMULATION_RATE_LIMIT_MAXIMUM"),
+            autopilots: ["AUTOPILOT_1_ACTIVE", "AUTOPILOT_2_ACTIVE"].map(|n| g(vars, n)),
+            vertical_mode: g(vars, "FMA_VERTICAL_MODE"),
             on_any_runway: vars.get_unprefixed("ON ANY RUNWAY".to_string()),
             automatic_brightness: vars.get_unprefixed("GLASSCOCKPIT AUTOMATIC BRIGHTNESS".to_string()),
             on_ground: vars.get_unprefixed("SIM ON GROUND".to_string()),
@@ -277,7 +387,7 @@ impl FlyByWireGlue {
             }
             rx
         });
-        Self { ids, runways: None, loading, low_performance_timer: 0, target_rate: None, last_rate: 1. }
+        Self { ids, runways: None, loading, low_performance_timer: 0, target_rate: None, last_rate: 1., ceiling: f64::INFINITY }
     }
 
     /// Before the PRIMs: updateFlyByWire's outputs and the extras' inputs.
@@ -307,6 +417,22 @@ impl FlyByWireGlue {
 
         self.apply_reverser_thrust(vars, xplane, delta);
         self.performance_and_rate(vars, xplane, r, delta);
+        self.limit_ground_speed(vars, xplane);
+    }
+
+    /// Alt-T in a climb or descent closes on the selected altitude many times faster than the autopilot flies: on
+    /// 28 December 2026 it went through 2,000 ft into the ground at 16x. With an autopilot on it needs a held altitude.
+    fn limit_ground_speed<V: VariableRegistry + SimulatorReaderWriter, X: XplaneIo>(&self, vars: &mut V, xplane: &mut X) {
+        let Some(multiplier) = xplane.get(GROUND_SPEED, None).filter(|m| *m > 1.) else { return };
+        if self.ids.autopilots.iter().all(|id| vars.read(id) == 0.) {
+            return;
+        }
+        // ALT and ALT CST.
+        let level = [10., 20.].contains(&vars.read(&self.ids.vertical_mode));
+        if !level || multiplier > MAX_GROUND_SPEED {
+            crate::log(&format!("ground speed {multiplier}x -> 1x ({})", if level { "8x is the most the autopilot can hold" } else { "the autopilot is not holding an altitude" }));
+            xplane.set(GROUND_SPEED, None, 1.);
+        }
     }
 
     /// The MSFS object write `a380_systems_wasm/reversers.rs` makes each
@@ -359,13 +485,16 @@ impl FlyByWireGlue {
             crate::log(&format!("simulation rate {rate} -> {to} ({why})"));
             xplane.set(SIM_SPEED, None, to);
         };
-        // SIM_RATE_INCR (SimConnectInterface.cpp:3692-3708), with the
-        // theoretical frame rate at the previous rate.
+        // SIM_RATE_INCR (SimConnectInterface.cpp:3692-3708), with the frames per second of flight at twice the previous
+        // rate. FlyByWire's figure counts the rate twice and would refuse 4x below 48 fps.
         if rate > self.last_rate && self.last_rate >= 1. {
-            let theoretical_fps = (1. / (frame * self.last_rate).max(0.002)) / (self.last_rate * 2.);
-            if !(self.last_rate < max_rate && theoretical_fps >= 6.) {
-                set(xplane, self.last_rate, "limited by max sim rate or theoretical fps");
-                self.last_rate = self.last_rate.max(1.);
+            let theoretical_fps = 1. / (frame * self.last_rate * 2.).max(0.002);
+            if !(self.last_rate < max_rate && rate <= max_rate.min(self.ceiling) && theoretical_fps >= 6.) {
+                // Control-T only goes up and then round to 1x: put back to the last rate, it could never get there.
+                let to = if RATE_KEY.take() { self.last_rate } else { 1. };
+                set(xplane, to, "limited by max sim rate or theoretical fps");
+                self.last_rate = to;
+                self.target_rate = None;
                 return;
             }
         }
@@ -375,6 +504,7 @@ impl FlyByWireGlue {
             return;
         }
         self.last_rate = rate;
+        RATE_KEY.set(false);
 
         // handleSimulationRate (cpp:1077-1128).
         if let Some(target) = self.target_rate {
@@ -384,6 +514,7 @@ impl FlyByWireGlue {
         }
         self.target_rate = None;
         if rate <= 1. {
+            self.ceiling = f64::INFINITY;
             return;
         }
         let halved = (rate / 2.).max(1.).floor();
@@ -396,6 +527,7 @@ impl FlyByWireGlue {
         let msfs_theta = -r.theta_deg;
         if warning || r.phi_deg.abs() > 33. || msfs_theta < -20. || msfs_theta > 10. {
             self.target_rate = Some(halved);
+            self.ceiling = halved;
             self.low_performance_timer = 0;
             set(xplane, halved, "performance issues or abnormal situation");
         }
@@ -407,6 +539,56 @@ mod tests {
     use super::*;
     use crate::aspects::test_vars::TestVars;
     use crate::extra_backend::sim::test_xplane::FakeXplane;
+
+    #[test]
+    fn a_position_is_measured_from_the_landing_threshold_and_the_centreline() {
+        // 3,000 m due east; the threshold of 09 is 300 m in.
+        let degrees = 3_000. / 111_319.49;
+        let line = format!("100 45.00 1 0 0.25 0 2 1 09 0.0 10.0 300.0 0.0 3 0 0 1 27 0.0 {} 0.0 0.0 3 0 0 1", 10. + degrees);
+        let mut all = Runways::default();
+        all.add(parse_runway(&line).unwrap());
+        let at = |east_m: f64, north_m: f64, heading: f64| all.alignment(north_m / 111_319.49, 10. + east_m / 111_319.49, heading);
+        let a = at(600., -5., 92.).unwrap();
+        assert_eq!((&a.ident, a.course_deg.round()), (b"09 ", 90.));
+        assert!((a.offset_ft - 16.4).abs() < 0.1 && (a.past_threshold_ft - 984.3).abs() < 0.5 && (a.length_ft - 8_858.).abs() < 1., "{a:?}");
+        let b = at(2_800., -5., 268.).unwrap();
+        assert_eq!(&b.ident, b"27 ");
+        assert!((b.offset_ft + 16.4).abs() < 0.1 && (b.past_threshold_ft - 656.2).abs() < 0.5, "{b:?}");
+        assert_eq!(at(600., 0., 0.), None);
+        assert_eq!(at(600., 200., 90.), None);
+    }
+
+    /// KEWR 04L on 27 December 2026: the localizer read zero 13 ft right of the centreline.
+    #[test]
+    fn a_localizer_beside_the_centreline_is_moved_onto_it() {
+        use crate::sensors::course_deviation_deg;
+        let (m, antenna) = (111_319.49, (40.705053, -74.160587));
+        let k = f64::cos(40.69f64.to_radians());
+        // The runway's far end 300 m before the antenna and 4 m left of its beam, the near end 3,350 m further back.
+        let (sin, cos) = 25.74f64.to_radians().sin_cos();
+        let at = |back_m: f64, right_m: f64| (antenna.0 + (-back_m * cos - right_m * sin) / m, antenna.1 + (-back_m * sin + right_m * cos) / (m * k));
+        let (near, far) = (at(3_650., -4.), at(300., -4.));
+        let line = |ends: [(f64, f64); 2]| format!("100 45.7 1 0 0.25 1 3 0 04L {:.8} {:.8} 0.0 0.0 3 7 0 1 22R {:.8} {:.8} 0.0 0.0 3 11 0 1", ends[0].0, ends[0].1, ends[1].0, ends[1].1);
+        let mut all = Runways::default();
+        all.add(parse_runway(&line([near, far])).unwrap());
+        // The parallel runway, 290 m to the right.
+        all.add(parse_runway(&line([at(3_650., 290.), at(300., 290.)])).unwrap());
+        let (lat, lon, course) = all.centred_beam(antenna.0, antenna.1, 25.74).unwrap();
+        let mut worst = [0f64; 2];
+        for back_m in [500., 1_500., 2_500., 3_650.] {
+            let p = at(back_m, -4.);
+            for (w, d) in worst.iter_mut().zip([course_deviation_deg(p.0, p.1, antenna.0, antenna.1, 25.74), course_deviation_deg(p.0, p.1, lat, lon, course)]) {
+                *w = w.max((d.to_radians().sin() * back_m / 0.3048).abs());
+            }
+        }
+        println!("off the centreline by {:.1} ft before, {:.1} ft after", worst[0], worst[1]);
+        assert!(worst[0] > 12. && worst[1] < 1., "{worst:?}");
+        // An offset localizer, the back of the runway and one 60 m aside keep their own beams.
+        assert!(all.centred_beam(antenna.0, antenna.1, 28.).is_none());
+        assert!(all.centred_beam(antenna.0, antenna.1, 205.74).is_none());
+        let aside = at(0., 60.);
+        assert!(all.centred_beam(aside.0, aside.1, 25.74).is_none());
+    }
 
     #[test]
     fn apt_dat_runways_contain_the_centreline_and_not_beside_it() {
@@ -494,12 +676,53 @@ mod tests {
         assert_eq!(xp.values[SIM_SPEED], 2.);
         // 2x -> 4x at 5 fps: refused.
         xp.values.insert(SIM_SPEED.into(), 4.);
+        RATE_KEY.set(true);
         g.update(&mut vars, &mut xp, &r, 0.2);
         assert_eq!(xp.values[SIM_SPEED], 2.);
         // Bank beyond 33 degrees at 2x: halved.
         let steep = Readings { phi_deg: 40., ..Default::default() };
         g.update(&mut vars, &mut xp, &steep, 0.02);
         assert_eq!(xp.values[SIM_SPEED], 1.);
+    }
+
+    /// 28 December 2026: 2x, 4x refused, 2x, 4x refused, until the simulator was paused.
+    #[test]
+    fn control_t_always_comes_round_to_normal_time() {
+        for (frame, rates) in [(0.018, [2., 4., 1., 2., 4., 1.]), (0.03, [2., 4., 1., 2., 4., 1.]), (0.07, [2., 1., 2., 1., 2., 1.]), (0.1, [1.; 6])] {
+            let mut vars = TestVars::default();
+            let mut xp = FakeXplane::default();
+            let mut g = FlyByWireGlue::new(&mut vars, false);
+            xp.values.insert(SIM_SPEED.into(), 1.);
+            let mut run = |xp: &mut FakeXplane| {
+                for _ in 0..60 {
+                    let delta = (frame * xp.values[SIM_SPEED]).min(0.2);
+                    g.update(&mut vars, xp, &Readings::default(), delta);
+                }
+                xp.values[SIM_SPEED]
+            };
+            run(&mut xp);
+            let seen = rates.map(|_| {
+                let next = if xp.values[SIM_SPEED] >= 16. { 1. } else { xp.values[SIM_SPEED] * 2. };
+                xp.values.insert(SIM_SPEED.into(), next);
+                run(&mut xp)
+            });
+            assert_eq!(seen, rates, "{frame} s a frame");
+        }
+    }
+
+    #[test]
+    fn the_ground_speed_multiplier_needs_a_held_altitude() {
+        let mut vars = TestVars::default();
+        let mut xp = FakeXplane::default();
+        let mut g = FlyByWireGlue::new(&mut vars, false);
+        xp.values.insert(SIM_SPEED.into(), 1.);
+        for (autopilot, mode, set, kept) in [(1., 10., 8., 8.), (1., 10., 16., 1.), (1., 20., 4., 4.), (1., 23., 2., 1.), (1., 11., 8., 1.), (0., 0., 16., 16.)] {
+            vars.set("A32NX_AUTOPILOT_1_ACTIVE", autopilot);
+            vars.set("A32NX_FMA_VERTICAL_MODE", mode);
+            xp.values.insert(GROUND_SPEED.into(), set);
+            g.update(&mut vars, &mut xp, &Readings::default(), 0.02);
+            assert_eq!(xp.values[GROUND_SPEED], kept, "mode {mode} at {set}x");
+        }
     }
 
     #[test]

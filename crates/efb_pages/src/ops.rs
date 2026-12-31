@@ -1,6 +1,6 @@
 use crate::js::{el, locale_int, num};
 use crate::jv::{a, s, sv};
-use crate::{button, label, span, Node};
+use crate::{button, label, span, Node, WeightUnit};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -248,9 +248,11 @@ pub struct CargoView {
     pub qty: BTreeMap<String, f64>,
     pub msg: String,
     pub issued: String,
+    pub unit: WeightUnit,
 }
 
 pub fn cargo_content(v: &CargoView) -> Node {
+    let weight = |kg: f64| format!("{} {}", locale_int(v.unit.show(kg).round()), v.unit.name());
     let plan = cargo_plan(&v.qty);
     let mut list = el("div", "cg-list").child(label("section-title", "Special loads"));
     for it in &ITEMS {
@@ -260,8 +262,8 @@ pub fn cargo_content(v: &CargoView) -> Node {
             c.next().map(|x| x.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
         };
         let meta = format!(
-            "{unit}, {} kg each, {}{}{}",
-            num(it.kg),
+            "{unit}, {} each, {}{}{}",
+            weight(it.kg),
             it.holds.iter().map(|h| hold(h).name).collect::<Vec<_>>().join(" / "),
             if it.dg.is_empty() { String::new() } else { format!(" \u{b7} {}", it.dg) },
             if it.note.is_empty() { String::new() } else { format!(" \u{b7} {}", it.note) }
@@ -279,7 +281,7 @@ pub fn cargo_content(v: &CargoView) -> Node {
     }
     let holds = el("div", "cg-holds").children(HOLDS.iter().map(|h| {
         let kg = if plan.error.is_empty() { plan.load[h.key] } else { 0.0 };
-        el("div", "cg-hold").child(label("cg-hn", h.name)).child(label("cg-hv", &format!("{} kg", locale_int(kg)))).child(label("cg-hm", &format!("of {} kg", locale_int(h.max_kg))))
+        el("div", "cg-hold").child(label("cg-hn", h.name)).child(label("cg-hv", &weight(kg))).child(label("cg-hm", &format!("of {}", weight(h.max_kg))))
     }));
     let notoc = if plan.error.is_empty() { cargo_notoc(&plan, &v.issued) } else { String::new() };
     let msg = [v.msg.as_str(), plan.error.as_str(), plan.warn.as_str()].into_iter().find(|x| !x.is_empty()).unwrap_or("");

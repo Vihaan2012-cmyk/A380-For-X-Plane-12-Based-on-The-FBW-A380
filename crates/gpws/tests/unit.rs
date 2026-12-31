@@ -188,7 +188,7 @@ fn minimums_and_hundred_above_calls() {
 #[test]
 fn altitude_callouts_fire_on_the_way_down_with_hysteresis() {
     let mut c = Callouts::new();
-    let ctx = CalloutContext { auto_call_out_pins: DEFAULT_AUTO_CALL_OUTS, autopilot_active: true, tla: [25.; 4], go_around_phase: false };
+    let ctx = CalloutContext { auto_call_out_pins: DEFAULT_AUTO_CALL_OUTS, tla: [25.; 4], go_around_phase: false };
     let mut events = Vec::new();
     for _ in 0..25 {
         c.update(3000., &ctx, &mut events);
@@ -201,9 +201,9 @@ fn altitude_callouts_fire_on_the_way_down_with_hysteresis() {
 }
 
 #[test]
-fn retard_plays_below_20_without_autopilot_and_stops_at_idle() {
+fn retard_plays_below_20_and_stops_at_idle() {
     let mut c = Callouts::new();
-    let mut ctx = CalloutContext { auto_call_out_pins: 0, autopilot_active: false, tla: [25.; 4], go_around_phase: false };
+    let mut ctx = CalloutContext { auto_call_out_pins: 0, tla: [25.; 4], go_around_phase: false };
     let mut events = Vec::new();
     c.update(50., &ctx, &mut events);
     c.update(19., &ctx, &mut events);

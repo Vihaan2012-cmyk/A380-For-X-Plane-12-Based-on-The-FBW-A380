@@ -167,3 +167,41 @@ fn bisection_finds_a_root_within_tolerance() {
     assert!((x * x - 2.0).abs() <= 0.01);
     assert_eq!(calculate_intercept(&[], &[], 0.0), None);
 }
+
+#[test]
+fn a_cruise_acceleration_does_not_depend_on_the_distance_flown() {
+    let cfg = AircraftConfig::a380();
+    let p = params();
+    let sp = McduSpeedProfile::new(&p, 0.0, vec![], vec![]);
+    let distance = |from: f64| {
+        let mut profile = Profile::new(&cfg, Box::new(ConstantWinds::default()));
+        let start = Checkpoint {
+            reason: Reason::TopOfClimb,
+            distance_from_start: from,
+            altitude: p.cruise_altitude,
+            seconds_from_present: 0.0,
+            remaining_fuel_on_board: 200_000.0,
+            speed: 250.0,
+            mach: 0.85,
+            profile_phase: ProfilePhase::Cruise,
+            target_speed: None,
+        };
+        let path = fms_vnav::cruise::CruisePathBuilder::new(&p).compute_cruise_path(&mut profile, start, from + 500.0, &sp);
+        path[1].distance_from_start - from
+    };
+    assert!((distance(100.0) - distance(5000.0)).abs() < 1e-6);
+}
+
+#[test]
+fn a_step_descent_is_flown_at_the_cruise_mach() {
+    let cfg = AircraftConfig::a380();
+    let p = params();
+    let mut reader = ConstraintReader::default();
+    reader.update_flight_plan(&plan(3000.0, Some((0.0, 32000.0)), None), 3000.0);
+    let profile = build(&cfg, &p, &reader);
+    let i = profile.checkpoints.iter().position(|c| c.reason == Reason::BottomOfStepDescent).expect("step descent");
+    let (a, b) = (profile.checkpoints[i - 1], profile.checkpoints[i]);
+    let tas = (b.distance_from_start - a.distance_from_start) / (b.seconds_from_present - a.seconds_from_present) * 3600.0;
+    let limit = p.atmosphere().tas_from_mach(33000.0, 0.85);
+    assert!((tas - limit).abs() < 3.0, "{tas:.1} kt against {limit:.1}");
+}

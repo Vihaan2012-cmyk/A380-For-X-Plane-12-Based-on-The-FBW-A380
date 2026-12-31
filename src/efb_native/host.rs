@@ -6,7 +6,7 @@ use std::time::Instant;
 use efb_pages::model::{StatusLine, StatusModel};
 use serde_json::{json, Map, Value};
 
-use super::engine::{Backend, Efb};
+use super::engine::{Backend, Efb, PerfAirport, PerfWeather};
 use super::hit::Rect;
 use crate::settings_files as files;
 
@@ -156,6 +156,18 @@ impl Backend for PluginBackend {
     fn keyboard_capture(&mut self, on: bool) {
         crate::display::set_efb_text_focus(on);
     }
+
+    fn fms_snapshot(&mut self) -> Option<fms_host::Snapshot> {
+        crate::native_fms_shadow::snapshot()
+    }
+
+    fn fms_send(&mut self, commands: Vec<fms_host::HostCommand>) {
+        crate::native_fms_shadow::send(commands);
+    }
+
+    fn navdb(&mut self) -> Option<std::sync::Arc<dyn fms::navdb::NavDatabase + Send + Sync>> {
+        crate::native_fms_shadow::navdb()
+    }
 }
 
 struct Host {
@@ -218,6 +230,11 @@ pub fn tick(get: &dyn Fn(&str) -> Option<f64>) {
         if h.efb.tab == "performance" && now - h.perf_at >= 1000.0 {
             h.perf_at = now;
             h.efb.perf_vars = super::engine::PERF_VARS.iter().filter_map(|n| Some((n.to_string(), get(n)?))).collect();
+            let here = get("PLANE LATITUDE").zip(get("PLANE LONGITUDE"));
+            for (kind, ap) in h.efb.perf_weather_due(now) {
+                let weather = airport_weather(&ap, here);
+                h.efb.perf_weather_in(kind, &ap.icao, weather);
+            }
         }
         if now - h.gc_at >= 1000.0 {
             h.gc_at = now;
@@ -258,6 +275,19 @@ pub fn tick(get: &dyn Fn(&str) -> Option<f64>) {
             h.published_scroll = scroll;
         }
     });
+}
+
+/// How far from the aircraft X-Plane's weather is taken without a report behind it.
+const WEATHER_REGION_NM: f64 = 100.0;
+
+/// The weather X-Plane has at an airport: what it simulates there, or for an
+/// airport outside its region the last METAR it downloaded (real weather only).
+fn airport_weather(ap: &PerfAirport, here: Option<(f64, f64)>) -> Option<PerfWeather> {
+    let near = here.is_some_and(|(lat, lon)| crate::navdata::distance_m(lat, lon, ap.lat, ap.lon) / 1852.0 <= WEATHER_REGION_NM);
+    if let Some(w) = crate::xp::surface_weather(ap.lat, ap.lon, ap.elevation_ft * 0.3048).filter(|w| w.detailed || near) {
+        return Some(PerfWeather::simulated(&ap.icao, w.wind_direction, w.wind_speed_kt, w.temperature_c, w.qnh_hpa));
+    }
+    PerfWeather::reported(&ap.icao, &crate::xp::metar_for_airport(&ap.icao)?)
 }
 
 static BOXES: Mutex<Option<Vec<Rect>>> = Mutex::new(None);

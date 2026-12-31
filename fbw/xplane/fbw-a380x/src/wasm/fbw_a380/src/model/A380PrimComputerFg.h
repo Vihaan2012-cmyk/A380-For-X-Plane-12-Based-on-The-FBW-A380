@@ -101,6 +101,7 @@ class A380PrimComputerFg final
     boolean_T Delay_DSTATE_bq;
     boolean_T DelayOneStep1_DSTATE;
     boolean_T Delay_DSTATE_m;
+    boolean_T takeoff_rejected;
     boolean_T Delay_DSTATE_me;
     boolean_T Delay1_DSTATE;
     boolean_T Delay2_DSTATE_n;

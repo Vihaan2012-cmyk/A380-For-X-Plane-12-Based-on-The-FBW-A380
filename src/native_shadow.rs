@@ -496,8 +496,14 @@ impl Shadow {
         let sounds = self.gpws.take_played_sounds();
         if self.config.authoritative(System::Gpws) {
             for e in &events {
-                if let GpwsEvent::Enqueue(name) = e {
-                    crate::native_systems_host::enqueue_fws_sound(name);
+                match e {
+                    GpwsEvent::Enqueue(name) => crate::native_systems_host::enqueue_fws_sound(name),
+                    GpwsEvent::Dequeue(name) => crate::native_systems_host::stop_fws_sound(name),
+                }
+                if let GpwsEvent::Enqueue(name @ "retard") | GpwsEvent::Dequeue(name @ "retard") = e {
+                    let what = if matches!(e, GpwsEvent::Enqueue(_)) { "called" } else { "stopped" };
+                    let ra = io.get("L:A32NX_RA_1_RADIO_ALTITUDE", "number");
+                    lines.push(format!("callouts: {name} {what} at {:.0} ft radio altitude", gpws::arinc::Word::from_raw(ra).value));
                 }
             }
             for name in sounds {

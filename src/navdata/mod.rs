@@ -383,7 +383,8 @@ impl NavData {
         CALLS.contains(&name)
     }
 
-    fn magvar_at(&self, lat: f64, lon: f64) -> f64 {
+    /// The variation at a point, degrees east; 0 without a source.
+    pub(crate) fn magvar_at(&self, lat: f64, lon: f64) -> f64 {
         self.magvar.as_ref().map_or(0., |f| f(lat, lon) * self.magvar_sign.unwrap_or(1.))
     }
 

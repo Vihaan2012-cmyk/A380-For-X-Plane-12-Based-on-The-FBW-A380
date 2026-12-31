@@ -216,6 +216,37 @@ fn cpny_fpln_request_then_insert() {
 }
 
 #[test]
+fn rte_sel_lists_the_plan_files_and_picks_one() {
+    let mut s = snapshot();
+    s.plans[0] = None;
+    let state = std::cell::Cell::new(0.);
+    let vars = |n: &str| if n == model::CPNY_FPLN_STATE { state.get() } else { 0. };
+    let files: Vec<String> = ["EGLLKJFK", "OMDBEGLL"].map(String::from).to_vec();
+    let mut m = Mfd::default();
+    m.capt.navigate("fms/active/init");
+    let src = Sources::from_snapshot(&s, &vars, &[]);
+    m.build(&src);
+    assert!(matches!(m.act(&src, "c|btn:RTE SEL")[..], [Out::PlanFileList]));
+    let src = src.with_plan_files(&files);
+    let menu = |m: &Mfd| m.flat.iter().filter(|f| f.act.as_deref().is_some_and(|a| a.contains("rtesel_")) && !f.hidden).count();
+    m.build(&src);
+    assert_eq!(menu(&m), 2, "the list opens once the files are there");
+    assert!(matches!(m.act(&src, "c|item:CAPT_MFD_rtesel_1")[..], [Out::PlanFileLoad(1)]));
+    m.build(&src);
+    assert_eq!(menu(&m), 0);
+    assert!(matches!(m.act(&src, "c|bmenu:CAPT_MFD_rtesel")[..], [Out::PlanFileList]), "opening it again reads the folder again");
+    // A plan already waiting for INSERT*, or an active one, keeps the button off.
+    state.set(2.);
+    m.capt.close_popups();
+    m.build(&src);
+    assert!(m.act(&src, "c|btn:RTE SEL").is_empty());
+    let active = snapshot();
+    let src = Sources::from_snapshot(&active, sources::NO_VARS, &[]).with_plan_files(&files);
+    m.build(&src);
+    assert!(m.act(&src, "c|btn:RTE SEL").is_empty());
+}
+
+#[test]
 fn a_kccu_types_only_into_its_own_sides_focused_field() {
     let empty = Snapshot { plans: vec![None; 6], perf: BTreeMap::new(), phase: 0, ..Default::default() };
     let src = Sources::from_snapshot(&empty, sources::NO_VARS, &[]);
@@ -229,7 +260,6 @@ fn a_kccu_types_only_into_its_own_sides_focused_field() {
     assert!(matches!(&out[..], [Out::Fms(HostCommand::Plan(Plan::NewCityPair { from, to, .. }))] if from == "EGLL" && to == "KJFK"));
 }
 
-#[test]
 /// `MfdFmsFpln` moves the ND's PLAN centre with the top of the list. The
 /// command existed and the EFIS interface handled it, but nothing issued it,
 /// so the map never stepped through the waypoints (#118).
@@ -255,8 +285,18 @@ fn scrolling_the_fpln_steps_the_nd_plan_centre_one_waypoint_at_a_time() {
     assert!(second.1 >= first.1, "stepping down never walks back up the plan");
     let back = centre(&m.kccu_command(false, &src, "UP").1).expect("and coming back up");
     assert!(back.1 <= second.1, "stepping up never walks forward");
+
+    // The page's own arrows and the mouse wheel move it too.
+    assert!(centre(&m.act(&src, "c|icon:down")).is_some(), "the page arrow");
+    m.capt.fpln_scroll = Some(0);
+    let down = centre(&m.wheel_fpln(&src, 100., 100.).expect("the wheel steps the plan")).expect("a plan centre from the wheel");
+    assert_eq!((m.capt.fpln_scroll, down), (Some(1), first));
+    let left = centre(&m.kccu_command(false, &src, "PERF").1).expect("leaving the page puts the centre back");
+    assert_eq!(left.1 as i32, src.plan(0).unwrap().active_leg_index.max(0) as i32);
+    assert!(m.wheel_fpln(&src, 100., 100.).is_none(), "only on the F-PLN page");
 }
 
+#[test]
 fn kccu_page_keys_open_fbws_pages_and_arrows_scroll_the_fpln() {
     let s = snapshot();
     let src = Sources::from_snapshot(&s, sources::NO_VARS, &[]);
@@ -458,6 +498,25 @@ fn fpln_lists_the_top_of_descent_before_its_leg() {
     let (shown, _, _) = model::fpln_visible_lines(&ui, &src);
     let active = s.plans[0].as_ref().unwrap().active_leg_index as usize;
     assert!(shown.iter().filter(|l| l.is_active_leg).all(|l| l.original_leg_index == Some(active)));
+}
+
+/// Two pseudo waypoints on one leg: each distance is from the line above, as on the photo of T/D and DECEL before EMBAY.
+#[test]
+fn fpln_pseudo_waypoints_share_out_their_leg_distance() {
+    let mut s = snapshot();
+    let dest = s.plans[0].as_ref().and_then(|p| p.destination_leg_index()).unwrap();
+    s.predictions.insert(dest - 1, fms_host::WaypointPrediction { distance_from_start: 11., ..Default::default() });
+    let distances = |s: &Snapshot| {
+        let src = Sources::from_snapshot(s, sources::NO_VARS, &[]);
+        let lines = model::fpln_line_data(src.plan(0), model::preds(0, &src), model::pwps(0, &src));
+        let at = lines.iter().position(|l| l.original_leg_index == Some(dest)).unwrap();
+        lines[..=at].iter().rev().take_while(|l| l.is_pseudo || l.original_leg_index == Some(dest)).map(|l| l.dist.unwrap()).collect::<Vec<_>>()
+    };
+    let whole = distances(&s)[0];
+    for (ident, distance_from_start) in [("(T/D)", 16.), ("(DECEL)", 18.)] {
+        s.pseudo_waypoints.push(fms_host::PseudoWaypointPrediction { ident: ident.into(), along_leg_index: Some(dest), displayed_on_mcdu: true, distance_from_start, ..Default::default() });
+    }
+    assert_eq!(distances(&s), [whole - 7., 2., 5.]);
 }
 
 #[test]
@@ -684,6 +743,7 @@ fn the_perf_page_shows_the_computed_speeds_levels_and_weights() {
         cg_percent: Some(37.5),
         dest_efob_kg: Some(18_400.0),
         dest_seconds: Some(7.0 * 3600.0 + 25.0 * 60.0),
+        ..Default::default()
     };
     let ui = UiState::new(true);
     let src = Sources::from_snapshot(&snap, crate::sources::NO_VARS, &[]);
@@ -716,6 +776,52 @@ fn the_fuel_and_load_page_shows_the_trip_fuel_time_and_centre_of_gravity() {
     assert_eq!(m.center_of_gravity, Some(37.5));
     assert_eq!(m.dest_efob_kg, Some(18_400.0));
     assert_eq!(m.landing_weight_kg, Some(391_000.0));
+}
+
+#[test]
+fn the_perf_crz_tab_counts_down_to_the_top_of_descent() {
+    let mut snap = snapshot();
+    let ui = UiState::new(true);
+    let clock = |name: &str| if name == "E:ZULU TIME" { 14.0 * 3600.0 + 57.0 * 60.0 } else { 0.0 };
+    let texts = |snap: &Snapshot| {
+        let m = model::perf(&ui, &Sources::from_snapshot(snap, &clock, &[]));
+        (m.crz_mode1, m.crz_spd1, m.crz_pred1, m.crz_mode2, m.crz_spd2, m.crz_pred2, m.crz_pred)
+    };
+    let s = |t: &str| Some(t.to_string());
+    snap.phase = 2;
+    assert_eq!(texts(&snap), (s("PRESEL"), None, None, s("MANAGED"), s("---"), s("--:-- ----"), s("td")));
+    snap.perf_live = fms_host::PerfLive {
+        managed_speed_active: true,
+        cruise_speed: fms_host::TableSpeed { knots: Some(250.0), mach: None },
+        cruise_prediction: Some(fms_host::CruisePrediction { is_step: false, distance_nm: 21.6, seconds: 312.0 }),
+        ..Default::default()
+    };
+    assert_eq!(texts(&snap), (s("PRESEL"), None, None, s("MANAGED"), s("250"), s("15:02   22"), s("td")));
+    snap.phase = 3;
+    assert_eq!(texts(&snap), (s("MANAGED"), s("250"), s("15:02   22"), None, None, None, s("td")));
+    snap.phase = 4;
+    assert_eq!(texts(&snap).2, s("--:-- ----"));
+}
+
+#[test]
+fn the_perf_clb_tab_predicts_the_top_of_climb() {
+    let mut snap = snapshot();
+    let ui = UiState::new(true);
+    let clock = |name: &str| if name == "E:ZULU TIME" { 14.0 * 3600.0 + 57.0 * 60.0 } else { 0.0 };
+    let texts = |snap: &Snapshot| {
+        let m = model::perf(&ui, &Sources::from_snapshot(snap, &clock, &[]));
+        (m.climb_pred_ref, m.clb_pred1, m.clb_pred2)
+    };
+    let s = |t: &str| Some(t.to_string());
+    snap.perf.entry(0).or_default().cruise_flight_level = Some(350.0);
+    snap.phase = 2;
+    assert_eq!(texts(&snap), (Some(35_000.0), s("--:-- ----"), None));
+    snap.perf_live.climb_prediction = Some(fms_host::CruisePrediction { is_step: false, distance_nm: 121.6, seconds: 1212.0 });
+    assert_eq!(texts(&snap), (Some(35_000.0), s("15:17  122"), None));
+    snap.phase = 0;
+    assert_eq!(texts(&snap), (Some(35_000.0), None, s("00:20  122")));
+    snap.phase = 3;
+    assert_eq!(texts(&snap), (None, None, None));
 }
 
 #[test]

@@ -183,12 +183,16 @@ fn atmos(elev: f64, qnh: f64, oat: f64) -> Atm {
 }
 
 fn vls(conf: &str, tons: f64, cg: f64) -> f64 {
+    vls_in_table(conf, tons.max(350.0), cg) * if tons >= 350.0 { 1.0 } else { (tons / 350.0).sqrt() }
+}
+
+/// The VLS table as the FMS reads it, down to its lightest weights, where VMCL holds it up.
+fn vls_in_table(conf: &str, tons: f64, cg: f64) -> f64 {
     let t = vls_table(conf);
     let at = |row: &[f64; 8]| {
-        let x = tons.min(600.0).max(350.0);
+        let x = tons.min(600.0).max(250.0);
         let i = (((x - 250.0) / 50.0).floor() as usize).min(6);
-        let v = row[i] + (row[i + 1] - row[i]) * ((x - 250.0) / 50.0 - i as f64);
-        if tons >= 350.0 { v } else { v * (tons / 350.0).sqrt() }
+        row[i] + (row[i + 1] - row[i]) * ((x - 250.0) / 50.0 - i as f64)
     };
     let k = ((cg - 29.0) / 14.0).min(1.0).max(0.0);
     at(&t[0]) * (1.0 - k) + at(&t[1]) * k
@@ -520,7 +524,8 @@ pub struct LdgOut {
 pub fn landing(p: &LdgParams) -> LdgOut {
     let atm = &p.atm;
     let m = p.lw * 1000.0;
-    let vls_v = vls(&p.conf, p.lw, p.cg).max(123.0) + if p.ice { 5.0 } else { 0.0 };
+    // SEND TO MFD puts this VAPP in place of the FMS's own, so both read the same table.
+    let vls_v = vls_in_table(&p.conf, p.lw, p.cg).max(123.0) + if p.ice { 5.0 } else { 0.0 };
     let wind_add = (p.hw / 3.0).max(5.0).min(15.0);
     let vapp = round(vls_v + wind_add);
     let hw_f = if p.hw >= 0.0 { p.hw * 0.5 } else { p.hw * 1.5 };
@@ -569,6 +574,11 @@ pub struct PerfView {
     pub calc_to: bool,
     pub calc_ldg: bool,
     pub settings: BTreeMap<String, String>,
+    /// Where the weather is from, or what of it is missing.
+    pub weather_to: String,
+    pub weather_ldg: String,
+    /// How the page shows weights; the inputs above hold tonnes.
+    pub unit: crate::WeightUnit,
 }
 
 /// The choices of a Performance dropdown (`kind` `to`/`ldg`, `key` `cond`/`rwy`).
@@ -644,6 +654,9 @@ pub fn to_params(v: &PerfView) -> ToParams {
     let r = s.get("xphfbw.engineRating").filter(|x| !x.is_empty()).and_then(|k| rating(k)).unwrap_or(rating("972B").unwrap());
     let rwn = |k: &str| rw.as_ref().map(|r| crate::jv::nf(r, k)).unwrap_or(0.0);
     let drt = g("drt");
+    // The page has one field for all three; the navdb has one length for all three.
+    let tora = pc_num(&g("tora"), 0.0);
+    let dist = |k: &str| pc_num(&g(k), if tora > 0.0 { tora } else { rwn(&format!("{k}_m")) });
     ToParams {
         atm,
         hw,
@@ -660,9 +673,9 @@ pub fn to_params(v: &PerfView) -> ToParams {
         ai: g("ai"),
         slope: pc_num(&g("slope"), 0.0),
         c: to_cond(&g("cond")),
-        tora: pc_num(&g("tora"), rwn("tora_m")),
-        toda: pc_num(&g("toda"), rwn("toda_m")),
-        asda: pc_num(&g("asda"), rwn("asda_m")),
+        tora: dist("tora"),
+        toda: dist("toda"),
+        asda: dist("asda"),
         lineup: lineup(&g("lineup")),
         rw,
         dry_check: false,
@@ -695,9 +708,20 @@ pub fn ldg_params(v: &PerfView) -> LdgParams {
     }
 }
 
+/// The inputs that hold a weight, in tonnes.
+pub fn is_weight(key: &str) -> bool {
+    matches!(key, "tow" | "lw")
+}
+
+fn weight_field(v: &PerfView, kind: &str, key: &str, lbl: &str) -> Node {
+    let hint = if v.unit == crate::WeightUnit::Kg { "tonnes" } else { "1000 lb" };
+    field(v, kind, key, lbl, text(hint), v.unit.large_name())
+}
+
 fn field(v: &PerfView, kind: &str, key: &str, lbl: &str, opts: Opts, unit: &str) -> Node {
     let i = if kind == "to" { &v.to } else { &v.ldg };
     let cur = i.get(key).cloned().unwrap_or_default();
+    let cur = if is_weight(key) { v.unit.show_field(&cur) } else { cur };
     let input = match opts {
         Opts::Seg(list) => el("div", "pc-seg").children(list.iter().map(|o| el("button", "pc-opt").class_if("on", cur == *o).attr("type", "button").act(&format!("pc:{kind}:{key}={o}")).text(o))),
         Opts::Select(list) => {
@@ -791,8 +815,43 @@ fn actions(kind: &str) -> Node {
         .child(button("pc-btn pc-go", "CALCULATE").attr("type", "button").act(&format!("pc:calc:{kind}")))
 }
 
+/// Under a result the MFD can take.
+fn send(kind: &str) -> Node {
+    el("div", "pc-actions").child(button("pc-btn pc-go", "SEND TO MFD").attr("type", "button").act(&format!("pc:send:{kind}")))
+}
+
 fn grid(kids: Vec<Node>) -> Node {
     el("div", "pc-grid").children(kids)
+}
+
+/// What the takeoff page shows after CALCULATE: the result, or what is missing for one.
+pub fn takeoff_result(v: &PerfView) -> Result<(ToParams, ToCase), &'static str> {
+    let p = to_params(v);
+    if !v.calc_to {
+        Err("Enter the runway, conditions and weight, then CALCULATE.")
+    } else if p.rw.is_none() && p.tora == 0.0 {
+        Err("Pick an airport and runway, or enter TORA.")
+    } else if p.tow == 0.0 {
+        Err("Enter the takeoff weight.")
+    } else {
+        let r = takeoff(&p);
+        Ok((p, r))
+    }
+}
+
+/// What the landing page shows after CALCULATE: the result, or what is missing for one.
+pub fn landing_result(v: &PerfView) -> Result<(LdgParams, LdgOut), &'static str> {
+    let p = ldg_params(v);
+    if !v.calc_ldg {
+        Err("Enter the runway, conditions and weight, then CALCULATE.")
+    } else if p.lda == 0.0 {
+        Err("Pick an airport and runway, or enter LDA.")
+    } else if p.lw == 0.0 {
+        Err("Enter the landing weight.")
+    } else {
+        let r = landing(&p);
+        Ok((p, r))
+    }
 }
 
 fn takeoff_view(v: &PerfView) -> Node {
@@ -805,13 +864,14 @@ fn takeoff_view(v: &PerfView) -> Node {
         .child(field(v, "to", "cond", "Runway condition", Opts::Select(TO_CONDS.iter().map(|c| c.0.to_string()).collect()), ""))
         .child(label("pc-h", "CONDITIONS"))
         .child(grid(vec![
-            field(v, "to", "wdir", "Wind dir", text("calm"), "\u{b0}"),
+            field(v, "to", "wdir", "Wind dir (mag)", text("calm"), "\u{b0}"),
             field(v, "to", "wspd", "Wind speed", text(""), "kt"),
             field(v, "to", "oat", "OAT", text(""), "\u{b0}C"),
             field(v, "to", "qnh", "QNH", text(""), "hPa"),
         ]))
+        .children((!v.weather_to.is_empty()).then(|| label("pc-note", &v.weather_to)))
         .child(label("pc-h", "AIRCRAFT"))
-        .child(grid(vec![field(v, "to", "tow", "TOW", text("tonnes"), "t"), field(v, "to", "cg", "CG", text(""), "% MAC")]))
+        .child(grid(vec![weight_field(v, "to", "tow", "TOW"), field(v, "to", "cg", "CG", text(""), "% MAC")]))
         .child(field(v, "to", "conf", "Config", seg(&["AUTO", "1+F", "2", "3"]), ""))
         .child(field(v, "to", "thrust", "Thrust", seg(&["FLEX", "TOGA", "DERATE"]), ""));
     if v.to.get("thrust").map(String::as_str) == Some("DERATE") {
@@ -820,60 +880,50 @@ fn takeoff_view(v: &PerfView) -> Node {
     inputs = inputs.child(grid(vec![field(v, "to", "packs", "Packs", seg(&["ON", "OFF"]), ""), field(v, "to", "ai", "Anti-ice", seg(&["OFF", "ENG", "ENG+WING"]), "")])).child(actions("to"));
     let mut out = el("div", "pc-card pc-out");
     let g = |k: &str| v.to.get(k).cloned().unwrap_or_default();
-    if !v.calc_to {
-        out = out.child(label("pc-empty", "Enter the runway, conditions and weight, then CALCULATE."));
-    } else if p.rw.is_none() && pc_num(&g("tora"), 0.0) == 0.0 {
-        out = out.child(label("pc-empty pc-bad", "Pick an airport and runway, or enter TORA."));
-    } else if p.tow == 0.0 {
-        out = out.child(label("pc-empty pc-bad", "Enter the takeoff weight."));
-    } else {
-        let mut q = p.clone();
-        if q.rw.is_none() {
-            if q.toda == 0.0 {
-                q.toda = q.tora;
+    match takeoff_result(v) {
+        Err(m) => out = out.child(label(if v.calc_to { "pc-empty pc-bad" } else { "pc-empty" }, m)),
+        Ok((q, r)) => {
+            out = out.child(label("pc-h", &format!("{} {}  \u{2022}  CONF {}", g("icao"), g("rwy"), r.conf)));
+            let thrust_v = match r.flex {
+                Some(f) => num(f),
+                None if q.derate_pct != 0.0 => g("drt"),
+                None => "TOGA".into(),
+            };
+            out = out.child(
+                el("div", "pc-bigs")
+                    .child(big("V1", &num(r.v1), ""))
+                    .child(big("VR", &num(r.vr), ""))
+                    .child(big("V2", &num(r.v2), ""))
+                    .child(big(if r.flex.is_some() { "FLEX" } else { "THRUST" }, &thrust_v, if r.ok { "" } else { "pc-bad" }))
+                    .child(big("THS", &format!("{}{}", if r.trim >= 0.0 { "UP " } else { "DN " }, fx(r.trim.abs(), 1)), "")),
+            );
+            if !r.ok {
+                out = out.child(label("pc-warn", &format!("NOT PERMITTED: {}. Max TOW for this runway {}.", r.limits.join(", "), v.unit.large(r.limit_tow * 1000.0))));
             }
-            if q.asda == 0.0 {
-                q.asda = q.tora;
+            if q.tow > q.mtow {
+                out = out.child(label("pc-warn", &format!("TOW above structural MTOW ({}).", v.unit.large(q.mtow * 1000.0))));
+            }
+            out = out.child(strip(
+                q.toda.max(q.asda),
+                &[(q.lineup[0], "LINE-UP", "#9aa0a6", true), (r.v1x, "V1", "#3fb0ff", true), (r.asd, "ASD", "#f5a623", false), (r.tod_oei, "TOD OEI", "#ff4fd8", false), (r.tod_aeo, "TOD", "#4cd964", true)],
+            ));
+            let rd = |x: f64| num(round(x));
+            let gb = |bad: bool| if bad { "pc-bad" } else { "pc-good" };
+            out = out.child(kv(&[
+                ("TODA / TOD AEO (x1.15)".into(), format!("{} / {} m", rd(r.toda), rd(r.tod_aeo)), gb(r.tod_aeo > r.toda)),
+                ("TODA / TOD OEI".into(), format!("{} / {} m", rd(r.toda), rd(r.tod_oei)), gb(r.tod_oei > r.toda)),
+                ("ASDA / ASD".into(), format!("{} / {} m", rd(r.asda), rd(r.asd)), gb(r.asd > r.asda)),
+                ("2nd segment gradient".into(), format!("{} % (min 3.0)", fx(r.grad2 * 100.0, 1)), gb(r.grad2 < 0.03)),
+                ("Lift-off ground speed".into(), format!("{} kt (tyres 204)", rd(r.vlof_gs)), if r.vlof_gs > 204.0 { "pc-bad" } else { "" }),
+                ("Runway limit TOW".into(), v.unit.large(r.limit_tow * 1000.0), ""),
+                ("Head / cross wind".into(), format!("{} / {} kt", rd(q.hw), num(round(q.xw).abs())), if q.xw.abs() > 35.0 { "pc-bad" } else { "" }),
+                ("Pressure altitude".into(), format!("{} ft", rd(q.atm.pa)), ""),
+                ("Thrust per engine".into(), format!("{} kN static", fx(r.f0 / 1000.0, 0)), ""),
+            ]));
+            if r.ok && q.rw.is_some() {
+                out = out.child(send("to"));
             }
         }
-        let r = takeoff(&q);
-        out = out.child(label("pc-h", &format!("{} {}  \u{2022}  CONF {}", g("icao"), g("rwy"), r.conf)));
-        let thrust_v = match r.flex {
-            Some(f) => num(f),
-            None if q.derate_pct != 0.0 => g("drt"),
-            None => "TOGA".into(),
-        };
-        out = out.child(
-            el("div", "pc-bigs")
-                .child(big("V1", &num(r.v1), ""))
-                .child(big("VR", &num(r.vr), ""))
-                .child(big("V2", &num(r.v2), ""))
-                .child(big(if r.flex.is_some() { "FLEX" } else { "THRUST" }, &thrust_v, if r.ok { "" } else { "pc-bad" }))
-                .child(big("THS", &format!("{}{}", if r.trim >= 0.0 { "UP " } else { "DN " }, fx(r.trim.abs(), 1)), "")),
-        );
-        if !r.ok {
-            out = out.child(label("pc-warn", &format!("NOT PERMITTED: {}. Max TOW for this runway {} t.", r.limits.join(", "), fx(r.limit_tow, 1))));
-        }
-        if q.tow > q.mtow {
-            out = out.child(label("pc-warn", &format!("TOW above structural MTOW ({} t).", num(q.mtow))));
-        }
-        out = out.child(strip(
-            q.toda.max(q.asda),
-            &[(q.lineup[0], "LINE-UP", "#9aa0a6", true), (r.v1x, "V1", "#3fb0ff", true), (r.asd, "ASD", "#f5a623", false), (r.tod_oei, "TOD OEI", "#ff4fd8", false), (r.tod_aeo, "TOD", "#4cd964", true)],
-        ));
-        let rd = |x: f64| num(round(x));
-        let gb = |bad: bool| if bad { "pc-bad" } else { "pc-good" };
-        out = out.child(kv(&[
-            ("TODA / TOD AEO (x1.15)".into(), format!("{} / {} m", rd(r.toda), rd(r.tod_aeo)), gb(r.tod_aeo > r.toda)),
-            ("TODA / TOD OEI".into(), format!("{} / {} m", rd(r.toda), rd(r.tod_oei)), gb(r.tod_oei > r.toda)),
-            ("ASDA / ASD".into(), format!("{} / {} m", rd(r.asda), rd(r.asd)), gb(r.asd > r.asda)),
-            ("2nd segment gradient".into(), format!("{} % (min 3.0)", fx(r.grad2 * 100.0, 1)), gb(r.grad2 < 0.03)),
-            ("Lift-off ground speed".into(), format!("{} kt (tyres 204)", rd(r.vlof_gs)), if r.vlof_gs > 204.0 { "pc-bad" } else { "" }),
-            ("Runway limit TOW".into(), format!("{} t", fx(r.limit_tow, 1)), ""),
-            ("Head / cross wind".into(), format!("{} / {} kt", rd(q.hw), num(round(q.xw).abs())), if q.xw.abs() > 35.0 { "pc-bad" } else { "" }),
-            ("Pressure altitude".into(), format!("{} ft", rd(q.atm.pa)), ""),
-            ("Thrust per engine".into(), format!("{} kN static", fx(r.f0 / 1000.0, 0)), ""),
-        ]));
     }
     el("div", "pc-wrap").child(inputs).child(out)
 }
@@ -887,59 +937,59 @@ fn landing_view(v: &PerfView) -> Node {
         .child(field(v, "ldg", "cond", "Runway condition code", Opts::Select(LDG_CONDS.iter().map(|c| c.0.to_string()).collect()), ""))
         .child(label("pc-h", "CONDITIONS"))
         .child(grid(vec![
-            field(v, "ldg", "wdir", "Wind dir", text("calm"), "\u{b0}"),
+            field(v, "ldg", "wdir", "Wind dir (mag)", text("calm"), "\u{b0}"),
             field(v, "ldg", "wspd", "Wind speed", text(""), "kt"),
             field(v, "ldg", "oat", "OAT", text(""), "\u{b0}C"),
             field(v, "ldg", "qnh", "QNH", text(""), "hPa"),
         ]))
+        .children((!v.weather_ldg.is_empty()).then(|| label("pc-note", &v.weather_ldg)))
         .child(label("pc-h", "AIRCRAFT"))
-        .child(grid(vec![field(v, "ldg", "lw", "Landing weight", text("tonnes"), "t"), field(v, "ldg", "cg", "CG", text(""), "% MAC")]))
+        .child(grid(vec![weight_field(v, "ldg", "lw", "Landing weight"), field(v, "ldg", "cg", "CG", text(""), "% MAC")]))
         .child(field(v, "ldg", "conf", "Config", seg(&["3", "FULL"]), ""))
         .child(field(v, "ldg", "ab", "Autobrake", seg(&["ALL", "LO", "2", "3", "HI", "MAX"]), ""))
         .child(grid(vec![field(v, "ldg", "rev", "Reversers", seg(&["ON", "OFF"]), ""), field(v, "ldg", "autoland", "Autoland", seg(&["NO", "YES"]), ""), field(v, "ldg", "ice", "Ice accretion", seg(&["NO", "YES"]), "")]))
         .child(actions("ldg"));
     let mut out = el("div", "pc-card pc-out");
     let g = |k: &str| v.ldg.get(k).cloned().unwrap_or_default();
-    if !v.calc_ldg {
-        out = out.child(label("pc-empty", "Enter the runway, conditions and weight, then CALCULATE."));
-    } else if p.lda == 0.0 {
-        out = out.child(label("pc-empty pc-bad", "Pick an airport and runway, or enter LDA."));
-    } else if p.lw == 0.0 {
-        out = out.child(label("pc-empty pc-bad", "Enter the landing weight."));
-    } else {
-        let r = landing(&p);
-        out = out.child(label("pc-h", &format!("{} {}  \u{2022}  CONF {}", g("icao"), g("rwy"), p.conf)));
-        out = out.child(
-            el("div", "pc-bigs")
-                .child(big("VLS", &num(r.vls), ""))
-                .child(big("VAPP", &num(r.vapp), ""))
-                .child(big("LDA", &format!("{} m", num(round(r.lda))), ""))
-                .child(big("WIND", &format!("{} HW", num(round(p.hw))), "")),
-        );
-        if r.mlw_over {
-            out = out.child(label("pc-warn", &format!("Landing weight above MLW ({} t): overweight landing.", num(p.mlw))));
-        }
-        let max = r.rows.iter().map(|x| x.dispatch).fold(r.lda, f64::max);
-        let mut bars = el("div", "pc-bars");
-        for row in &r.rows {
-            let ok = row.inflight <= r.lda;
-            bars = bars.child(
-                el("div", "pc-bar")
-                    .child(span("pc-barl", &if row.ab == "MAX" { "MAX MAN".to_string() } else { format!("AUTO {}", row.ab) }))
-                    .child(
-                        el("span", "pc-track")
-                            .child(el("span", "pc-fill").class_if("bad", !ok).style(&format!("width:{}%", num((row.actual / max) * 100.0))))
-                            .child(el("span", "pc-fact").style(&format!("left:{}%", num((row.inflight / max) * 100.0))))
-                            .child(el("span", "pc-lda").style(&format!("left:{}%", num((r.lda / max) * 100.0)))),
-                    )
-                    .child(span("pc-barv", &format!("{} / {} m", num(round(row.actual)), num(round(row.inflight)))).class_if("pc-bad", !ok)),
+    match landing_result(v) {
+        Err(m) => out = out.child(label(if v.calc_ldg { "pc-empty pc-bad" } else { "pc-empty" }, m)),
+        Ok((p, r)) => {
+            out = out.child(label("pc-h", &format!("{} {}  \u{2022}  CONF {}", g("icao"), g("rwy"), p.conf)));
+            out = out.child(
+                el("div", "pc-bigs")
+                    .child(big("VLS", &num(r.vls), ""))
+                    .child(big("VAPP", &num(r.vapp), ""))
+                    .child(big("LDA", &format!("{} m", num(round(r.lda))), ""))
+                    .child(big("WIND", &format!("{} HW", num(round(p.hw))), "")),
             );
+            if r.mlw_over {
+                out = out.child(label("pc-warn", &format!("Landing weight above MLW ({}): overweight landing.", v.unit.large(p.mlw * 1000.0))));
+            }
+            let max = r.rows.iter().map(|x| x.dispatch).fold(r.lda, f64::max);
+            let mut bars = el("div", "pc-bars");
+            for row in &r.rows {
+                let ok = row.inflight <= r.lda;
+                bars = bars.child(
+                    el("div", "pc-bar")
+                        .child(span("pc-barl", &if row.ab == "MAX" { "MAX MAN".to_string() } else { format!("AUTO {}", row.ab) }))
+                        .child(
+                            el("span", "pc-track")
+                                .child(el("span", "pc-fill").class_if("bad", !ok).style(&format!("width:{}%", num((row.actual / max) * 100.0))))
+                                .child(el("span", "pc-fact").style(&format!("left:{}%", num((row.inflight / max) * 100.0))))
+                                .child(el("span", "pc-lda").style(&format!("left:{}%", num((r.lda / max) * 100.0)))),
+                        )
+                        .child(span("pc-barv", &format!("{} / {} m", num(round(row.actual)), num(round(row.inflight)))).class_if("pc-bad", !ok)),
+                );
+            }
+            out = out.child(label("pc-h", "LANDING DISTANCE  (ACTUAL / IN-FLIGHT x1.15)")).child(bars);
+            let mut rows: Vec<(String, String, &str)> = r.rows.iter().map(|x| (format!("Dispatch required, {}", x.ab), format!("{} m", num(round(x.dispatch))), if x.dispatch > r.lda { "pc-bad" } else { "pc-good" })).collect();
+            rows.push(("Head / cross wind".into(), format!("{} / {} kt", num(round(p.hw)), num(round(p.xw).abs())), if p.xw.abs() > 40.0 { "pc-bad" } else { "" }));
+            rows.push(("Pressure altitude".into(), format!("{} ft", num(round(p.atm.pa))), ""));
+            out = out.child(kv(&rows));
+            if p.rw.is_some() {
+                out = out.child(send("ldg"));
+            }
         }
-        out = out.child(label("pc-h", "LANDING DISTANCE  (ACTUAL / IN-FLIGHT x1.15)")).child(bars);
-        let mut rows: Vec<(String, String, &str)> = r.rows.iter().map(|x| (format!("Dispatch required, {}", x.ab), format!("{} m", num(round(x.dispatch))), if x.dispatch > r.lda { "pc-bad" } else { "pc-good" })).collect();
-        rows.push(("Head / cross wind".into(), format!("{} / {} kt", num(round(p.hw)), num(round(p.xw).abs())), if p.xw.abs() > 40.0 { "pc-bad" } else { "" }));
-        rows.push(("Pressure altitude".into(), format!("{} ft", num(round(p.atm.pa))), ""));
-        out = out.child(kv(&rows));
     }
     el("div", "pc-wrap").child(inputs).child(out)
 }
@@ -950,5 +1000,7 @@ pub fn perf_content(v: &PerfView) -> Node {
     for (k, t) in [("to", "TAKEOFF"), ("ldg", "LANDING")] {
         tabs = tabs.child(el("button", "pc-tab").class_if("on", tab == k).attr("type", "button").act(&format!("pc:tab:{k}")).text(t));
     }
+    // First step of the page, so it stays in view above the scrolling inputs.
+    tabs = tabs.child(button("pc-btn", "FROM MFD").attr("type", "button").style("margin-left:auto").act(&format!("pc:mfd:{tab}")));
     Node::new("div").id("perf-content").child(tabs).child(label("pc-note", &cal_text(&v.cal))).child(if tab == "to" { takeoff_view(v) } else { landing_view(v) })
 }

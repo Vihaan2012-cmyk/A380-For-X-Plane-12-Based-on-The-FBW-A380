@@ -100,6 +100,10 @@ impl GroundServices {
         self.r.gse.get(k).copied().unwrap_or(0.0)
     }
 
+    fn weight_unit(&self) -> efb_pages::WeightUnit {
+        efb_pages::WeightUnit::from_settings(&self.r.settings)
+    }
+
     fn setting(&self, key: &str, default: bool) -> bool {
         gs_setting(&self.r.settings, key, default)
     }
@@ -378,7 +382,7 @@ impl GroundServices {
             self.line("Refuelling started".into());
         }
         if !refuelling && self.refuelling {
-            self.line(format!("Refuelling complete, {:.1} t aboard", self.efb("refuel/total_kg") / 1000.0));
+            self.line(format!("Refuelling complete, {} aboard", self.weight_unit().large(self.efb("refuel/total_kg"))));
             self.send_away("fuel");
         }
         self.boarding = boarding;
@@ -437,7 +441,7 @@ impl GroundServices {
             running.insert(0, Running { label: "Deboarding".into(), state: format!("{} aboard", pax.round()), secs: since("deboarding"), done: false });
         }
         if self.refuelling {
-            running.insert(0, Running { label: "Refuelling".into(), state: format!("{:.1} t", self.efb("refuel/total_kg") / 1000.0), secs: since("refuel"), done: false });
+            running.insert(0, Running { label: "Refuelling".into(), state: self.weight_unit().large(self.efb("refuel/total_kg")), secs: since("refuel"), done: false });
         }
         let situation = if !self.on_ground() {
             "Airborne"
@@ -468,6 +472,7 @@ impl GroundServices {
             board_eta_s: self.efb("payload/boarding_eta_s"),
             fuel_kg: self.efb("refuel/total_kg"),
             fuel_target_kg: self.efb(EFB_TARGET),
+            unit: self.weight_unit(),
             refuelling: self.refuelling,
             departure,
             running,

@@ -553,6 +553,7 @@ void A380PrimComputerFg::step()
       A380PrimComputerFg_DWork.DelayOneStep1_DSTATE = A380PrimComputerFg_P.DelayOneStep1_InitialCondition;
       A380PrimComputerFg_DWork.Memory_PreviousInput = A380PrimComputerFg_P.SRFlipFlop1_initial_condition;
       A380PrimComputerFg_DWork.Delay_DSTATE_m = A380PrimComputerFg_P.Delay_InitialCondition_ir;
+      A380PrimComputerFg_DWork.takeoff_rejected = false;
       A380PrimComputerFg_DWork.Delay_DSTATE_me = A380PrimComputerFg_P.Delay_InitialCondition_n;
       A380PrimComputerFg_DWork.Memory_PreviousInput_g = A380PrimComputerFg_P.SRFlipFlop_initial_condition;
       A380PrimComputerFg_DWork.Delay1_DSTATE = A380PrimComputerFg_P.Delay1_InitialCondition;
@@ -943,7 +944,7 @@ void A380PrimComputerFg::step()
         (!A380PrimComputerFg_DWork.Delay_DSTATE_c.longitudinal_modes.gs_trk_active) &&
         (!A380PrimComputerFg_DWork.Delay_DSTATE_c.lateral_modes.land_active))));
     A380PrimComputerFg_MATLABFunction_hf((A380PrimComputerFg_DWork.Delay_DSTATE_c.lateral_modes.rollout_submode_active &&
-      (std::abs(A380PrimComputerFg_B.u_lyjj - A380PrimComputerFg_DWork.DelayOneStep_DSTATE) >
+      (std::abs(std::remainder(A380PrimComputerFg_B.u_lyjj - A380PrimComputerFg_DWork.DelayOneStep_DSTATE, 360.0)) >
        A380PrimComputerFg_P.CompareToConstant_const_f)), A380PrimComputerFg_U.in.data.time.dt, &rtb_y_ld,
       A380PrimComputerFg_P.MTrigNode_isRisingEdge, A380PrimComputerFg_P.MTrigNode_retriggerable,
       A380PrimComputerFg_P.MTrigNode_triggerDuration, &A380PrimComputerFg_DWork.sf_MATLABFunction_hf);
@@ -1149,9 +1150,11 @@ void A380PrimComputerFg::step()
     A380PrimComputerFg_MATLABFunction_c(A380PrimComputerFg_U.in.data.discrete_inputs.athr_pushbutton,
       A380PrimComputerFg_P.PulseNode_isRisingEdge_p, &rtb_ap_fd_1_condition,
       &A380PrimComputerFg_DWork.sf_MATLABFunction_gf);
+    // SRS stays on through a rejected takeoff, so its engagement alone would arm the autothrust for the first attempt only.
     A380PrimComputerFg_MATLABFunction_a
-      ((A380PrimComputerFg_DWork.Delay_DSTATE_c.longitudinal_modes.pitch_goaround_active ||
-        A380PrimComputerFg_DWork.Delay_DSTATE_c.longitudinal_modes.pitch_takeoff_active),
+      (((A380PrimComputerFg_DWork.Delay_DSTATE_c.longitudinal_modes.pitch_goaround_active ||
+         A380PrimComputerFg_DWork.Delay_DSTATE_c.longitudinal_modes.pitch_takeoff_active) &&
+        (!A380PrimComputerFg_DWork.takeoff_rejected)),
        A380PrimComputerFg_U.in.data.time.dt, A380PrimComputerFg_P.ConfirmNode2_isRisingEdge,
        A380PrimComputerFg_P.ConfirmNode2_timeDelay, &rtb_y_av, &A380PrimComputerFg_DWork.sf_MATLABFunction_cj);
     A380PrimComputerFg_MATLABFunction_c(rtb_y_av, A380PrimComputerFg_P.PulseNode1_isRisingEdge_pq, &rtb_y_p3,
@@ -1167,6 +1170,10 @@ void A380PrimComputerFg::step()
     rtb_OR2 = (rtb_Y_m < A380PrimComputerFg_P.CompareToConstant2_const_o);
     A380PrimComputerFg_MATLABFunction(&A380PrimComputerFg_U.in.data.adcn_inputs.eec_4.selected_tla_deg,
       A380PrimComputerFg_P.A429ValueOrDefault3_defaultValue_a, &rtb_Y_m);
+    // Levers at idle on the ground: SRS arms the autothrust again once they are back at a takeoff setting.
+    A380PrimComputerFg_DWork.takeoff_rejected = (A380PrimComputerFg_U.in.general_logic.on_ground &&
+      (A380PrimComputerFg_DWork.takeoff_rejected || (rtb_ap_fd_2_condition && rtb_y_ld && rtb_OR2 && (rtb_Y_m <
+      A380PrimComputerFg_P.CompareToConstant3_const))));
     A380PrimComputerFg_MATLABFunction_c((rtb_ap_fd_2_condition && rtb_y_ld && rtb_OR2 && (rtb_Y_m <
       A380PrimComputerFg_P.CompareToConstant3_const)), A380PrimComputerFg_P.PulseNode2_isRisingEdge_m,
       &rtb_disengagementCondition, &A380PrimComputerFg_DWork.sf_MATLABFunction_mp);
@@ -1985,6 +1992,7 @@ void A380PrimComputerFg::step()
     rtb_OR3_hg = ((rtb_OR3_hg || rtb_ap_fd_condition) && (rtb_engagementCondition || rtb_y_av) &&
                   (rtb_disengagementCondition || rtb_AND7_b) && ((!rtb_NOT1_it) || (rtb_NOT1_it && (rtb_mach_b >
       A380PrimComputerFg_P.CompareToConstant10_const) && rtb_LowerRelop1)));
+    A380PrimComputerFg_DWork.takeoff_rejected = (A380PrimComputerFg_DWork.takeoff_rejected && (!rtb_OR3_hg));
     A380PrimComputerFg_MATLABFunction_c(rtb_OR3_hg, A380PrimComputerFg_P.PulseNode_isRisingEdge_n, &rtb_LowerRelop1,
       &A380PrimComputerFg_DWork.sf_MATLABFunction_c4);
     rtb_ap_fd_condition = (((A380PrimComputerFg_U.in.data.adcn_inputs.fms.v_2_kts >
@@ -2929,7 +2937,14 @@ void A380PrimComputerFg::step()
       A380PrimComputerFg_P.BitfromLabel6_bit_o, &rtb_y);
     A380PrimComputerFg_MATLABFunction_c((rtb_y != 0U), A380PrimComputerFg_P.PulseNode5_isRisingEdge_k, &rtb_LowerRelop1,
       &A380PrimComputerFg_DWork.sf_MATLABFunction_g4);
-    if (!A380PrimComputerFg_DWork.Delay_DSTATE_c.longitudinal_modes.alt_acq_active) {
+    // Port change: passing the waypoint of a constraint that is still being captured (ALT CST*) moves the capture target
+    // by itself. With CLB or DES armed that resumes them, as it does from ALT CST; only the FCU's altitude reverts to V/S.
+    if ((!A380PrimComputerFg_DWork.Delay_DSTATE_c.longitudinal_modes.alt_acq_active) ||
+        (A380PrimComputerFg_DWork.Delay_DSTATE_c.armed_modes.clb_armed &&
+         (A380PrimComputerFg_U.in.data.adcn_inputs.fms.next_alt_cstr_ft != A380PrimComputerFg_DWork.DelayInput1_DSTATE)) ||
+        (A380PrimComputerFg_DWork.Delay_DSTATE_c.armed_modes.des_armed &&
+         (A380PrimComputerFg_U.in.data.adcn_inputs.fms.next_alt_cstr_ft != A380PrimComputerFg_DWork.DelayInput1_DSTATE_j)))
+    {
       A380PrimComputerFg_B.u_ly = absAdvRateToMaintain;
     }
 
@@ -3377,7 +3392,11 @@ void A380PrimComputerFg::step()
 
     A380PrimComputerFg_MATLABFunction_j
       (&A380PrimComputerFg_B.BusAssignment_i.fg_logic.ils_computation_data.glideslope_deviation_deg, &rtb_NOT1_it);
-    rtb_y_gn = (tmp && A380PrimComputerFg_DWork.Delay_DSTATE_c.armed_modes.glide_armed && rtb_AND10_j && (((rtb_vsInert <
+
+    // X-Plane port: a decreasing deviation captures from above the beam only. Below it that is flying away from the
+    // beam, or the signal's first sample, which captured G/S 0.8 deg low (KEWR, 27 December 2026; src/approach_sim.rs).
+    rtb_y_gn = (tmp && A380PrimComputerFg_DWork.Delay_DSTATE_c.armed_modes.glide_armed && rtb_AND10_j && (((rtb_mach_b >
+      0.0F) && (rtb_vsInert <
       A380PrimComputerFg_DWork.DelayInput1_DSTATE_f) && (rtb_DataTypeConversion25 <
       A380PrimComputerFg_P.CompareToConstant1_const_ai)) || (rtb_DataTypeConversion25 <
       A380PrimComputerFg_P.CompareToConstant2_const_cc)) && rtb_NOT1_it);
@@ -5003,6 +5022,16 @@ void A380PrimComputerFg::step()
     } else if (A380PrimComputerFg_DWork.Memory_PreviousInput_gd) {
       absAdvRateToMaintain = A380PrimComputerFg_P.RETARD_Value;
     } else if (A380PrimComputerFg_DWork.Memory_PreviousInput_hs) {
+      // X-Plane port: in altitude hold at cruise level the first 4 kt of speed error count for less than a third. A percent of
+      // N1 moves the speed slowly up there, so chasing each knot of moving air swung N1 between 73 and 85 % (KMIA to KDEN,
+      // 27 December 2026; src/approach_sim.rs).
+      if (A380PrimComputerFg_B.BusAssignment_ic.fg_mode_logic.longitudinal_modes.alt_hold_active) {
+        const real_T high = std::fmin(std::fmax((static_cast<real_T>
+          (A380PrimComputerFg_B.BusAssignment_i.data.bus_inputs.adr_3_bus.altitude_standard_ft.Data) - 20000.0) / 8000.0,
+          0.0), 1.0);
+        absAdvRateToMaintain -= 0.71 * high * std::fmin(std::fmax(absAdvRateToMaintain, -4.0), 4.0);
+      }
+
       absAdvRateToMaintain = ((A380PrimComputerFg_P.Gain_Gain * absAdvRateToMaintain + rtb_Mod2_j) +
         (A380PrimComputerFg_P.Gain1_Gain_ix * rtb_Y_m + A380PrimComputerFg_P.Gain3_Gain_ka *
          A380PrimComputerFg_DWork.pY_j)) * look1_binlxpw(A380PrimComputerFg_DWork.Delay_DSTATE_i,

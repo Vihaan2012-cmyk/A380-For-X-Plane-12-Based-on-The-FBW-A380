@@ -66,6 +66,7 @@ pub struct PhaseInputs {
     pub engine_out: bool,
     pub green_dot_kt: f64,
     pub cruise_altitude_ft: f64,
+    pub transition_altitude_ft: Option<f64>,
     pub fcu_selected_altitude_ft: f64,
     pub enable_approach_phase: bool,
     pub altitude_above_ground_ft: f64,
@@ -91,6 +92,7 @@ impl Default for PhaseInputs {
             engine_out: false,
             green_dot_kt: 0.0,
             cruise_altitude_ft: 0.0,
+            transition_altitude_ft: None,
             fcu_selected_altitude_ft: 0.0,
             enable_approach_phase: false,
             altitude_above_ground_ft: 0.0,
@@ -103,6 +105,15 @@ impl Default for PhaseInputs {
 }
 
 impl PhaseInputs {
+    /// The aircraft's altitude in hundreds of feet, to compare with a cruise altitude. FlyByWire always takes the
+    /// pressure altitude, but a cruise at or below the transition altitude is flown on QNH: 3,500 ft on 1025 hPa is
+    /// FL032, so the cruise phase never started.
+    fn level_against(&self, cruise_altitude_ft: f64) -> Option<f64> {
+        let on_qnh = self.transition_altitude_ft.is_some_and(|ta| cruise_altitude_ft <= ta);
+        let altitude = if on_qnh { self.baro_corrected_altitude_ft.or(self.pressure_altitude_ft) } else { self.pressure_altitude_ft };
+        altitude.map(|a| (a / 100.0 + 0.5).floor())
+    }
+
     fn engine_on(&self, index: usize) -> bool {
         self.n2_pct[index - 1] > 20.0
     }
@@ -298,14 +309,13 @@ impl FlightPhaseManager {
                 )
             }
             FlightPhase::Climb => {
-                let Some(pa) = inputs.pressure_altitude_ft else { return false };
+                let Some(fl) = inputs.level_against(inputs.cruise_altitude_ft) else { return false };
                 let cruise_fl = inputs.cruise_altitude_ft / 100.0;
-                let fl = (pa / 100.0 + 0.5).floor();
                 cruise_fl > 0.0 && fl >= cruise_fl
             }
             FlightPhase::Cruise => false,
             FlightPhase::Descent => {
-                let fl = inputs.pressure_altitude_ft.map(|p| (p / 100.0 + 0.5).floor());
+                let fl = inputs.level_against(inputs.cruise_altitude_ft);
                 let fcu_sel_fl = inputs.fcu_selected_altitude_ft / 100.0;
                 let cruise_fl = inputs.cruise_altitude_ft / 100.0;
                 if let Some(fl) = fl {
@@ -399,7 +409,7 @@ impl FlightPhaseManager {
     }
 
     pub fn handle_new_cruise_altitude_entered(&mut self, new_cruise_flight_level: f64, inputs: &PhaseInputs) {
-        let current_fl = inputs.pressure_altitude_ft.map(|p| (p / 100.0 + 0.5).floor());
+        let current_fl = inputs.level_against(new_cruise_flight_level * 100.0);
         if self.phase == FlightPhase::Approach {
             self.change_phase(FlightPhase::Climb, inputs);
         } else if let Some(fl) = current_fl {

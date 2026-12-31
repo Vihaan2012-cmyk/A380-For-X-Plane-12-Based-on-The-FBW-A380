@@ -277,7 +277,10 @@ A380FgOuterLoops::Parameters_A380FgOuterLoops_T A380FgOuterLoops::A380FgOuterLoo
 
   1.0,
 
-  0.8,
+
+  // X-Plane port: 0.8 in FlyByWire's. Degrees of flare per degree of path error: the nose hardly rose before
+  // touchdown at KEWR (-878 fpm, 26 December 2026; src/approach_sim.rs).
+  1.3,
 
   1.0,
 
@@ -3732,7 +3735,9 @@ void A380FgOuterLoops::step(const ap_laws_input *rtu_in, ap_raw_output *rty_out)
     }
   }
 
-  A380FgOuterLoops_Voter1(rtb_Sum_ik, A380FgOuterLoops_rtP.Gain_Gain_cv * rtb_Switch1_b, A380FgOuterLoops_rtP.VS_Gain_b *
+  // The 18 degree limit gets the speed term's gain. At full gain it closes a pitch loop of its own that swings, growing,
+  // for as long as a go-around at TOGA thrust sits on the limit.
+  A380FgOuterLoops_Voter1(A380FgOuterLoops_rtP.Gain_Gain_cv * rtb_Sum_ik, A380FgOuterLoops_rtP.Gain_Gain_cv * rtb_Switch1_b, A380FgOuterLoops_rtP.VS_Gain_b *
     rtb_Gain_o1, &rtb_lo);
   rtb_Add1_d = 9.81 / (rtu_in->data.V_tas_kn * 0.51444444444444448) * 0.5 * 57.295779513082323;
   if (rtu_in->input.FINAL_DES_mode_active) {
@@ -3821,8 +3826,12 @@ void A380FgOuterLoops::step(const ap_laws_input *rtu_in, ap_raw_output *rty_out)
   rty_out->flight_director.Theta_c_deg = rtb_Y_f;
   rty_out->autopilot.Theta_c_deg = (A380FgOuterLoops_rtP.Constant_Value_mv - rtb_Divide_mx) * rtu_in->data.Theta_deg +
     rtb_ManualSwitch;
-  rty_out->flare_law.condition_Flare = (rtb_Compare_mk || ((rtu_in->data.H_radio_ft < 80.0) && ((rtu_in->data.H_radio_ft
-    * 14.0 <= std::abs(std::fmin(std::fmax(rtb_Y_ex - H_dot, A380FgOuterLoops_rtP.Gain7_Gain_k * rtb_Mod2), H_dot +
+
+  // X-Plane port: 14.0 in FlyByWire's, about 55 ft on a 3 degree slope. The pitch answers more slowly here, so the
+  // flare starts near 75 ft (KEWR, 27 December 2026; src/approach_sim.rs). The limit was 80 ft: ground that climbs before
+  // the runway comes up faster than that allows for (KDEN 16R, -599 fpm, 27 December 2026).
+  rty_out->flare_law.condition_Flare = (rtb_Compare_mk || ((rtu_in->data.H_radio_ft < 95.0) && ((rtu_in->data.H_radio_ft
+    * 10.0 <= std::abs(std::fmin(std::fmax(rtb_Y_ex - H_dot, A380FgOuterLoops_rtP.Gain7_Gain_k * rtb_Mod2), H_dot +
     rtb_Y_ex))) || (rtu_in->data.H_radio_ft <= 42.0))));
   rty_out->flare_law.H_dot_radio_fpm = rtb_MaxH_dot_RA1;
   rty_out->flare_law.H_dot_c_fpm = rtb_Vz;
