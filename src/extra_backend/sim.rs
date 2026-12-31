@@ -9,7 +9,7 @@
 //! | event (args) | here | source |
 //! |---|---|---|
 //! | ELECTRICAL_BUS_TO_CIRCUIT_CONNECTION_TOGGLE (bus, circuit) | toggles `CIRCUIT CONNECTION ON:circuit` | msfs2xp-aircraft behaviour/events.rs `k_event` |
-//! | FUELSYSTEM_VALVE_OPEN / _CLOSE (n) | engine LP valves 1-4: the engine master, `GENERAL ENG STARTER:n`; others `FUELSYSTEM VALVE SWITCH:n` | fuel.rs:18-19 and fadec.rs:19-24 (this plugin's master switch opens the LP valve) |
+//! | FUELSYSTEM_VALVE_OPEN / _CLOSE (n) | `FUELSYSTEM VALVE SWITCH:n`; engine LP valves 1-4: the engine master, `GENERAL ENG STARTER:n`, as well | fuel.rs:18-19 and fadec.rs:19-24 (this plugin's master switch opens the LP valve) |
 //! | TURBINE_IGNITION_SWITCH_SETn (v) | `TURB ENG IGNITION SWITCH EX1:n` = v | events.rs `k_event` |
 //! | CABIN_SEATBELTS_ALERT_SWITCH_TOGGLE | toggles `CABIN SEATBELTS ALERT SWITCH` | events.rs `k_event` |
 //! | SPOILERS_ARM_SET (v) | X-Plane `speedbrake_ratio` -0.5 (armed) or 0 | prim.rs `spoilers_from_xplane` reads below -0.25 as armed |

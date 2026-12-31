@@ -290,6 +290,10 @@ const COMMANDS: &[(&str, &str, Event)] = &[
 enum Route {
     /// FUELSYSTEM_VALVE_OPEN / _CLOSE for one engine's starter.
     Starter(usize, bool),
+    /// The same for a pair of engines: a quadrant with two master switches
+    /// works all four engines, as its two levers do
+    /// (`throttle::spread_two_levers`).
+    Starters([usize; 2], bool),
     /// TURBINE_IGNITION_SWITCH_SET1..4: CRANK 0, NORM 1, START 2.
     Ignition(f64),
     /// A key the native systems host's key interceptor takes.
@@ -305,6 +309,10 @@ const ROUTES: &[(&str, Route)] = &[
     ("sim/starters/shut_down_2", Route::Starter(2, false)),
     ("sim/starters/shut_down_3", Route::Starter(3, false)),
     ("sim/starters/shut_down_4", Route::Starter(4, false)),
+    ("fbw/engines/masters_1_2_on", Route::Starters([1, 2], true)),
+    ("fbw/engines/masters_1_2_off", Route::Starters([1, 2], false)),
+    ("fbw/engines/masters_3_4_on", Route::Starters([3, 4], true)),
+    ("fbw/engines/masters_3_4_off", Route::Starters([3, 4], false)),
     ("sim/starters/eng_mode_crank", Route::Ignition(0.)),
     ("sim/starters/eng_mode_norm", Route::Ignition(1.)),
     ("sim/starters/eng_mode_start", Route::Ignition(2.)),
@@ -317,8 +325,17 @@ fn route_command(i: usize) -> Option<Route> {
     ROUTES.get(j).map(|&(_, route)| route)
 }
 
+/// What X-Plane's joystick settings show for a route's command.
+fn route_description(route: Route) -> String {
+    match route {
+        Route::Starters([a, b], on) => format!("Engine masters {a} and {b} {}", if on { "ON" } else { "OFF" }),
+        _ => format!("FlyByWire {route:?}"),
+    }
+}
+
 fn run_route(route: Route) {
     match route {
+        Route::Starters(engines, open) => engines.into_iter().for_each(|n| run_route(Route::Starter(n, open))),
         Route::Starter(n, open) => crate::key_events::push(if open { "FUELSYSTEM_VALVE_OPEN" } else { "FUELSYSTEM_VALVE_CLOSE" }, &[n as f64]),
         Route::Ignition(mode) => {
             for n in 1..=4 {
@@ -991,7 +1008,7 @@ impl Commands {
         }
         for (j, (name, route)) in ROUTES.iter().enumerate() {
             let i = COMMANDS.len() + 2 * EfisButton::ALL.len() + j;
-            if let Some(command) = xplm.create_command(name, &format!("FlyByWire {route:?}")) {
+            if let Some(command) = xplm.create_command(name, &route_description(*route)) {
                 xplm.register_command_handler(command, on_command, i as *mut std::ffi::c_void);
                 registered.push((command, i));
             }
@@ -1396,14 +1413,31 @@ mod tests {
     }
 
     #[test]
+    fn a_pair_of_masters_goes_on_and_off_together() {
+        for (name, event, engines, description) in [
+            ("fbw/engines/masters_1_2_on", "FUELSYSTEM_VALVE_OPEN", [1., 2.], "Engine masters 1 and 2 ON"),
+            ("fbw/engines/masters_1_2_off", "FUELSYSTEM_VALVE_CLOSE", [1., 2.], "Engine masters 1 and 2 OFF"),
+            ("fbw/engines/masters_3_4_on", "FUELSYSTEM_VALVE_OPEN", [3., 4.], "Engine masters 3 and 4 ON"),
+            ("fbw/engines/masters_3_4_off", "FUELSYSTEM_VALVE_CLOSE", [3., 4.], "Engine masters 3 and 4 OFF"),
+        ] {
+            let route = ROUTES.iter().find(|r| r.0 == name).unwrap().1;
+            assert_eq!(route_description(route), description);
+            let Route::Starters(pair, open) = route else { panic!("{name} is {route:?}") };
+            assert_eq!((pair.map(|n| n as f64), open), (engines, event.ends_with("OPEN")), "{name}");
+        }
+    }
+
+    #[test]
     fn starter_and_ignition_routes_queue_the_key_events_key_events_applies() {
         run_route(Route::Starter(2, true));
         run_route(Route::Starter(4, false));
+        run_route(Route::Starters([1, 3], true));
         run_route(Route::Ignition(2.));
         let pushed = crate::key_events::KeyEvents::take_pushed();
         let has = |name: &str, args: &[f64]| pushed.iter().any(|(n, a)| n == name && a == args);
         assert!(has("FUELSYSTEM_VALVE_OPEN", &[2.]));
         assert!(has("FUELSYSTEM_VALVE_CLOSE", &[4.]));
+        assert!(has("FUELSYSTEM_VALVE_OPEN", &[1.]) && has("FUELSYSTEM_VALVE_OPEN", &[3.]), "both of a pair");
         for n in 1..=4 {
             assert!(has(&format!("TURBINE_IGNITION_SWITCH_SET{n}"), &[2.]));
         }

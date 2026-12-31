@@ -2320,6 +2320,10 @@ impl Plugin {
         self.deep = deep::plugin::DeepLayer::new(&mut self.vars, Some(xplm));
         if start_state::engines_running_state(state) {
             self.engine_commands.spawn_at_idle();
+            let forgotten = key_events::forget_queued_master_off();
+            if forgotten > 0 {
+                log(&format!("start with the engines running: {forgotten} engine master OFF commands from the loading ignored"));
+            }
         } else {
             self.engine_commands.spawn_stopped();
             self.lights.cold_start(xplm);
