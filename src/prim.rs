@@ -2756,6 +2756,22 @@ pub(crate) mod tests {
         assert_eq!(rig.vars.value("XP_FCU_ALT_SET_PENDING"), -1.);
     }
 
+    /// What `xplane_mirror.rs`'s altitude dial relies on: an altitude handed
+    /// over is on the FCU before the dial would be put back, and is rounded to
+    /// the selector's step.
+    #[test]
+    fn an_altitude_handed_to_the_fcu_shows_on_it_in_time() {
+        let mut rig = Rig::new(true, 0., 0.);
+        rig.run(50);
+        for (increment_1000, asked, shown) in [(0., 9000., 9000.), (0., 8900., 8900.), (1., 7000., 7000.), (1., 6900., 7000.)] {
+            rig.vars.set("A32NX_FCU_ALT_INCREMENT_1000", increment_1000);
+            rig.run(5);
+            rig.vars.set("XP_FCU_ALT_SET_PENDING", asked);
+            rig.run(crate::xplane_mirror::FCU_ANSWER_TICKS as usize);
+            assert_eq!(rig.vars.value("A32NX_FCU_AFS_DISPLAY_ALT_VALUE"), shown, "{asked} ft, 1000 ft selector {increment_1000}");
+        }
+    }
+
     /// CTRL-002: the altitude-increment selector's real dataref
     /// (A32NX_FCU_ALT_INCREMENT_1000, toggled by the converter's direct
     /// binding for ASOBO_AUTOPILOT_Switch_Altitude_Increment_Template) is

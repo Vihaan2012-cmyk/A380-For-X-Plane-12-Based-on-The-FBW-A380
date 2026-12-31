@@ -27,6 +27,8 @@
 //!   state keeps updating regardless (this setting is about the file, not
 //!   the simulation).
 //!   Loading the file is decided at the next aircraft load.
+//! - `displayFps`: live. `native_displays/screen.rs`'s `min_period` reads it
+//!   before each screen's redraw, so a change applies on the next frame.
 //! - `stateDumps` / `stateDumpFrames` / `stateDumpKeep`: live.
 //!   `state_dump.rs`'s `StateDump::tick`/`write` check every call.
 //! - `coldStartGroundPower`: next aircraft load. `efb.rs`'s cold-start
@@ -149,6 +151,8 @@ pub struct AppSettings {
     pub cabin_scene: u8,
     pub cabin_brightness: f64,
     pub display_scale: f64,
+    /// Redraws a second the cockpit screens are held to.
+    pub display_fps: f64,
     pub screens_on_integrated_gpu: bool,
     pub browser_displays: bool,
     pub ground_equipment: bool,
@@ -210,6 +214,7 @@ impl Default for AppSettings {
             cabin_scene: 0,
             cabin_brightness: 1.0,
             display_scale: crate::xphfbw_bridge_views::SCREEN_SUPERSAMPLE,
+            display_fps: 24.0,
             screens_on_integrated_gpu: false,
             browser_displays: false,
             ground_equipment: true,
@@ -294,6 +299,7 @@ fn parse(map: &Map<String, Value>) -> AppSettings {
         cabin_scene: as_f64(map, "cabinScene", defaults.cabin_scene as f64).clamp(0.0, 11.0) as u8,
         cabin_brightness: as_f64(map, "cabinBrightness", defaults.cabin_brightness).clamp(0.0, 1.0),
         display_scale: as_f64(map, "displayScale", defaults.display_scale).clamp(1.0, 2.0),
+        display_fps: as_f64(map, "displayFps", defaults.display_fps).clamp(5.0, 240.0),
         screens_on_integrated_gpu: map.get("displayGpu").and_then(Value::as_str) == Some("integrated"),
         browser_displays: as_bool(map, "browserDisplays", defaults.browser_displays),
         ground_equipment: as_bool(map, "groundEquipment", defaults.ground_equipment),

@@ -31,6 +31,31 @@ fn full_rate(screen: &str) -> bool {
     matches!(screen, "SCREEN_DU_PFDL" | "SCREEN_DU_PFDR" | "SCREEN_DU_NDL" | "SCREEN_DU_NDR")
 }
 
+/// The Display frame rate setting as a redraw period, cached per render thread until xphfbw.json is reloaded.
+fn chosen_period() -> Duration {
+    thread_local! {
+        static CACHE: std::cell::Cell<Option<(u64, Duration)>> = const { std::cell::Cell::new(None) };
+    }
+    CACHE.with(|c| {
+        let generation = crate::app_settings::generation();
+        if let Some((seen, period)) = c.get() {
+            if seen == generation {
+                return period;
+            }
+        }
+        let period = Duration::from_secs_f64(1.0 / crate::app_settings::current().display_fps);
+        c.set(Some((generation, period)));
+        period
+    })
+}
+
+/// The shortest time a screen may go between redraws: the chosen rate, and no faster than 30 Hz for the
+/// screens that were never drawn every frame.
+fn min_period(screen: &str) -> Duration {
+    let period = chosen_period();
+    if full_rate(screen) { period } else { period.max(SLOW_SCREEN_PERIOD) }
+}
+
 /// Screens only seen from inside the aircraft: drawing them while the view is outside is wasted, unless they
 /// are in a window of their own. The MFD, OIT, EFB, FCU, RMP, clock and HUD keep drawing.
 pub fn unseen_outside(screen: &str) -> bool {
@@ -682,7 +707,7 @@ impl Inline {
         if s.last_rev == Some(revision) && !underlay_changed && !s.black {
             return Ok(None);
         }
-        if !full_rate(id) && s.last_at.is_some_and(|t| t.elapsed() < SLOW_SCREEN_PERIOD) {
+        if s.last_at.is_some_and(|t| t.elapsed() < min_period(id)) {
             return Ok(None);
         }
         s.last_at = Some(Instant::now());
@@ -744,7 +769,7 @@ fn step(s: &mut Live, feed: &mut dyn Feed, slot: &Mutex<Slot>, frames: &AtomicU6
     if s.last_rev == Some(revision) && !underlay_changed {
         return false;
     }
-    if !full_rate(id) && s.last_at.is_some_and(|t| t.elapsed() < SLOW_SCREEN_PERIOD) {
+    if s.last_at.is_some_and(|t| t.elapsed() < min_period(id)) {
         return false;
     }
     s.last_at = Some(Instant::now());

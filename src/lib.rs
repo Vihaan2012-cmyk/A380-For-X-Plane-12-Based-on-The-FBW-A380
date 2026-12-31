@@ -1490,6 +1490,7 @@ struct Plugin {
     spill_lights: spill_lights::SpillLights,
     wing_flex: wing_flex::WingFlexAnims,
     replay: replay::Replay,
+    altitude_dial: xplane_mirror::AltitudeDial,
     cabin_option: cabin_option::CabinOption,
     flight_deck_view: flight_deck_view::FlightDeckView,
     light_spills: light_spills::LightSpills,
@@ -2169,6 +2170,7 @@ impl Plugin {
             spill_lights: spill_lights::SpillLights::default(),
             wing_flex: wing_flex::WingFlexAnims::new(),
             replay: replay::Replay::new(xplm),
+            altitude_dial: xplane_mirror::AltitudeDial::default(),
             cabin_option: cabin_option::CabinOption::default(),
             flight_deck_view: flight_deck_view::FlightDeckView::default(),
             light_spills: light_spills::LightSpills::default(),
@@ -3067,7 +3069,7 @@ impl Plugin {
         wxr::tick(&self.vars, xplm, self.time);
         cockpit_tweaks::tick(xplm);
         crate::perf::lap("tick-after-systems: xplane_mirror");
-        xplane_mirror::update(&mut self.vars, xplm); // [slot tick-after-systems: xplane_mirror]
+        xplane_mirror::update(&mut self.vars, xplm, &mut self.altitude_dial); // [slot tick-after-systems: xplane_mirror]
         self.vars.publish();
         self.msfs_derived(xplm);
         crate::perf::lap("tick-after-systems: live_log");
@@ -3154,6 +3156,8 @@ impl Plugin {
     fn replay_frame(&mut self) {
         let xplm = self.vars.xplm;
         self.replay.play(&mut self.vars, xplm);
+        // The replay moves X-Plane's altitude dial; that is nobody turning it.
+        self.altitude_dial = xplane_mirror::AltitudeDial::default();
         self.vars.read_inputs();
         self.take_snapshot();
     }

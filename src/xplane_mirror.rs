@@ -16,8 +16,14 @@
 //! and `key_events.rs`; this module does not touch any dataref one of those
 //! already reads or writes, to avoid a feedback loop. See "Skipped" below.
 //!
-//! **No persistent module state.** Unlike most of this plugin's modules,
-//! this one is not a `Plugin` field: [`update`] is a free function called
+//! **The altitude dial goes both ways.** Panel hardware that only knows
+//! X-Plane writes the new altitude straight into the dial instead of sending
+//! `sim/autopilot/altitude_up`. [`AltitudeDial`] therefore writes the dial only
+//! when the FCU's altitude changes and hands a value somebody else put there to
+//! the FCU. It is the one piece of state here, kept in a `Plugin` field.
+//!
+//! **No other persistent module state.** Unlike most of this plugin's modules,
+//! the rest is not a `Plugin` field: [`update`] is a free function called
 //! once per tick from `lib.rs` (its whole footprint there is the `mod`
 //! declaration and one call in `tick`). The X-Plane dataref handles are
 //! looked up once into a process-wide [`std::sync::OnceLock`] the same way
@@ -39,7 +45,8 @@
 //! | `sim/cockpit2/engine/indicators/EGT_deg_cel:n` | `ENGINE_EGT:n` | direct, deg C |
 //! | `sim/cockpit2/engine/indicators/fuel_flow_kg_sec:n` | `ENGINE_FUEL_DEMAND_KG_S:n` | already kg/s (unlike `ENGINE_FF:n`, which is kg/h) |
 //! | `sim/cockpit2/autopilot/heading_dial_deg_mag_pilot` | `A32NX_AUTOPILOT_HEADING_SELECTED` | skipped while dashed (-1 sentinel) |
-//! | `sim/cockpit2/autopilot/altitude_dial_ft` | `A32NX_FCU_AFS_DISPLAY_ALT_VALUE` | direct, feet |
+//! | `sim/cockpit2/autopilot/altitude_dial_ft` | `A32NX_FCU_AFS_DISPLAY_ALT_VALUE` | feet, written on change; a value from outside goes to the FCU ([`AltitudeDial`]) |
+//! | `sim/aircraft/autopilot/alt_step_ft` | `XP_FCU_ALT_INCREMENT_FT` | 100 or 1000, written on change |
 //! | `sim/cockpit2/autopilot/airspeed_dial_kts_mach` | `A32NX_AUTOPILOT_SPEED_SELECTED` | skipped while dashed (-1 sentinel) |
 //! | `sim/cockpit2/autopilot/airspeed_is_mach` | `A32NX_FCU_AFS_DISPLAY_MACH_MODE` | direct, bool |
 //! | `sim/cockpit2/autopilot/vvi_dial_fpm` | `A32NX_AUTOPILOT_VS_SELECTED` | 0 while in FPA mode (FlyByWire's own convention) |
@@ -127,6 +134,7 @@ struct Refs {
     fuel_flow_kg_sec: Option<usize>,
     heading_dial: Option<usize>,
     altitude_dial: Option<usize>,
+    altitude_step: Option<usize>,
     airspeed_dial_mach: Option<usize>,
     airspeed_is_mach: Option<usize>,
     vvi_dial: Option<usize>,
@@ -148,6 +156,7 @@ impl Refs {
             fuel_flow_kg_sec: f("sim/cockpit2/engine/indicators/fuel_flow_kg_sec"),
             heading_dial: f("sim/cockpit2/autopilot/heading_dial_deg_mag_pilot"),
             altitude_dial: f("sim/cockpit2/autopilot/altitude_dial_ft"),
+            altitude_step: f("sim/aircraft/autopilot/alt_step_ft"),
             airspeed_dial_mach: f("sim/cockpit2/autopilot/airspeed_dial_kts_mach"),
             airspeed_is_mach: f("sim/cockpit2/autopilot/airspeed_is_mach"),
             vvi_dial: f("sim/cockpit2/autopilot/vvi_dial_fpm"),
@@ -199,6 +208,70 @@ fn set_at_i(xplm: &Xplm, d: Option<DataRef>, i: usize, value: i32) {
 }
 
 
+/// Two altitudes closer than this are the same setting: the dial is a `float`.
+const SAME_ALTITUDE_FT: f64 = 0.5;
+
+/// How many ticks the FCU gets to show an altitude it was handed before the
+/// dial is put back to what it does show. The altitude goes PRIM, bus, FCU,
+/// which takes a few ticks.
+pub(crate) const FCU_ANSWER_TICKS: u8 = 10;
+
+/// What [`AltitudeDial::step`] wants done this tick.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct AltitudeStep {
+    /// Write this to X-Plane's dial.
+    write: Option<f64>,
+    /// Hand this to the FCU, as if it had been dialled there.
+    select: Option<f64>,
+}
+
+/// Keeps X-Plane's altitude dial and the FCU's selected altitude on the same
+/// value, whichever of the two was turned.
+#[derive(Debug, Default)]
+pub struct AltitudeDial {
+    /// What the dial held after our last look; `None` until the first write.
+    dial: Option<f64>,
+    /// Ticks left for the FCU to answer an altitude handed to it.
+    waiting: u8,
+    /// The [`crate::spawn::epoch`] this state belongs to.
+    epoch: u64,
+    /// The last step written to `alt_step_ft`.
+    increment: Option<f64>,
+}
+
+impl AltitudeDial {
+    fn step(&mut self, fcu: f64, dial: f64, epoch: u64) -> AltitudeStep {
+        let differ = |a: f64, b: f64| (a - b).abs() > SAME_ALTITUDE_FT;
+        if self.epoch != epoch {
+            // X-Plane sets the dial itself on a new flight; that is nobody turning it.
+            *self = Self { epoch, ..Self::default() };
+        }
+        let mut out = AltitudeStep::default();
+        match self.dial {
+            Some(last) if dial.is_finite() && dial >= 0. && differ(dial, last) => {
+                self.dial = Some(dial);
+                self.waiting = FCU_ANSWER_TICKS;
+                out.select = Some(dial);
+            }
+            Some(_) if self.waiting > 0 => self.waiting -= 1,
+            Some(last) if !differ(fcu, last) => {}
+            _ => {
+                self.dial = Some(fcu);
+                out.write = Some(fcu);
+            }
+        }
+        out
+    }
+
+    /// The knob's step in feet, when it is not the one last written.
+    fn new_increment(&mut self, feet: f64) -> Option<f64> {
+        (feet > 0. && self.increment != Some(feet)).then(|| {
+            self.increment = Some(feet);
+            feet
+        })
+    }
+}
+
 /// FlyByWire's own "-1 means dashed" sentinel (`prim.rs`'s
 /// `A32NX_AUTOPILOT_HEADING_SELECTED`/`_SPEED_SELECTED`) turned into an
 /// `Option`, so a dashed FCU value is left unwritten instead of putting a
@@ -233,7 +306,7 @@ fn bool_to_i(value: f64) -> i32 {
 
 /// Runs once per tick, after the systems tick, so every FlyByWire value read
 /// here is this tick's. See the module doc's table for the full mapping.
-pub fn update(vars: &mut Vars, xplm: &Xplm) {
+pub fn update(vars: &mut Vars, xplm: &Xplm, altitude: &mut AltitudeDial) {
     static REFS: OnceLock<Refs> = OnceLock::new();
     let r = REFS.get_or_init(|| Refs::new(xplm));
 
@@ -263,7 +336,21 @@ pub fn update(vars: &mut Vars, xplm: &Xplm) {
     if let Some(hdg) = from_dash_sentinel(v(vars, "A32NX_AUTOPILOT_HEADING_SELECTED")) {
         set_scalar(xplm, dr(r.heading_dial), hdg);
     }
-    set_scalar(xplm, dr(r.altitude_dial), v(vars, "A32NX_FCU_AFS_DISPLAY_ALT_VALUE"));
+    if let Some(d) = dr(r.altitude_dial) {
+        let step = altitude.step(v(vars, "A32NX_FCU_AFS_DISPLAY_ALT_VALUE"), xplm.get_f(d) as f64, crate::spawn::epoch());
+        if let Some(feet) = step.write {
+            xplm.set_f(d, feet as f32);
+        }
+        if let Some(feet) = step.select {
+            // `prim.rs` consumes it on the next tick.
+            let pending = vars.get_unprefixed("XP_FCU_ALT_SET_PENDING".to_owned());
+            vars.write(&pending, feet);
+        }
+    }
+    let increment = vars.get_unprefixed("XP_FCU_ALT_INCREMENT_FT".to_owned());
+    if let Some(feet) = altitude.new_increment(vars.read(&increment)) {
+        set_scalar(xplm, dr(r.altitude_step), feet);
+    }
     if let Some(spd) = from_dash_sentinel(v(vars, "A32NX_AUTOPILOT_SPEED_SELECTED")) {
         set_scalar(xplm, dr(r.airspeed_dial_mach), spd);
     }
@@ -326,6 +413,68 @@ mod tests {
     }
 
 
+    /// Runs the dial for `ticks` with an FCU that stays on `fcu`, applying
+    /// what it writes; returns the dial and everything handed to the FCU.
+    fn run(state: &mut AltitudeDial, fcu: f64, mut dial: f64, ticks: usize) -> (f64, Vec<f64>) {
+        let mut selected = Vec::new();
+        for _ in 0..ticks {
+            let step = state.step(fcu, dial, 0);
+            dial = step.write.unwrap_or(dial);
+            selected.extend(step.select);
+        }
+        (dial, selected)
+    }
+
+    #[test]
+    fn the_altitude_dial_is_written_once_per_change_and_not_held() {
+        let mut a = AltitudeDial::default();
+        let write = |feet| AltitudeStep { write: Some(feet), select: None };
+        assert_eq!(a.step(4000., 0., 0), write(4000.), "the first look writes the FCU's altitude, whatever X-Plane had");
+        assert_eq!(a.step(4000., 4000., 0), AltitudeStep::default(), "nothing changed, nothing written");
+        assert_eq!(a.step(5000., 4000., 0), write(5000.), "the FCU was turned");
+        assert_eq!(a.step(5000., 5000., 0), AltitudeStep::default());
+    }
+
+    #[test]
+    fn an_altitude_from_outside_goes_to_the_fcu_once() {
+        let mut a = AltitudeDial::default();
+        a.step(4000., 4000., 0);
+        assert_eq!(a.step(4000., 3900., 0), AltitudeStep { write: None, select: Some(3900.) });
+        // Two ticks until the FCU shows it; the dial is not pulled back meanwhile.
+        assert_eq!(run(&mut a, 4000., 3900., 2), (3900., vec![]));
+        assert_eq!(run(&mut a, 3900., 3900., 50), (3900., vec![]));
+        // Turned on before the FCU has answered: each value is handed over.
+        assert_eq!(a.step(3900., 3800., 0).select, Some(3800.));
+        assert_eq!(a.step(3900., 3700., 0).select, Some(3700.));
+        assert_eq!(run(&mut a, 3700., 3700., 50), (3700., vec![]));
+        // And the FCU's own knob still reaches the dial.
+        assert_eq!(run(&mut a, 3800., 3700., 1), (3800., vec![]));
+    }
+
+    #[test]
+    fn an_altitude_the_fcu_does_not_take_is_put_back() {
+        let mut a = AltitudeDial::default();
+        a.step(4000., 4000., 0);
+        assert_eq!(a.step(4000., 3900., 0).select, Some(3900.));
+        // An unpowered FCU, or one that rounds it back to 4000.
+        assert_eq!(run(&mut a, 4000., 3900., 50), (4000., vec![]), "back on the FCU's altitude, asked only once");
+        for junk in [f64::NAN, -100.] {
+            assert_eq!(a.step(4000., junk, 0).select, None);
+        }
+    }
+
+    #[test]
+    fn a_new_flight_starts_from_the_fcu_and_not_from_x_planes_dial() {
+        let mut a = AltitudeDial::default();
+        a.step(4000., 4000., 0);
+        assert_eq!(a.new_increment(100.), Some(100.));
+        assert_eq!(a.new_increment(100.), None);
+        assert_eq!(a.step(100., 0., 1), AltitudeStep { write: Some(100.), select: None });
+        assert_eq!(a.new_increment(100.), Some(100.), "X-Plane may have reset the step too");
+        assert_eq!(a.new_increment(1000.), Some(1000.));
+        assert_eq!(a.new_increment(0.), None, "not published yet");
+    }
+
     #[test]
     fn dr_round_trips_a_pointer_sized_handle() {
         let p: DataRef = 0x1234 as DataRef;
@@ -342,7 +491,7 @@ mod tests {
         let mut vars = crate::Vars::new(xplm);
         let mach = vars.get("A32NX_FCU_AFS_DISPLAY_MACH_MODE".to_string());
         vars.write(&mach, 1.);
-        update(&mut vars, xplm);
+        update(&mut vars, xplm, &mut AltitudeDial::default());
         // (build fix, INT-P4) `register_named`, not `get`: the production
         // code writes this local via `vars.register_named("XMLVAR_
         // AirSpeedIsInMach")` (this file's own `update`, deliberately
@@ -355,7 +504,7 @@ mod tests {
         let xmlvar = vars.register_named("XMLVAR_AirSpeedIsInMach");
         assert_eq!(vars.read(&xmlvar), 1.);
         vars.write(&mach, 0.);
-        update(&mut vars, xplm);
+        update(&mut vars, xplm, &mut AltitudeDial::default());
         assert_eq!(vars.read(&xmlvar), 0.);
     }
 }
