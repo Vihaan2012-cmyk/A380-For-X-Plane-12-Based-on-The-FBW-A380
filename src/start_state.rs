@@ -17,16 +17,19 @@
 //! The rule, first match wins:
 //!
 //! On the ground (`onground_any`):
-//! 1. no engine running -> Apron. X-Plane has no hangar spawn, and the
+//! 1. lined up on a runway (inside an ILS/localizer runway's centreline
+//!    strip, heading within 30 degrees of it) with the engines running or
+//!    X-Plane's "start with engines running" box ticked, or rolling faster
+//!    than 40 kt with the engines running (only a take-off or landing roll is
+//!    that fast on the ground) -> Runway. MSFS starts every runway spawn with
+//!    the engines running because it offers no choice; X-Plane does, so a
+//!    runway spawn with the box empty goes on to rule 2.
+//! 2. no engine running -> Apron. X-Plane has no hangar spawn, and the
 //!    systems treat Hangar and Apron alike (both on the ground with engines
 //!    off); FlyByWire's hangar.flt differs from apron.FLT in the battery
 //!    switch (hangar.flt:212 `BatterySwitch=False`, apron.FLT:218 `True`)
 //!    and X-Plane's cold starts always have the battery off, so the battery
 //!    cannot tell a hangar from a gate. Hangar is chosen by the override.
-//! 2. engines running and lined up on a runway (inside an ILS/localizer
-//!    runway's centreline strip, heading within 30 degrees of it) or rolling
-//!    faster than 40 kt (only a take-off or landing roll is that fast on the
-//!    ground) -> Runway.
 //! 3. engines running -> Taxi.
 //!
 //! In the air:
@@ -81,7 +84,10 @@ pub fn classify(s: &Situation, override_state: Option<StartState>) -> StartState
         return state;
     }
     if s.on_ground {
-        if s.on_runway || (s.engines_running && s.ground_speed_kt > 40.) {
+        // The dataref only: X-Plane rewrites its preferences file between
+        // runs, so that copy can still hold an earlier flight's choice.
+        let running_asked = s.engines_running || s.startup_running_dataref;
+        if (s.on_runway && running_asked) || (s.engines_running && s.ground_speed_kt > 40.) {
             StartState::Runway
         } else if !s.engines_running {
             StartState::Apron
@@ -618,8 +624,19 @@ mod tests {
         assert_eq!(classify(&ground(true), None), StartState::Taxi);
         assert_eq!(classify(&Situation { on_runway: true, ..ground(true) }, None), StartState::Runway);
         assert_eq!(classify(&Situation { ground_speed_kt: 80., ..ground(true) }, None), StartState::Runway);
-        // Lined up on a runway is a runway start even when X-Plane spawned the engines stopped.
-        assert_eq!(classify(&Situation { on_runway: true, ..ground(false) }, None), StartState::Runway);
+        // Lined up with the box ticked is a runway start even when X-Plane
+        // has not got the engines running yet.
+        assert_eq!(
+            classify(&Situation { on_runway: true, startup_running_dataref: true, ..ground(false) }, None),
+            StartState::Runway
+        );
+        // With the box empty it is a cold aircraft, on a runway as at a gate,
+        // whatever an older flight left in the preferences file.
+        assert_eq!(classify(&Situation { on_runway: true, ..ground(false) }, None), StartState::Apron);
+        assert_eq!(
+            classify(&Situation { on_runway: true, startup_running_pref: true, ..ground(false) }, None),
+            StartState::Apron
+        );
         assert_eq!(classify(&ground(false), Some(StartState::Hangar)), StartState::Hangar);
     }
 
