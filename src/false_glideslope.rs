@@ -7,10 +7,11 @@ const NULL_HALF_WIDTH: f64 = 0.08;
 const LAST_LOBE: f64 = 3.9;
 const SATURATION_DEG: f64 = 1.0;
 const EARTH_RADIUS_M: f64 = 6_371_000.;
-/// ICAO Annex 10 3.1.5.3.3: 10 NM, 8 degrees either side of the course, down to 0.45 x the angle.
-const COVERAGE_M: f64 = 18_520.;
-const COVERAGE_AZIMUTH_DEG: f64 = 8.;
-const LOWEST: f64 = 0.45;
+/// FlyByWire's calculated receiver takes a glide slope within 30 NM and in front of the antenna
+/// (CalculatedRadioReceiver.cpp:57,121), not X-Plane's 10 NM glide slope service volume, so the
+/// PFD's G/S deviation appears as early as the localizer's.
+pub const RECEIVER_RANGE_M: f64 = 30. * 1852.;
+const RECEIVER_AZIMUTH_DEG: f64 = 90.;
 
 static LAST: std::sync::Mutex<Option<(i32, Option<f64>)>> = std::sync::Mutex::new(None);
 static OWN: std::sync::Mutex<Option<(i32, Option<f64>)>> = std::sync::Mutex::new(None);
@@ -28,9 +29,11 @@ pub fn own_for_frequency(frequency: i32) -> Option<Option<f64>> {
 }
 
 /// A glide slope received from its antenna's position alone: deviation in degrees (positive
-/// above the path) inside its coverage, the false paths above it, `None` outside.
+/// above the path) within FlyByWire's receiver range and in front of the antenna, the false paths
+/// above it, `None` outside. It is deliberately not cut off below X-Plane's 10 NM service volume
+/// or 0.45 x the slope: the pilot needs the deviation far enough out to correct an altitude.
 pub fn received(elevation_deg: f64, path_deg: f64, distance_m: f64, lateral_deg: f64) -> Option<f64> {
-    if !(path_deg > 0.) || !(distance_m <= COVERAGE_M) || !(lateral_deg.abs() <= COVERAGE_AZIMUTH_DEG) || !(elevation_deg / path_deg >= LOWEST) {
+    if !(path_deg > 0.) || !(distance_m <= RECEIVER_RANGE_M) || !(lateral_deg.abs() < RECEIVER_AZIMUTH_DEG) {
         return None;
     }
     shown(elevation_deg, path_deg)
@@ -131,13 +134,17 @@ mod tests {
     }
 
     #[test]
-    fn a_glide_slope_is_received_inside_its_coverage_only() {
+    fn a_glide_slope_is_received_within_the_receiver_range_and_in_front() {
         // VOBL 09L, 4.9 NM out, slightly above the 3 degree path.
         assert!((received(3.16, 3., 9_100., 0.1).unwrap() - 0.16).abs() < 1e-9);
         assert!(received(2.7, 3., 18_000., -1.).unwrap() < 0., "below the path reads negative");
-        assert_eq!(received(3., 3., 19_000., 0.), None, "beyond 10 NM");
-        assert_eq!(received(3., 3., 9_000., 8.5), None, "more than 8 degrees off the course");
-        assert_eq!(received(1.2, 3., 9_000., 0.), None, "below 0.45 x the angle");
+        // 16 NM out: well past X-Plane's 10 NM G/S flag range, still inside FlyByWire's 30 NM.
+        let early = received(3.08, 3., 30_000., 0.1).expect("received before X-Plane's G/S flag");
+        assert!((early - 0.08).abs() < 1e-9, "{early}");
+        assert!(received(1.2, 3., 9_000., 0.).unwrap() < 0., "below 0.45 x the angle still shows the deviation");
+        assert_eq!(received(3., 3., RECEIVER_RANGE_M + 1., 0.), None, "beyond 30 NM");
+        assert_eq!(received(3., 3., 9_000., 90.), None, "abeam the antenna");
+        assert_eq!(received(3., 3., 9_000., 100.), None, "behind the antenna");
         assert_eq!(received(6., 3., 9_000., 0.), None, "the null at twice the angle");
         assert!(received(5.6, 3., 9_000., 0.).unwrap() > 0., "the reversed lobe above the protected sector");
         assert_eq!(received(3., 3., 9_000., f64::INFINITY), None);

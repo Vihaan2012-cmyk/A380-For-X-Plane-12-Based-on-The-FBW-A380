@@ -541,7 +541,9 @@ impl Ils {
         let mut gs_error = borrowed_vdef.unwrap_or(floats(self.vdef)[ILS_RECEIVER] as f64) * GS_DEG_PER_DOT;
         let mut published = None;
         let lat = self.latitude.map_or(0., |d| xplm.get_d(d));
-        let near = |site: &GsSite| (lat - site.lat).abs() < 0.4 && (longitude - site.lon).abs() < 0.6;
+        let near = |site: &GsSite| {
+            crate::false_glideslope::distance_m(lat, longitude, site.lat, site.lon) <= crate::false_glideslope::RECEIVER_RANGE_M
+        };
         // X-Plane's needle dot is no fixed angle (the beam's width follows the runway), while FlyByWire's LOC
         // law takes the deviation as a true angle; with the antenna known it is measured from it, as MSFS does.
         let serving = if loc_valid { serving_localizer(lat, longitude, self.localizers(freq)) } else { None };
@@ -566,8 +568,10 @@ impl Ils {
             }
         }
         crate::false_glideslope::publish(freq, published);
-        // X-Plane can show no glide slope on this receiver at all, on the beam inside 5 NM (VOBL
-        // 09L), while its database has the antenna: then it is received from the antenna itself.
+        // X-Plane's G/S flag only turns valid at 10 NM (its glide slope service volume), and it can
+        // show no glide slope on this receiver at all, on the beam inside 5 NM (VOBL 09L). While its
+        // database has the antenna, receive it from the antenna itself, as FlyByWire's calculated
+        // receiver does, so the PFD's G/S deviation appears as early as the localizer's.
         let mut own = None;
         if let (true, false, Some(path), Some(site)) = (loc_valid, x_plane_gs, gs_deg, site.filter(near)) {
             let height = self.elevation.map_or(0., |d| xplm.get_d(d)) - site.elevation_m;
